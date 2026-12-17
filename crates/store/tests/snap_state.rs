@@ -125,7 +125,8 @@ async fn snapshot_offload_and_reload_is_byte_identical() {
     assert_eq!(r.snapshot.state.snaps_in_tier(Tier::Gpu), (1, SNAP_BYTES));
 
     // ① 下沉:设备槽 0 → 宿主(一条 swap 搬 N 片)
-    let (pieces, table) = r.plan_snap_offload(k, 0).expect("下沉计划");
+    let pieces = r.plan_snap_offload(k, 0).expect("下沉计划");
+    let table = r.begin_snap_offload().expect("借宿主槽台");
     let conn = face
         .swap(SwapDir::Out, &pieces[0], Box::new(table))
         .await
@@ -137,7 +138,8 @@ async fn snapshot_offload_and_reload_is_byte_identical() {
     assert_eq!(r.snapshot.state.snaps_in_tier(Tier::Host), (1, SNAP_BYTES));
 
     // ② 回灌:宿主 → 设备槽 2(另一槽 ⇒ 证明内容跟着走,不是原地)
-    let (pieces, table) = r.plan_snap_onload(k, 2).expect("回灌计划");
+    let pieces = r.plan_snap_onload(k, 2).expect("回灌计划");
+    let table = r.begin_snap_onload(k).expect("取宿主内容");
     let conn = face
         .swap(SwapDir::In, &pieces[0], Box::new(table))
         .await
@@ -159,7 +161,8 @@ async fn snapshot_offload_and_reload_is_byte_identical() {
     r.snapshot
         .state
         .register_snap(k2, SNAP_BYTES, Tier::Gpu, SnapDurability::Durable);
-    let (p1, t1) = r.plan_snap_offload(k2, 3).expect("第一条");
+    let p1 = r.plan_snap_offload(k2, 3).expect("第一条");
+    let t1 = r.begin_snap_offload().expect("借宿主槽台");
     let c1 = face
         .swap(SwapDir::Out, &p1[0], Box::new(t1))
         .await
@@ -175,9 +178,11 @@ async fn snapshot_offload_and_reload_is_byte_identical() {
     r.snapshot
         .state
         .register_snap(k3, SNAP_BYTES, Tier::Gpu, SnapDurability::Durable);
-    let (p3, t3) = r
-        .plan_snap_offload(k3, 1)
-        .expect("宿主满 ⇒ 逐最冷后应能下沉");
+    let p3 = r.plan_snap_offload(k3, 1).expect("宿主满 ⇒ 纯计划仍可出片");
+    let relief = r.plan_snap_host_reclaim(k3).expect("store 选宿主让位");
+    assert_eq!(relief.snap_keys, vec![k2]);
+    r.commit_host_relief(&relief).expect("提交让位");
+    let t3 = r.begin_snap_offload().expect("借宿主槽台");
     let c3 = face
         .swap(SwapDir::Out, &p3[0], Box::new(t3))
         .await
@@ -200,7 +205,8 @@ async fn snapshot_offload_and_reload_is_byte_identical() {
     );
 
     // ④ 回灌失败可回滚:缓冲放回宿主(内容不丢)
-    let (_pieces, _table) = r.plan_snap_onload(k3, 0).expect("回灌计划");
+    let _pieces = r.plan_snap_onload(k3, 0).expect("回灌计划");
+    let _table = r.begin_snap_onload(k3).expect("取宿主内容");
     // 失败路径:台子随失败的 connector 消失 ⇒ 条目删(不留假账)
     r.abort_snap_onload(k3).expect("回滚");
     assert_eq!(r.snapshot.state.locate(k3), None, "内容已丢 ⇒ 条目一并删");
@@ -305,7 +311,8 @@ async fn recapture_drops_stale_host_copy() {
     )
     .expect("首拍");
     // 沉到宿主(此刻宿主真有内容)
-    let (pieces, table) = r.plan_snap_offload(k, 0).expect("下沉计划");
+    let pieces = r.plan_snap_offload(k, 0).expect("下沉计划");
+    let table = r.begin_snap_offload().expect("借宿主槽台");
     let conn = face
         .swap(SwapDir::Out, &pieces[0], Box::new(table))
         .await
@@ -336,7 +343,8 @@ async fn recapture_drops_stale_host_copy() {
     assert_eq!(r.snapshot.state.locate(k), Some(Tier::Gpu), "层账回到设备");
 
     // 再沉一次:病灶版在这里抛「已在宿主层」
-    let (pieces, table) = r.plan_snap_offload(k, 1).expect("重拍后可再沉(零幽灵)");
+    let pieces = r.plan_snap_offload(k, 1).expect("重拍后可再沉(零幽灵)");
+    let table = r.begin_snap_offload().expect("借宿主槽台");
     let conn = face
         .swap(SwapDir::Out, &pieces[0], Box::new(table))
         .await
@@ -386,7 +394,8 @@ async fn host_eviction_respects_snap_role_before_lru() {
     .expect("登记 History");
 
     for (k, slot) in [(k_tail, 0u32), (k_history, 1u32)] {
-        let (pieces, table) = r.plan_snap_offload(k, slot).expect("下沉计划");
+        let pieces = r.plan_snap_offload(k, slot).expect("下沉计划");
+    let table = r.begin_snap_offload().expect("借宿主槽台");
         let conn = face
             .swap(SwapDir::Out, &pieces[0], Box::new(table))
             .await
@@ -409,9 +418,9 @@ async fn host_eviction_respects_snap_role_before_lru() {
         SnapRole::History,
     )
     .expect("登记新 History");
-    let _ = r
-        .plan_snap_offload(k_new, 2)
-        .expect("宿主满 ⇒ 按角色逐一条");
+    let _ = r.plan_snap_offload(k_new, 2).expect("纯计划");
+    let relief = r.plan_snap_host_reclaim(k_new).expect("store 按角色出让位票");
+    r.commit_host_relief(&relief).expect("提交让位");
 
     assert_eq!(
         r.snapshot.state.locate(k_history),

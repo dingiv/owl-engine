@@ -40,6 +40,8 @@ pub struct RequestPrefixFacts<'a> {
     pub positions_gap: bool,
     /// 本轮删除事实（None = 非删图轮）。
     pub deletion: Option<RequestDeletionFact>,
+    /// 删图轮完整删除区间（padded 坐标；`deletion` 为 Some 时有效）。
+    pub deletion_ranges: &'a [TextDelete],
     /// 本会话是否已有活跃/排队 turn（未来态，命中估计不可作预算依据）。
     pub session_busy: bool,
 }
@@ -66,7 +68,7 @@ pub struct RequestPrefixPlan {
 impl Store {
     /// **请求进入前缀复用钩子**（唯一产地）：engine 只提交事实，store 算估值。
     pub fn plan_request_prefix(
-        &mut self,
+        &self,
         facts: &RequestPrefixFacts<'_>,
     ) -> std::result::Result<RequestPrefixPlan, owl_iface::contract::ModelError> {
         let page = facts.page.max(1);
@@ -91,7 +93,7 @@ impl Store {
             && session_prefix > 0
         {
             let tags = block_tags_pos(prompt_len, page, facts.img_spans, facts.positions);
-            let (hit, recall) = self.core.match_prefix_tagged(facts.prompt_ids, &tags)?;
+            let (hit, recall) = self.core.lookup_prefix_tagged(facts.prompt_ids, &tags)?;
             let (m, dev) = self.core.reuse_face(&hit, &recall, prompt_len, page);
             let cap = session_prefix.min(prompt_len);
             (
@@ -102,53 +104,61 @@ impl Store {
             (0, 0)
         };
 
-        // ② 删除轮下界：第一段删除之前的旧前缀（逐 token 相同）在内容树里
-        //    的设备驻留块数，加上删除点之后的幸存段估算。
-        // resident 单独记出来：删除轮/位置洞轮的 `resident_cached` 也必须
-        // 扣掉设备已驻留前缀，否则准入会把旧链（受保护）与全量 prompt 双算，
-        // 池子明明够却判 `hardware_capacity`（2026-12-17 8135 turn 62 现场：
-        // 旧链 2846 页 + 全量 prompt 2846 页 + 32K 预算 → 差 95MiB）。
+        // ② 删除轮复用面：优先用与 engine `plan_image_leave_gap_multi` 同源的
+        //    leave-gap 页映射（前缀 + 删点后幸存 suffix 一起算，设备驻留按真实
+        //    carrier 计数）。只有映射不可用（计划非法/无恢复点）才退回下面的
+        //    单段前缀下界。
         let mut deletion_resident = 0usize;
-        let deletion_cached = match facts.deletion.and_then(|d| d.first_a) {
-            Some(a) if a > 0 && a % page == 0 => {
-                let old_len = facts
-                    .session
-                    .and_then(|id| self.sessions.get(id))
-                    .map(|s| s.tokens.len())
-                    .unwrap_or(0);
-                let prefix_tags = facts
-                    .session
-                    .and_then(|id| self.sessions.get(id))
-                    .filter(|s| {
-                        a <= s.tokens.len()
-                            && a <= prompt_len
-                            && s.tokens[..a] == facts.prompt_ids[..a]
-                    })
-                    .map(|s| {
-                        (
-                            s.tokens[..a].to_vec(),
-                            block_tags_pos(a, page, &s.img_spans, &s.positions),
-                        )
-                    });
-                match prefix_tags {
-                    Some((prefix, tags)) => {
-                        let (hit, _) = self.core.match_prefix_tagged(&prefix, &tags)?;
-                        let resident = hit
-                            .slots
-                            .iter()
-                            .take(hit.matched_blocks)
-                            .filter(|slot| slot.is_some())
-                            .count();
-                        let deleted = facts.deletion.map(|d| d.total_tokens).unwrap_or(0);
-                        let surviving = old_len.saturating_sub(deleted).min(prompt_len);
-                        deletion_resident = resident.saturating_mul(page).min(a);
-                        deletion_resident.max(surviving)
-                    }
-                    None => 0,
+        let mut deletion_cached = 0usize;
+        let mut leave_gap_hit = false;
+        if facts.deletion.is_some() && !facts.deletion_ranges.is_empty() {
+            if let Some(sid) = facts.session {
+                if let Some(p) =
+                    self.leave_gap_reuse_plan(sid, facts.prompt_ids, facts.deletion_ranges, page)
+                {
+                    deletion_resident = p.resident_cached;
+                    deletion_cached = p.cached_tokens;
+                    leave_gap_hit = true;
                 }
             }
-            _ => 0,
-        };
+        }
+        if facts.deletion.is_some() && !leave_gap_hit {
+            // 保守回退：第一段删除之前的旧前缀（逐 token 相同）在内容树里
+            // 的设备驻留块数。suffix 不计入（宁可多预留，不虚报 resident）。
+            deletion_cached = match facts.deletion.and_then(|d| d.first_a) {
+                Some(a) if a > 0 && a % page == 0 => {
+                    let prefix_tags = facts
+                        .session
+                        .and_then(|id| self.sessions.get(id))
+                        .filter(|s| {
+                            a <= s.tokens.len()
+                                && a <= prompt_len
+                                && s.tokens[..a] == facts.prompt_ids[..a]
+                        })
+                        .map(|s| {
+                            (
+                                s.tokens[..a].to_vec(),
+                                block_tags_pos(a, page, &s.img_spans, &s.positions),
+                            )
+                        });
+                    match prefix_tags {
+                        Some((prefix, tags)) => {
+                            let (hit, _) = self.core.lookup_prefix_tagged(&prefix, &tags)?;
+                            let resident = hit
+                                .slots
+                                .iter()
+                                .take(hit.matched_blocks)
+                                .filter(|slot| slot.is_some())
+                                .count();
+                            deletion_resident = resident.saturating_mul(page).min(a);
+                            deletion_resident
+                        }
+                        None => 0,
+                    }
+                }
+                _ => 0,
+            };
+        }
 
         // ③ 删除/位置洞轮的会话自身链下界（同会话 block_hashes + 载体）。
         let mut session_local_resident = 0usize;
@@ -156,7 +166,7 @@ impl Store {
             && facts.prefix_cache
             && self.paged
             && session_prefix > 0
-            && (facts.positions_gap || facts.deletion.is_some())
+            && (facts.positions_gap || (facts.deletion.is_some() && !leave_gap_hit))
         {
             match facts.session {
                 Some(sid) => {
@@ -166,7 +176,7 @@ impl Store {
                         .get(sid)
                         .map(|s| block_tags_pos(s.tokens.len(), page, &s.img_spans, &s.positions))
                         .unwrap_or_default();
-                    let local = self.session_prefix_hit(
+                    let local = self.session_prefix_peek(
                         sid,
                         facts.prompt_ids,
                         &tags,
@@ -179,10 +189,8 @@ impl Store {
                     let (m, dev) =
                         self.core
                             .reuse_face(&local.hit, &local.recall, prompt_len, page);
-                    session_local_resident = dev
-                        .saturating_mul(page)
-                        .min(session_prefix)
-                        .min(prompt_len);
+                    session_local_resident =
+                        dev.saturating_mul(page).min(session_prefix).min(prompt_len);
                     m.saturating_mul(page).min(session_prefix)
                 }
                 None => 0,
@@ -308,10 +316,10 @@ impl Store {
     /// - 位置洞轮用同会话 `block_hashes` 的设备载体数作下界（不走内容树）；
     /// - 普通轮按内容树命中 + `reuse_face` 裁剪。
     pub fn plan_queued_prefix(
-        &mut self,
+        &self,
         facts: &RequestPrefixFacts<'_>,
     ) -> std::result::Result<Option<RequestPrefixPlan>, owl_iface::contract::ModelError> {
-        if !facts.prefix_cache || !self.paged || facts.deletion.is_some() {
+        if !facts.prefix_cache || !self.paged {
             return Ok(None);
         }
         let page = facts.page.max(1);
@@ -327,6 +335,34 @@ impl Store {
                     .count()
             })
             .unwrap_or(0);
+        // 删图轮：与提交面同一套 leave-gap 页映射重算（attn/保护面会随
+        // 别会话驱逐改变设备驻留；队列里不能抱着提交时的旧估值不放）。
+        if facts.deletion.is_some() {
+            let mut cached = 0usize;
+            let mut resident_cached = 0usize;
+            if let Some(sid) = facts.session {
+                if !facts.deletion_ranges.is_empty() {
+                    if let Some(p) = self.leave_gap_reuse_plan(
+                        sid,
+                        facts.prompt_ids,
+                        facts.deletion_ranges,
+                        page,
+                    ) {
+                        cached = p.cached_tokens;
+                        resident_cached = p.resident_cached;
+                    }
+                }
+            }
+            return Ok(Some(RequestPrefixPlan {
+                session_prefix,
+                cached: cached.min(prompt_len),
+                resident_cached: resident_cached.min(cached).min(prompt_len),
+                store_cached: 0,
+                store_cached_dev: 0,
+                deletion_cached: cached,
+                session_local_cached: 0,
+            }));
+        }
         if facts.positions_gap {
             let (blocks, resident_blocks) = facts
                 .session
@@ -359,7 +395,7 @@ impl Store {
             }));
         }
         let tags = block_tags_pos(prompt_len, page, facts.img_spans, facts.positions);
-        let (hit, recall) = self.core.match_prefix_tagged(facts.prompt_ids, &tags)?;
+        let (hit, recall) = self.core.lookup_prefix_tagged(facts.prompt_ids, &tags)?;
         let (m, dev) = self.core.reuse_face(&hit, &recall, prompt_len, page);
         let cached = m.saturating_mul(page).min(prompt_len);
         let resident_cached = dev.saturating_mul(page).min(prompt_len);
@@ -411,7 +447,7 @@ impl Store {
     /// **请求准入钩子**：保护面与准入 dry-run 同源一次算完；engine 只消费
     /// 计划与保护面，不再自己拼保护名单或直接调 `core.plan_admission`。
     pub fn plan_admission_for_request(
-        &mut self,
+        &self,
         req: AdmissionRequest<'_>,
     ) -> std::result::Result<AdmissionDecision, owl_iface::contract::ModelError> {
         let protect = self.protect_admission(
@@ -469,6 +505,7 @@ impl Store {
             positions_gap,
             page,
             turn_id,
+            true,
         )
     }
 }

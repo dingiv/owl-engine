@@ -155,7 +155,7 @@ pub(crate) struct LazySeed {
 
 /// **leave-gap 删除计划的落账包**(不转 K;只摘页 + 位置账保留旧值)。
 pub(crate) struct ImageLeaveGap {
-    /// 拼接后的会话块表(前缀 ++ 后缀;会话引用已 `incref`)
+    /// 拼接后的会话块表(前缀 ++ 后缀;plan 只带槽号，apply 在 commit 前统一 incref)
     table: Vec<u32>,
     /// 与 `table` 对齐的逐块内容身份(新链;session-local 复用用)
     hashes: Vec<owl_store::ChainHash>,
@@ -178,8 +178,18 @@ pub(crate) struct ImageLeaveGap {
     release_chains: Vec<owl_store::ChainHash>,
     /// 旧页号 → 新页号（仅幸存页；`None` = 被删/未复用）。
     new_page_of: Vec<Option<usize>>,
+    /// 待 apply 执行的设备/宿主快照重挂票（plan 阶段不改账）。
+    snap_rekeys: Vec<ImageSnapRekey>,
     /// 被删/未能重挂的旧快照键：内容已不属于新链，必须整体丢弃。
     drop_keys: Vec<owl_store::SnapKey>,
+}
+
+/// plan 阶段算出的设备/宿主快照重挂操作（apply 执行，plan 零副作用）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ImageSnapRekey {
+    old: owl_store::SnapKey,
+    new: owl_store::SnapKey,
+    target: RekeyTarget,
 }
 
 /// leave-gap 删除的设备/盘层收尾(不转 K)。
@@ -550,10 +560,7 @@ type FreshPlan = (
     Option<LazySeed>,
 );
 
-fn plan_fresh(
-    memory: &mut crate::running::Memory,
-    turn: &crate::turn::Turn,
-) -> Result<FreshPlan> {
+fn plan_fresh(memory: &mut crate::running::Memory, turn: &crate::turn::Turn) -> Result<FreshPlan> {
     memory.bank.reset_session_for_rebuild(turn.session_id)?;
     Ok((0, None, Vec::new(), None))
 }
@@ -588,6 +595,68 @@ fn queue_admission(
 }
 
 impl<D: DeviceClient> Engine<D> {
+    /// **设备快照换键（两 rank 池 + store 账一次成功或回滚）**。
+    ///
+    /// 顺序律：先确认设备/peer 槽上真有旧键（纯查询），再改 store 账；
+    /// 若随后池侧重键意外失败，回滚 store 与已改的 rank，绝不留“账已换、
+    /// 槽仍旧”的半态。返回 `false` = store 侧合法拒绝（new 已在账/旧键共享），
+    /// 与设备槽不平的结构错误区分开。
+    fn rekey_snap_on_device(
+        &mut self,
+        old: owl_store::SnapKey,
+        new: owl_store::SnapKey,
+    ) -> Result<bool> {
+        if self.device.dev.pool.snap_slot_of(old).is_none() {
+            return Err(ModelError::EngineInvariant {
+                what: format!(
+                    "snap rekey: 设备池槽上没有旧键 {old:?} → {new:?}（账/槽不平）"
+                ),
+            });
+        }
+        if let Some(p) = self.device.peer.as_ref() {
+            if p.pool.snap_slot_of(old).is_none() {
+                return Err(ModelError::EngineInvariant {
+                    what: format!(
+                        "snap rekey: peer 设备池槽上没有旧键 {old:?} → {new:?}（账/槽不平）"
+                    ),
+                });
+            }
+        }
+        if !self.memory.rekey_snap(old, new) {
+            return Ok(false);
+        }
+        if !self.device.dev.pool.snap_rekey(old, new) {
+            if !self.memory.rekey_snap(new, old) {
+                owl_shared::log_error!(
+                    "store-rollback",
+                    "snap rekey 设备槽回滚再失败(old={old:?},new={new:?})"
+                );
+            }
+            return Err(ModelError::EngineInvariant {
+                what: format!(
+                    "snap rekey: 设备池槽重键失败 {old:?} → {new:?}（预检通过后仍失败，账/槽不平）"
+                ),
+            });
+        }
+        if let Some(p) = self.device.peer.as_mut() {
+            if !p.pool.snap_rekey(old, new) {
+                let _ = self.device.dev.pool.snap_rekey(new, old);
+                if !self.memory.rekey_snap(new, old) {
+                    owl_shared::log_error!(
+                        "store-rollback",
+                        "snap rekey peer 失败后 store 回滚再失败(old={old:?},new={new:?})"
+                    );
+                }
+                return Err(ModelError::EngineInvariant {
+                    what: format!(
+                        "snap rekey: peer 设备池槽重键失败 {old:?} → {new:?}（预检通过后仍失败，账/槽不平）"
+                    ),
+                });
+            }
+        }
+        Ok(true)
+    }
+
     /// 快照是否**真的有内容载体**（账 != 内容）。
     ///
     /// 三层对账用：`StateStore::locate` 说 Gpu/Host/Disk 只代表层账，
@@ -717,6 +786,11 @@ impl<D: DeviceClient> Engine<D> {
                         first_a: plan.first().map(|f| f.a),
                         total_tokens: plan.ranges.iter().map(|r| r.b.saturating_sub(r.a)).sum(),
                     }),
+                deletion_ranges: t
+                    .deletion
+                    .as_ref()
+                    .map(|plan| plan.ranges.as_slice())
+                    .unwrap_or(&[]),
                 session_busy: false,
             }
         };
@@ -1628,7 +1702,7 @@ impl<D: DeviceClient> Engine<D> {
                     ),
                     None => Vec::new(),
                 };
-                let (h, _recall) = self.memory.match_prefix_tagged(&old, &old_tags)?;
+                let (h, _recall) = self.memory.bank.lookup_prefix_tagged(&old, &old_tags)?;
                 (h, false)
             }
         };
@@ -1705,6 +1779,7 @@ impl<D: DeviceClient> Engine<D> {
         let mut boundary_new: Option<owl_store::SnapKey> = None;
         let mut rekeyed = 0usize;
         let mut disk_ops: Vec<SnapDiskOp> = Vec::new();
+        let mut snap_rekeys: Vec<ImageSnapRekey> = Vec::new();
         let mut drop_keys: Vec<owl_store::SnapKey> = Vec::new();
         for i in 0..keep {
             let lo = (a_blocks + i) * page;
@@ -1722,29 +1797,33 @@ impl<D: DeviceClient> Engine<D> {
             let k_new = owl_store::SnapKey::at_boundary(h);
             new_hashes.push(h);
             let tier = self.memory.state_locate(k_old);
-            let target =
-                snap_rekey_target(tier, self.device.dev.pool.snap_slot_of(k_old).is_some());
+            let dev_slot = self.device.dev.pool.snap_slot_of(k_old).is_some();
+            let target = snap_rekey_target(tier, dev_slot);
             let ok = match target {
-                RekeyTarget::Device => {
-                    if self.memory.rekey_snap(k_old, k_new) {
-                        let _ = self.device.dev.pool.snap_rekey(k_old, k_new);
-                        if let Some(p) = self.device.peer.as_mut() {
-                            let _ = p.pool.snap_rekey(k_old, k_new);
+                RekeyTarget::Skip => false,
+                other => {
+                    if self.memory.bank.can_rekey_snap(k_old, k_new, dev_slot) {
+                        match other {
+                            RekeyTarget::Device | RekeyTarget::Host => {
+                                snap_rekeys.push(ImageSnapRekey {
+                                    old: k_old,
+                                    new: k_new,
+                                    target: other,
+                                });
+                            }
+                            RekeyTarget::Disk => {
+                                disk_ops.push(SnapDiskOp::Rekey {
+                                    old: k_old,
+                                    new: k_new,
+                                });
+                            }
+                            RekeyTarget::Skip => unreachable!("Skip 已在分支外"),
                         }
                         true
                     } else {
                         false
                     }
                 }
-                RekeyTarget::Host => self.memory.rekey_snap(k_old, k_new),
-                RekeyTarget::Disk => {
-                    disk_ops.push(SnapDiskOp::Rekey {
-                        old: k_old,
-                        new: k_new,
-                    });
-                    true
-                }
-                RekeyTarget::Skip => false,
             };
             if ok {
                 rekeyed += 1;
@@ -1755,7 +1834,13 @@ impl<D: DeviceClient> Engine<D> {
                 let pending_disk = disk_ops
                     .iter()
                     .any(|o| matches!(o, SnapDiskOp::Rekey { old, new } if *old == k_old && *new == k_new));
-                boundary_new = if self.memory.state_locate(k_new).is_some() || pending_disk {
+                let pending_rekey = snap_rekeys
+                    .iter()
+                    .any(|r| r.old == k_old && r.new == k_new);
+                boundary_new = if self.memory.state_locate(k_new).is_some()
+                    || pending_disk
+                    || pending_rekey
+                {
                     Some(k_new)
                 } else {
                     None
@@ -1770,10 +1855,7 @@ impl<D: DeviceClient> Engine<D> {
         for i in 0..a_blocks {
             let idx = table.len();
             match hit.slots[i] {
-                Some(slot) => {
-                    self.memory.bank.incref_slot(slot)?;
-                    table.push(slot);
-                }
+                Some(slot) => table.push(slot),
                 None => {
                     table.push(PENDING_LOAD_PLACEHOLDER);
                     pending_loads.push((idx, hit.hashes[i]));
@@ -1784,10 +1866,7 @@ impl<D: DeviceClient> Engine<D> {
             let bi = b_blocks + i;
             let idx = table.len();
             match hit.slots[bi] {
-                Some(slot) => {
-                    self.memory.bank.incref_slot(slot)?;
-                    table.push(slot);
-                }
+                Some(slot) => table.push(slot),
                 None => {
                     table.push(PENDING_LOAD_PLACEHOLDER);
                     pending_loads.push((idx, hit.hashes[bi]));
@@ -1859,6 +1938,7 @@ impl<D: DeviceClient> Engine<D> {
             tail_hash: cur.tail(),
             restore_key: Some(restore_key),
             snap_disk: disk_ops,
+            snap_rekeys,
             pending_loads,
             release_chains,
             new_page_of,
@@ -1961,7 +2041,7 @@ impl<D: DeviceClient> Engine<D> {
             None => {
                 let old_tags =
                     crate::img_evict::block_tags_pos(old.len(), page, &old_spans, &old_pos);
-                let (h, _) = self.memory.match_prefix_tagged(&old, &old_tags)?;
+                let (h, _) = self.memory.bank.lookup_prefix_tagged(&old, &old_tags)?;
                 (h, false)
             }
         };
@@ -2122,6 +2202,7 @@ impl<D: DeviceClient> Engine<D> {
         let mut table = Vec::with_capacity(used_len);
         let mut pending_loads: Vec<(usize, owl_store::ChainHash)> = Vec::new();
         let mut snap_disk: Vec<SnapDiskOp> = Vec::new();
+        let mut snap_rekeys: Vec<ImageSnapRekey> = Vec::new();
         let mut rekeyed = 0usize;
         let mut drop_keys: Vec<owl_store::SnapKey> = Vec::new();
         let restore_key = owl_store::SnapKey::at_boundary(hashes[used_len - 1]);
@@ -2149,10 +2230,7 @@ impl<D: DeviceClient> Engine<D> {
         for new_idx in 0..used_len {
             let old_idx = layout.survivors[new_idx];
             match hit.slots[old_idx] {
-                Some(slot) => {
-                    self.memory.bank.incref_slot(slot)?;
-                    table.push(slot);
-                }
+                Some(slot) => table.push(slot),
                 None => {
                     table.push(PENDING_LOAD_PLACEHOLDER);
                     pending_loads.push((new_idx, hit.hashes[old_idx]));
@@ -2173,8 +2251,9 @@ impl<D: DeviceClient> Engine<D> {
                 }
                 let new_key = owl_store::SnapKey::at_boundary(hashes[new_idx]);
                 let tier = self.memory.state_locate(old_key);
+                let dev_slot = self.device.dev.pool.snap_slot_of(old_key).is_some();
                 let target = if self.snap_physically_present(old_key) {
-                    snap_rekey_target(tier, self.device.dev.pool.snap_slot_of(old_key).is_some())
+                    snap_rekey_target(tier, dev_slot)
                 } else {
                     RekeyTarget::Skip
                 };
@@ -2190,26 +2269,27 @@ impl<D: DeviceClient> Engine<D> {
                     target
                 );
                 let ok = match target {
-                    RekeyTarget::Device => {
-                        if self.memory.rekey_snap(old_key, new_key) {
-                            let _ = self.device.dev.pool.snap_rekey(old_key, new_key);
-                            if let Some(p) = self.device.peer.as_mut() {
-                                let _ = p.pool.snap_rekey(old_key, new_key);
+                    RekeyTarget::Skip => false,
+                    other if self.memory.bank.can_rekey_snap(old_key, new_key, dev_slot) => {
+                        match other {
+                            RekeyTarget::Device | RekeyTarget::Host => {
+                                snap_rekeys.push(ImageSnapRekey {
+                                    old: old_key,
+                                    new: new_key,
+                                    target: other,
+                                });
                             }
-                            true
-                        } else {
-                            false
+                            RekeyTarget::Disk => {
+                                snap_disk.push(SnapDiskOp::Rekey {
+                                    old: old_key,
+                                    new: new_key,
+                                });
+                            }
+                            RekeyTarget::Skip => unreachable!("Skip 已在分支外"),
                         }
-                    }
-                    RekeyTarget::Host => self.memory.rekey_snap(old_key, new_key),
-                    RekeyTarget::Disk => {
-                        snap_disk.push(SnapDiskOp::Rekey {
-                            old: old_key,
-                            new: new_key,
-                        });
                         true
                     }
-                    RekeyTarget::Skip => false,
+                    _ => false,
                 };
                 if ok {
                     rekeyed += 1;
@@ -2219,40 +2299,42 @@ impl<D: DeviceClient> Engine<D> {
             }
         }
         // 恢复点通常不在新链的最后一个幸存块上：把它重挂到新边界。
-        if self.memory.state_locate(restore_key).is_none() {
+        let restore_present = self.memory.state_locate(restore_key).is_some()
+            || snap_rekeys.iter().any(|r| r.new == restore_key)
+            || snap_disk.iter().any(|o| matches!(o, SnapDiskOp::Rekey { new, .. } if *new == restore_key));
+        if !restore_present {
             // `layout` 已保证恢复点存在；走到这里还没有 = 账/计划分叉。
             let old_key = restore_old_key.ok_or_else(|| ModelError::EngineInvariant {
                 what: "多段 leave-gap:恢复点缺失但 layout 声称可用".into(),
             })?;
+            let dev_slot = self.device.dev.pool.snap_slot_of(old_key).is_some();
             let target = if self.snap_physically_present(old_key) {
-                snap_rekey_target(
-                    self.memory.state_locate(old_key),
-                    self.device.dev.pool.snap_slot_of(old_key).is_some(),
-                )
+                snap_rekey_target(self.memory.state_locate(old_key), dev_slot)
             } else {
                 RekeyTarget::Skip
             };
             let ok = match target {
-                RekeyTarget::Device => {
-                    if self.memory.rekey_snap(old_key, restore_key) {
-                        let _ = self.device.dev.pool.snap_rekey(old_key, restore_key);
-                        if let Some(p) = self.device.peer.as_mut() {
-                            let _ = p.pool.snap_rekey(old_key, restore_key);
+                RekeyTarget::Skip => false,
+                other if self.memory.bank.can_rekey_snap(old_key, restore_key, dev_slot) => {
+                    match other {
+                        RekeyTarget::Device | RekeyTarget::Host => {
+                            snap_rekeys.push(ImageSnapRekey {
+                                old: old_key,
+                                new: restore_key,
+                                target: other,
+                            });
                         }
-                        true
-                    } else {
-                        false
+                        RekeyTarget::Disk => {
+                            snap_disk.push(SnapDiskOp::Rekey {
+                                old: old_key,
+                                new: restore_key,
+                            });
+                        }
+                        RekeyTarget::Skip => unreachable!("Skip 已在分支外"),
                     }
-                }
-                RekeyTarget::Host => self.memory.rekey_snap(old_key, restore_key),
-                RekeyTarget::Disk => {
-                    snap_disk.push(SnapDiskOp::Rekey {
-                        old: old_key,
-                        new: restore_key,
-                    });
                     true
                 }
-                RekeyTarget::Skip => false,
+                _ => false,
             };
             if !ok {
                 owl_shared::log_warn!(
@@ -2265,7 +2347,7 @@ impl<D: DeviceClient> Engine<D> {
                     target,
                     self.memory.state_locate(old_key),
                     self.memory.state_locate(restore_key),
-                    self.device.dev.pool.snap_slot_of(old_key).is_some()
+                    dev_slot
                 );
                 return Ok(None);
             }
@@ -2316,6 +2398,7 @@ impl<D: DeviceClient> Engine<D> {
             tail_hash,
             restore_key: Some(restore_key),
             snap_disk,
+            snap_rekeys,
             pending_loads,
             release_chains,
             new_page_of,
@@ -2534,8 +2617,77 @@ impl<D: DeviceClient> Engine<D> {
         Option<ImageExec>,
     )> {
         let page = self.device.page();
-        let (snap_points, snap_roles, snap_keys, snap_drop) =
-            self.remap_snap_layout_after_delete(&d, turn)?;
+        // 执行 plan 阶段算好的设备/宿主快照重挂票；plan 本身零副作用。
+        let mut applied_rekeys: Vec<&ImageSnapRekey> = Vec::new();
+        for op in &d.snap_rekeys {
+            let ok = match op.target {
+                RekeyTarget::Device => self.rekey_snap_on_device(op.old, op.new)?,
+                RekeyTarget::Host => self.memory.rekey_snap(op.old, op.new),
+                RekeyTarget::Disk | RekeyTarget::Skip => false,
+            };
+            if !ok {
+                for prev in applied_rekeys.iter().rev().copied() {
+                    match prev.target {
+                        RekeyTarget::Device => {
+                            if let Err(e) = self.rekey_snap_on_device(prev.new, prev.old) {
+                                owl_shared::log_error!(
+                                    "store-rollback",
+                                    "leave-gap 快照重挂回滚再失败(设备 {:?}→{:?}): {e}",
+                                    prev.new,
+                                    prev.old
+                                );
+                            }
+                        }
+                        RekeyTarget::Host => {
+                            if !self.memory.rekey_snap(prev.new, prev.old) {
+                                owl_shared::log_error!(
+                                    "store-rollback",
+                                    "leave-gap 快照重挂回滚再失败(宿主 {:?}→{:?})",
+                                    prev.new,
+                                    prev.old
+                                );
+                            }
+                        }
+                        RekeyTarget::Disk | RekeyTarget::Skip => {}
+                    }
+                }
+                return Err(ModelError::EngineInvariant {
+                    what: format!(
+                        "leave-gap 快照重挂失败:session={:#x} turn={} old={:?} new={:?} target={:?}",
+                        turn.session_id, turn.id, op.old, op.new, op.target
+                    ),
+                });
+            }
+            applied_rekeys.push(op);
+        }
+        let remap = self.remap_snap_layout_after_delete(&d, turn);
+        let (snap_points, snap_roles, snap_keys, snap_drop) = match remap {
+            Ok(v) => v,
+            Err(e) => {
+                for prev in applied_rekeys.iter().rev().copied() {
+                    match prev.target {
+                        RekeyTarget::Device => {
+                            if let Err(re) = self.rekey_snap_on_device(prev.new, prev.old) {
+                                owl_shared::log_error!(
+                                    "store-rollback",
+                                    "leave-gap 布局失败后回滚设备重挂再失败: {re}"
+                                );
+                            }
+                        }
+                        RekeyTarget::Host => {
+                            if !self.memory.rekey_snap(prev.new, prev.old) {
+                                owl_shared::log_error!(
+                                    "store-rollback",
+                                    "leave-gap 布局失败后回滚宿主重挂再失败"
+                                );
+                            }
+                        }
+                        RekeyTarget::Disk | RekeyTarget::Skip => {}
+                    }
+                }
+                return Err(e);
+            }
+        };
         // 只认新链上的 restore key；旧链 fallback 不得写回会话。
         let restore_key = d
             .restore_key
@@ -2551,7 +2703,18 @@ impl<D: DeviceClient> Engine<D> {
         // 指向被截掉的后缀，下一轮 unpad 会 400。
         let (spans, pads) =
             crate::img_evict::ledger_prefix(&turn.img_spans, &turn.img_pads, d.cached_len);
-        self.memory.bank.commit_image_gap(
+        // 引用的语义提交：plan 只带槽号，apply 在 commit 前统一 incref；
+        // commit 失败则按已加引用逐槽 decref，绝不在 plan 失败路径漏引用。
+        let table_slots: Vec<u32> = d
+            .table
+            .iter()
+            .copied()
+            .filter(|s| !owl_store::is_host_placeholder(*s))
+            .collect();
+        for slot in &table_slots {
+            self.memory.bank.incref_slot(*slot)?;
+        }
+        let commit = self.memory.bank.commit_image_gap(
             turn.session_id,
             owl_store::ImageGapCommit {
                 block_hashes: d.hashes,
@@ -2569,7 +2732,18 @@ impl<D: DeviceClient> Engine<D> {
                 tail_snap: last_actual.map(|(_, k)| k),
                 tail_at: last_actual.map(|(at, _)| at),
             },
-        )?;
+        );
+        if let Err(e) = commit {
+            for slot in &table_slots {
+                if let Err(de) = self.memory.bank.decref_slot(*slot) {
+                    owl_shared::log_error!(
+                        "store-rollback",
+                        "leave-gap commit 失败后槽引用回滚再失败(slot {slot}): {de}"
+                    );
+                }
+            }
+            return Err(e);
+        }
         // 删除页/未重挂快照：旧身份已不属于新链，整体释放（设备槽 + 宿主/盘 + 账）。
         let mut dropped = 0usize;
         for key in snap_drop {
@@ -2930,9 +3104,8 @@ impl<D: DeviceClient> Engine<D> {
             queued: &queued,
             queued_prompt,
         };
-        self.memory
-            .bank
-            .plan_admission_for_request(req)}
+        self.memory.bank.plan_admission_for_request(req)
+    }
 
     /// **准入 plan 的生产路径**：plan →（EvictThen 时执行搬迁）→ 重新 plan
     /// → commit。返回 Committed/Queue/Reject，调度器只负责队列终局。
@@ -2947,9 +3120,9 @@ impl<D: DeviceClient> Engine<D> {
         &mut self,
         turn: u64,
         mut floor: owl_store::TurnFloor,
-        ctx_tokens: usize,
-        reserved_slots: usize,
-        alloc_slots: usize,
+        mut ctx_tokens: usize,
+        mut reserved_slots: usize,
+        mut alloc_slots: usize,
     ) -> Result<PlannedAdmission> {
         let Some(cached) = self
             .ingress
@@ -2986,144 +3159,112 @@ impl<D: DeviceClient> Engine<D> {
         // `store_hook` 已经搬过块；进 plan 前先按账域账重算，避免用旧 cache
         // 把“已经腾够”误判成 EvictThen。
         self.memory.sync_pool_account(&self.ingress)?;
-        let decision =
-            self.plan_admission_decision(turn, floor, ctx_tokens, reserved_slots, alloc_slots)?;
-        let protect = decision.protect;
-        let mut plan = decision.plan;
-        owl_shared::log_debug!(
-            "kv-move",
-            "admit-plan turn={turn} cached={cached} ctx={ctx_tokens} reserved={reserved_slots} alloc={alloc_slots} verdict={:?} protect_chains={} protect_snaps={}",
-            plan.verdict,
-            protect.chains.len(),
-            protect.snaps.len()
-        );
-
-        // **① 先下沉，再驱逐**（2026-11-27 重排）：store 判 `EvictThen` 时
-        // 先按 need 执行搬迁/下沉（内容不丢）；只有搬完仍不足，才动冷会话。
-        // 旧顺序先淘汰冷会话，会把本可下沉的整条前缀直接丢掉。
-        if let owl_store::AdmissionVerdict::EvictThen { need_bytes, .. } = plan.verdict.clone() {
-            let block = self.device.block_bytes().max(1);
-            let want = need_bytes
-                .div_ceil(block)
-                .saturating_add(self.memory.slots_free());
-            let applied = self
-                .store_hook(crate::store_hook::StoreHook::capacity_scoped(
-                    owl_store::Need::kv(want, owl_store::NeedWhy::Admit),
-                    protect.clone(),
-                ))
-                .await?;
-            let moved = applied.applied.offloaded
-                + applied.applied.dropped
-                + applied.applied.spilled
-                + applied.applied.onloaded
-                + applied.applied.snap_offloaded
-                + applied.applied.snap_dropped
-                + applied.applied.snap_spilled;
+        let protect_session = self
+            .ingress
+            .queued_turn(turn)
+            .map(|t| t.session_id)
+            .unwrap_or(0);
+        let mut facts = owl_store::AdmissionRecoveryFacts::default();
+        let mut plan;
+        loop {
+            let decision =
+                self.plan_admission_decision(turn, floor, ctx_tokens, reserved_slots, alloc_slots)?;
+            let protect = decision.protect;
+            plan = decision.plan;
             owl_shared::log_debug!(
-                "store",
-                "准入回收：need={need_bytes}B moved={moved}（out {} / drop {} / spill {} / in {}）",
-                applied.applied.offloaded,
-                applied.applied.dropped,
-                applied.applied.spilled,
-                applied.applied.onloaded
+                "kv-move",
+                "admit-plan turn={turn} cached={cached} ctx={ctx_tokens} reserved={reserved_slots} alloc={alloc_slots} verdict={:?} protect_chains={} protect_snaps={}",
+                plan.verdict,
+                protect.chains.len(),
+                protect.snaps.len()
             );
-            // 账变了，旧 plan 失效；同步 cache/floor 后再 dry-run。
-            self.memory.sync_pool_account(&self.ingress)?;
-            plan = self
-                .plan_admission_decision(turn, floor, ctx_tokens, reserved_slots, alloc_slots)?
-                .plan;
-        }
-
-        // **② 准入兜底（2026-11-22 用户裁决）**：完整预算（ctx + max_new）仍
-        // 可能被 idle 会话的 `session_held` 挡住。单请求只要在窗口内，就先
-        // 淘汰最冷空闲会话，再按同一组参数重 plan；不允许在“池装得下”时返回 429。
-        if !plan.is_admit() {
-            // **单 turn 规则（2026-12-01 用户裁决）**：当前没有在飞 turn 时，
-            // 本请求就是唯一要服务对象；旧会话链不是不可动面，允许过期/下沉，
-            // 先腾出容量再判。只有还有别的活跃 turn 时才保护请求会话。
-            // **请求者自己的会话始终保护**：即使当前没有其它活跃 turn，
-            // 它的 host/disk 前缀也是本轮要回灌的资产；把 protect 设 0
-            // 会让 LRU 先 drop 请求自己（死在医院门口）。真正的“自己的旧链
-            // 占满设备”由后面的 ZeroReuse 最后兜底处理。
-            let protect_session = self
-                .ingress
-                .queued_turn(turn)
-                .map(|t| t.session_id)
-                .unwrap_or(0);
-            let evicted = self
+            facts.active_empty = self.ingress.active_is_empty();
+            let stage = self
                 .memory
-                .evict_cold_sessions_for_admission(
-                    &mut self.device,
-                    &self.ingress,
-                    floor,
-                    ctx_tokens,
-                    reserved_slots,
-                    protect_session,
-                )
-                .await?;
-            if evicted {
-                plan = self
-                    .plan_admission_decision(turn, floor, ctx_tokens, reserved_slots, alloc_slots)?
-                    .plan;
-            }
-        }
-
-        // **单 turn 最后兜底（2026-12-01 用户裁决）**：没有其它活跃 turn 时，
-        // 本请求就是唯一服务对象。旧会话链不是不可动面：强制过期当前会话
-        // （KV+GDN 配对卸载，失败才 drop）再重 plan。绝不在“资源其实够、
-        // 只是被自己旧链占着”时返回 no_memory。
-        if !plan.is_admit() && self.ingress.active_is_empty() {
-            let sid = self
-                .ingress
-                .queued_turn(turn)
-                .map(|t| t.session_id)
-                .unwrap_or(0);
-            if sid != 0 {
-                owl_shared::log_warn!(
-                    "admit",
-                    "turn {turn} 单请求准入不足 ⇒ 强制过期当前会话 {sid:#x} 后重 plan（不拒）"
-                );
-                self.memory
-                    .expire_session(
-                        &mut self.device,
-                        &self.ingress,
-                        sid,
-                        // **不能 Whole**（2026-12-02）：Whole 会先配对卸载，
-                        // 失败时 `close_session` 把本 turn 自己的会话账删掉；
-                        // 随后的 plan 仍可 Admit，start 却撞
-                        // `session_prefix_hit: 会话 … 不在账`。
-                        // ZeroReuse = 卸/清旧前缀但保留会话账，让本 turn 能
-                        // 在同一 sid 上重新建链。
-                        crate::running::ExpireScope::ZeroReuse,
-                    )
-                    .await?;
-                self.memory.sync_pool_account(&self.ingress)?;
-                plan = self
-                    .plan_admission_decision(turn, floor, ctx_tokens, reserved_slots, alloc_slots)?
-                    .plan;
-            }
-        }
-
-        // **无活跃 turn ⇒ 不存在“等下一拍”的合法理由**（2026-11-28 结构门）。
-        //
-        // 单线程引擎里，能释放容量的未来事件只有“某个 active turn 结束”。
-        // active 集合为空时，Queue/EvictThen 的下一拍和这一拍账完全相同；
-        // 继续留队 = 自锁。必须当场给出终局，而不是等客户端 55s 断流。
-        if self.ingress.active_is_empty() {
-            let blocked = match &plan.verdict {
-                owl_store::AdmissionVerdict::Queue { reason } => Some(reason.clone()),
-                owl_store::AdmissionVerdict::EvictThen { need_bytes, .. } => {
-                    Some(format!("回收后仍差 {need_bytes} 字节（执行计划已无候选）"))
+                .bank
+                .plan_admission_recovery_stage(&plan, facts);
+            match stage {
+                owl_store::AdmissionRecoveryStage::Done => break,
+                owl_store::AdmissionRecoveryStage::EvictThen(need) => {
+                    facts.evict_done = true;
+                    let applied = self
+                        .store_hook(crate::store_hook::StoreHook::capacity_scoped(
+                            need,
+                            protect.clone(),
+                        ))
+                        .await?;
+                    let moved = applied.applied.offloaded
+                        + applied.applied.dropped
+                        + applied.applied.spilled
+                        + applied.applied.onloaded
+                        + applied.applied.snap_offloaded
+                        + applied.applied.snap_dropped
+                        + applied.applied.snap_spilled;
+                    owl_shared::log_debug!(
+                        "store",
+                        "准入回收：store 判 EvictThen moved={moved}（out {} / drop {} / spill {} / in {}）",
+                        applied.applied.offloaded,
+                        applied.applied.dropped,
+                        applied.applied.spilled,
+                        applied.applied.onloaded
+                    );
+                    // 账变了，旧 plan 失效；同步 cache/floor 后再 dry-run。
+                    self.memory.sync_pool_account(&self.ingress)?;
                 }
-                _ => None,
-            };
-            if let Some(reason) = blocked {
-                return Ok(PlannedAdmission::Reject {
-                    code: "hardware_capacity",
-                    reason: format!(
-                        "硬件容量不足：单请求、已强制过期当前会话，仍装不下（{reason}）"
-                    ),
-                });
+                owl_store::AdmissionRecoveryStage::ColdReclaim => {
+                    facts.cold_done = true;
+                    let _ = self
+                        .memory
+                        .evict_cold_sessions_for_admission(
+                            &mut self.device,
+                            &self.ingress,
+                            floor,
+                            ctx_tokens,
+                            reserved_slots,
+                            protect_session,
+                        )
+                        .await?;
+                }
+                owl_store::AdmissionRecoveryStage::ForceRebuild => {
+                    facts.rebuild_done = true;
+                    let sid = protect_session;
+                    if sid != 0 {
+                        owl_shared::log_warn!(
+                            "admit",
+                            "turn {turn} 单请求准入不足 ⇒ 强制过期当前会话 {sid:#x} 后重 plan（不拒）"
+                        );
+                        self.memory
+                            .force_rebuild_session(&mut self.device, &self.ingress, sid)
+                            .await?;
+                        self.memory.sync_pool_account(&self.ingress)?;
+                        if let Some(ci) = self.ingress.turns.queue.iter().position(|t| t.id == turn)
+                        {
+                            self.refresh_queued_cached_hit(ci)?;
+                            let l = admission_limits(&self.device, &self.boot);
+                            if let Some(t) = self.ingress.queued(ci) {
+                                let hf = facts_of_queued(t);
+                                ctx_tokens = t
+                                    .prompt_ids
+                                    .len()
+                                    .saturating_sub(t.resident_cached)
+                                    .saturating_add(t.spec.max_new.min(2048))
+                                    .saturating_add(self.device.dev.spec_rt.depth());
+                                reserved_slots = hf.need_pages(&l).max(1);
+                                alloc_slots = self
+                                    .device
+                                    .chain_alloc_slots(hf.prompt_tokens, hf.max_new)
+                                    .max(reserved_slots)
+                                    .max(1);
+                            }
+                        }
+                    }
+                }
+                owl_store::AdmissionRecoveryStage::RejectHardware(reason) => {
+                    return Ok(PlannedAdmission::Reject {
+                        code: "hardware_capacity",
+                        reason,
+                    });
+                }
             }
         }
 

@@ -938,3 +938,274 @@ fn turn_snap_layout_keeps_reuse_anchor_without_offset_carry() {
     );
     assert!(out.points.contains(&160), "尾锚点必须保留: {out:?}");
 }
+
+/// **快照布局 plan 纯 / commit 改账**（2026-12-22）：
+/// `plan_turn_snap_layout` 不得改角色/holder；engine 调用 commit 后才落账。
+#[test]
+fn turn_snap_layout_plan_is_pure_and_commit_reclassifies() {
+    let mut bank = bank_of(plan(64, 8, true, true));
+    let (id, _) = bank.sessions.get_or_create(Some(7)).expect("建会话");
+    let key = crate::SnapKey::at_boundary(crate::ChainHash::new(0xBEEF));
+    bank.core.snapshot.state.register_snap_owned_role(
+        key,
+        1,
+        crate::Tier::Gpu,
+        crate::SnapDurability::Durable,
+        id,
+        3,
+        crate::SnapRole::History,
+    );
+    {
+        let s = bank.sessions.get_mut(id).expect("会话账");
+        s.msg_snaps = vec![96];
+        s.msg_snap_keys = vec![Some(key)];
+        s.tail_at = Some(96);
+        s.tail_snap = Some(key);
+        s.tokens = (0..96).map(|i| i as u32).collect();
+    }
+    let mut out = bank
+        .plan_turn_snap_layout(
+            id,
+            &crate::TurnSnapLayoutInput {
+                page: 32,
+                tail_at: 96,
+                matched: 96,
+                candidates: &[96],
+                working: None,
+                old_tail: Some((96, key)),
+                reuse_anchor: None,
+                active: &[],
+                queued: &[],
+                offset_carry: true,
+                carry_until: 0,
+            },
+        )
+        .expect("布局");
+    assert_eq!(
+        bank.core.snapshot.state.snap_role(key),
+        Some(crate::SnapRole::History),
+        "plan 必须零副作用：角色仍为 History"
+    );
+    let i = out.points.iter().position(|p| *p == 96).expect("96 在布局");
+    assert_eq!(out.keys[i], Some(key));
+    bank.commit_turn_snap_layout(id, &mut out)
+        .expect("提交布局");
+    assert_eq!(
+        bank.core.snapshot.state.snap_role(key),
+        Some(crate::SnapRole::Tail),
+        "commit 后角色才改为布局角色"
+    );
+    assert!(
+        bank.core
+            .snapshot
+            .state
+            .snap_holders(key)
+            .is_some_and(|h| h.contains(&crate::SnapHolder::Session(id))),
+        "commit 必须登记会话 holder"
+    );
+}
+
+/// **会话回收计划纯查询/策略在 store**（2026-12-22）：
+/// host 关时选最冷会话做尾删（保留前缀），`plan_*` 不改账；engine 只执行。
+#[test]
+fn cold_reclaim_plan_is_pure_and_selects_tail_trim() {
+    use crate::{ChainHash, ColdReclaimOp, ColdReclaimStep};
+    let page = 32usize;
+    let mut bank = bank_of(plan(64, page, false, true));
+    let (sid, _) = bank.sessions.get_or_create(Some(1)).expect("建会话");
+    let blocks = 8usize;
+    let tokens: Vec<u32> = (0..(blocks * page) as u32).collect();
+    let positions: Vec<[i32; 3]> = tokens
+        .iter()
+        .enumerate()
+        .map(|(i, _)| [i as i32, i as i32, i as i32])
+        .collect();
+    let mut table = Vec::new();
+    bank.core
+        .kv_blocks
+        .ensure_for_len(&mut table, tokens.len())
+        .expect("块表");
+    bank.core
+        .kv_blocks
+        .register_chain_tagged(&tokens, &table, &[])
+        .expect("登记链");
+    let tail = bank.core.kv_blocks.tail_hash(&tokens, blocks).expect("链尾");
+    {
+        let s = bank.sessions.session_mut(sid).expect("会话");
+        s.tokens = tokens.clone();
+        s.positions = positions;
+        s.block_hashes = Vec::new();
+        s.block_table = table.clone();
+        s.last_use = 1;
+    }
+    // 用真实链身份填 block_hashes（从树链），并按 turn 收口归还设备表：
+    // 空闲会话只留缓存树一份槽引用 ⇒ droppable_tail_span 才看得到设备尾。
+    {
+        let hashes: Vec<ChainHash> = bank.core.kv_blocks.chain_blocks(tail);
+        assert_eq!(hashes.len(), blocks);
+        let s = bank.sessions.session_mut(sid).expect("会话");
+        s.block_hashes = hashes;
+    }
+    bank.release_turn_table(sid).expect("归还设备表");
+    let free = bank.slots_free();
+    let want = free + 2;
+    let step = bank
+        .plan_cold_reclaim_step(want, 0, &[], &[], page, &[], &[])
+        .expect("回收计划");
+    let ColdReclaimStep::ReclaimSession(plan) = step else {
+        panic!("host 关 ⇒ 不应出 OffloadIdleTail: {step:?}");
+    };
+    assert_eq!(plan.session, sid);
+    assert!(!plan.try_offload, "host 关不尝试下沉");
+    assert_eq!(
+        plan.fallback,
+        vec![
+            ColdReclaimOp::TruncateTail {
+                keep_tokens: 6 * page,
+                tail: Some(tail),
+            },
+            ColdReclaimOp::FinishTailReclaim,
+        ],
+        "缺口 2 页 ⇒ 尾删到剩 6 块并收尾"
+    );
+    assert_eq!(bank.slots_free(), free, "plan 必须零副作用");
+}
+
+/// **删图轮 leave-gap 复用估算/保护面回归门**（2026-12-17）：
+/// 旧实现 `plan_request_prefix` 把删图/位置洞轮 `resident_cached` 置 0，
+/// 且保护面把整条旧链全保护 → 准入把旧链 + 全量 prompt 双算，长上下文撞
+/// `hardware_capacity`。本门钉：
+/// 1. 复用面按 leave-gap 页映射（前缀 + 幸存 suffix）算，resident 只数 Device 块；
+/// 2. `plan_queued_prefix` 对删图轮也能刷新（不再返回 None）；
+/// 3. 保护面只保护真正会复用的旧页 + 恢复点快照，不整链全保护。
+#[test]
+fn leave_gap_prefix_plan_counts_reused_suffix_and_protects_only_reused() {
+    use crate::{
+        ChainHash, RequestDeletionFact, RequestPrefixFacts, SnapDurability, SnapKey, TextDelete,
+        Tier,
+    };
+    let page = 32usize;
+    let mut bank = bank_of(plan(64, page, false, true));
+    let (sid, _) = bank.sessions.get_or_create(Some(1)).expect("建会话");
+    let old_blocks = 8usize;
+    let tokens: Vec<u32> = (0..(old_blocks * page) as u32).collect();
+    let positions: Vec<[i32; 3]> = tokens
+        .iter()
+        .map(|t| [*t as i32, *t as i32, *t as i32])
+        .collect();
+    let mut table = Vec::new();
+    bank.core
+        .kv_blocks
+        .ensure_for_len(&mut table, tokens.len())
+        .expect("块表");
+    bank.core
+        .kv_blocks
+        .register_chain_tagged(&tokens, &table, &[])
+        .expect("登记旧链");
+    let mut parent = ChainHash::new(0);
+    let hashes: Vec<ChainHash> = (0..old_blocks)
+        .map(|b| {
+            parent = crate::hash_block(parent, &tokens[b * page..(b + 1) * page], 0);
+            parent
+        })
+        .collect();
+    // 旧链全部边界拍快照（设备层）
+    for (b, h) in hashes.iter().enumerate() {
+        bank.core.snapshot.state.register_snap_owned(
+            SnapKey::at_boundary(*h),
+            1 << 20,
+            Tier::Gpu,
+            SnapDurability::Durable,
+            sid,
+            b,
+        );
+    }
+    {
+        let s = bank.sessions.session_mut(sid).expect("会话");
+        s.tokens = tokens.clone();
+        s.positions = positions.clone();
+        s.img_spans.clear();
+        s.block_hashes = hashes.clone();
+        s.block_table = table.clone();
+        s.local_chain = true;
+        s.tail_snap = Some(SnapKey::at_boundary(hashes[old_blocks - 1]));
+        s.tail_at = Some(tokens.len());
+    }
+    // 删除第 2..4 页（整页），新 prompt = 幸存页拼接 + 新 tail token（同页对齐）
+    let del = TextDelete {
+        a: 2 * page,
+        b: 4 * page,
+        text_a: 2 * page,
+        text_b: 4 * page,
+    };
+    let mut new_prompt: Vec<u32> = tokens[..del.a].to_vec();
+    new_prompt.extend_from_slice(&tokens[del.b..]);
+    let new_positions: Vec<[i32; 3]> = new_prompt
+        .iter()
+        .enumerate()
+        .map(|(i, _)| [i as i32, i as i32, i as i32])
+        .collect();
+    let facts = RequestPrefixFacts {
+        page,
+        prefix_cache: true,
+        session: Some(sid),
+        prompt_ids: &new_prompt,
+        img_spans: &[],
+        positions: &new_positions,
+        positions_gap: false,
+        deletion: Some(RequestDeletionFact {
+            first_a: Some(del.a),
+            total_tokens: del.b - del.a,
+        }),
+        deletion_ranges: &[del],
+        session_busy: false,
+    };
+    let plan = bank
+        .plan_request_prefix(&facts)
+        .expect("plan_request_prefix");
+    assert_eq!(
+        plan.resident_cached,
+        6 * page,
+        "复用前缀+幸存 suffix 都应计 resident"
+    );
+    assert_eq!(plan.cached, 6 * page, "cached 不得虚高到把删掉的页也算进来");
+
+    let qplan = bank
+        .plan_queued_prefix(&facts)
+        .expect("plan_queued_prefix")
+        .expect("删图轮也必须可刷新（不得返回 None）");
+    assert_eq!(qplan.resident_cached, 6 * page);
+    assert_eq!(qplan.cached, 6 * page);
+
+    let queued_prompt = crate::ProtectPromptFact {
+        session: sid,
+        prompt_ids: &new_prompt,
+        img_spans: &[],
+        positions: &new_positions,
+        positions_gap: false,
+        deletion_first_a: Some(del.a),
+        deletion_ranges: &[del],
+    };
+    let protect = bank
+        .protect_admission(page, true, &[], &[], Some(queued_prompt))
+        .expect("protect_admission");
+    let mut expect_hashes: Vec<ChainHash> = Vec::new();
+    for b in [0usize, 1, 4, 5, 6, 7] {
+        expect_hashes.push(hashes[b]);
+    }
+    for h in &expect_hashes {
+        assert!(protect.chains.contains(h), "复用旧页必须在保护面");
+    }
+    for b in [2usize, 3] {
+        assert!(
+            !protect.chains.contains(&hashes[b]),
+            "被删除页不得整链全保护（否则准入双算）"
+        );
+    }
+    assert!(
+        protect
+            .snaps
+            .contains(&SnapKey::at_boundary(hashes[old_blocks - 1])),
+        "leave-gap 恢复点快照必须在保护面"
+    );
+}

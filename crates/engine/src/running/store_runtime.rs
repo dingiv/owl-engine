@@ -736,11 +736,18 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
         let (cs, new_slots, pieces, table) = {
             let mut plan = None;
             for attempt in 0..3 {
-                match self.memory.bank.plan_onload(&chains) {
-                    Ok(p) => {
-                        plan = Some((p.chains, p.slots, p.pieces, p.table));
-                        break;
-                    }
+                let planned = self.memory.bank.plan_onload(&chains);
+                match planned {
+                    Ok(spec) => match self.memory.bank.begin_onload_plan(spec) {
+                        Ok(p) => {
+                            plan = Some((p.chains, p.slots, p.pieces, p.table));
+                            break;
+                        }
+                        Err(owl_store::StoreError::Exhausted(_)) if attempt < 2 => {
+                            // begin 阶段槽被并发吃掉（单线程通常无）：走下方腾位重试。
+                        }
+                        Err(e) => return Err(e.into()),
+                    },
                     Err(owl_store::StoreError::Exhausted(_)) if attempt < 2 => {
                         // 计划后、真正分配前被同拍并发 turn 吃掉了槽：
                         // 先按精确缺口从 idle 尾部卸载，再走 store 的普通腾位，

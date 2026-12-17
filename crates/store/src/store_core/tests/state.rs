@@ -790,7 +790,17 @@ fn snapshot_offload_evicts_kv_host_when_shared_pool_full() {
     r.snapshot
         .state
         .register_snap(k, BLOCK_BYTES, Tier::Gpu, SnapDurability::Durable);
-    let (_pieces, table) = r.plan_snap_offload(k, 0).expect("快照应让 KV 让位");
+    let _p = r.plan_snap_offload(k, 0).expect("纯计划可出片");
+    assert!(
+        r.begin_snap_offload().is_err(),
+        "宿主满时 begin 必须 Exhausted，plan 不偷偷逐宿主"
+    );
+    let relief = r.plan_snap_host_reclaim(k).expect("快照下沉宿主让位计划");
+    assert_eq!(relief.kv_chains, vec![kv], "store 选宿主 KV 冷块让位");
+    assert!(r.kv_blocks.host_contains(kv), "plan 零副作用");
+    r.commit_host_relief(&relief).expect("提交让位");
+    let _pieces = r.plan_snap_offload(k, 0).expect("让位后快照计划");
+    let table = r.begin_snap_offload().expect("借宿主槽台");
     r.commit_snap_offload(k, table).expect("落账");
     assert_eq!(r.snapshot.state.locate(k), Some(Tier::Host));
     assert!(r.snapshot.host.get(k).is_some());
@@ -840,7 +850,12 @@ fn snap_offload_reuses_host_block_near_capacity() {
     r.snapshot
         .state
         .register_snap(new, BLOCK_BYTES, Tier::Gpu, SnapDurability::Durable);
-    let (_pieces, table) = r.plan_snap_offload(new, 0).expect("下沉计划");
+    let relief = r.plan_snap_host_reclaim(new).expect("近满复用计划");
+    assert_eq!(relief.snap_keys.len(), 1, "store 选一条最冷宿主快照复用");
+    assert_eq!(r.snapshot.host.evicted_bytes(), 0, "plan 零副作用");
+    r.commit_host_relief(&relief).expect("逐旧快照");
+    let _pieces = r.plan_snap_offload(new, 0).expect("下沉计划");
+    let table = r.begin_snap_offload().expect("借宿主槽台");
     r.commit_snap_offload(new, table).expect("落账");
 
     assert_eq!(r.snapshot.host.used_bytes(), 3 * BLOCK_BYTES, "块数不增长");
@@ -909,7 +924,12 @@ fn host_pressure_demotes_disk_backed_snapshot_instead_of_dropping_it() {
     r.snapshot
         .state
         .register_snap(k2, BLOCK_BYTES, Tier::Gpu, SnapDurability::Durable);
-    let (_pieces, table) = r.plan_snap_offload(k2, 1).expect("k2 下沉计划");
+    let relief = r.plan_snap_host_reclaim(k2).expect("k2 宿主让位计划");
+    assert_eq!(relief.snap_keys, vec![k1]);
+    assert_eq!(r.snapshot.state.locate(k1), Some(Tier::Host), "plan 零副作用");
+    r.commit_host_relief(&relief).expect("提交 k1 让位");
+    let _pieces = r.plan_snap_offload(k2, 1).expect("k2 下沉计划");
+    let table = r.begin_snap_offload().expect("借宿主槽台");
     r.commit_snap_offload(k2, table).expect("k2 落主机");
 
     assert_eq!(

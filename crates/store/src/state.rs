@@ -626,6 +626,16 @@ impl StateStore {
         }
     }
 
+    /// **重分类纯查询**：键是否可重分类（在账且非 Transient）。
+    ///
+    /// 与 [`Self::reclassify_snap_for_session`] 的失败判据逐条同源，
+    /// 但零状态变更 —— 供 `plan_*` 在提交前算出“实际可用键”。
+    pub fn snap_reclassifiable(&self, key: SnapKey) -> bool {
+        self.snaps
+            .get(&key)
+            .is_some_and(|e| e.durability != SnapDurability::Transient)
+    }
+
     /// **重分类并登记会话 holder**（A1；carry/reconcile 单源）。
     ///
     /// 与 [`Self::reclassify_snap`] 的区别：除了改角色，还把 `Session(session)`

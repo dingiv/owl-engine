@@ -207,6 +207,42 @@ impl PrefixTree {
         }
     }
 
+    /// **纯查询命中**（不 touch、不改 LRU）：plan_* 路径专用。
+    /// 与 [`Self::matched_blocks`] 匹配语义逐位相同，只省副作用。
+    pub(crate) fn lookup_blocks(&self, tokens: &[u32], tags: &[BlockTag]) -> PrefixMatch {
+        if !self.enabled() {
+            return PrefixMatch::default();
+        }
+        let full = tokens.len() / self.block_tokens;
+        if full == 0 {
+            return PrefixMatch::default();
+        }
+        if !tags.is_empty() && tags.len() < full {
+            return PrefixMatch::default();
+        }
+        let mut matched = 0usize;
+        let mut parent = ChainHash::new(0);
+        let mut tail = None;
+        for block in tokens.chunks(self.block_tokens).take(full) {
+            let tag = tags.get(matched).copied().unwrap_or(0);
+            let hash = hash_block(parent, block, tag);
+            match self.entries.get(&hash) {
+                Some(e) if e.fingerprint == content_fingerprint(block, tag) => {
+                    matched += 1;
+                    parent = hash;
+                    tail = Some(hash);
+                }
+                _ => break,
+            }
+        }
+        let blocks = tail.map(|t| self.chain_of(t)).unwrap_or_default();
+        PrefixMatch {
+            matched_blocks: matched,
+            blocks,
+            tail,
+        }
+    }
+
     /// 链块序(从根走到 `tail`;逻辑序,含 `slot = None` 的 host 格)。
     pub(crate) fn chain_of(&self, tail: ChainHash) -> Vec<MatchedBlock> {
         let mut out = Vec::new();

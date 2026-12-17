@@ -179,7 +179,9 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             .spec_rt
             .draft_rope
             .as_ref()
-            .expect("draft rope")
+            .ok_or_else(|| ModelError::EngineInvariant {
+                what: "draft encode: DFlash2 draft_rope 未装配".into(),
+            })?
             .clone();
         let t = tap_views[0].shape()[0];
         let f32b = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|f| f.to_le_bytes()).collect() };
@@ -201,7 +203,12 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         // —— 降级档同步 8 步一跳，跳出来的洞不许被当成"已写"。TP 两 rank 同参
         // ⇒ 幂等；读方只读 rank0 那份。
         self.draft_cover.extend(base, t);
-        let leaves = self.pool.dflash_kv_leaves(ring).expect("dflash 池");
+        let leaves =
+            self.pool
+                .dflash_kv_leaves(ring)
+                .ok_or_else(|| ModelError::EngineInvariant {
+                    what: format!("draft encode: dflash 池缺 ring {ring}"),
+                })?;
         let bt = self.pool.bt_leaf_flat();
         // **逐层表必须共享 Htod**（2026-11-13）：DFlash2 的 5 层 encode 用
         // 同一份 `slots`/`kv_lens`（只依赖 base/t，不依赖层），旧实现把

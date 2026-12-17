@@ -402,47 +402,21 @@ impl StoreCore {
     ///
     /// 调用方须先确认 `state=Host` 且 `snap_drop_allowed`；本方法只做
     /// 宿主物理 + 状态层的同刻变更，零 I/O。
-    fn evict_snap_host_tier(&mut self, key: SnapKey) -> StoreResult<()> {
+    pub(crate) fn evict_snap_host_tier(&mut self, key: SnapKey) -> StoreResult<()> {
         self.snapshot.host.evict(key)?;
         if self.disk.snap_disk_contains(key) {
             self.snapshot.state.set_tier(key, Tier::Disk)?;
         } else {
-            let _ = self.snapshot.state.drop_snap_force(key)?;
+            let (bytes, holders) = self.snapshot.state.drop_snap_force(key)?;
+            if !holders.is_empty() {
+                owl_shared::log_debug!(
+                    "store",
+                    "evict_snap_host_tier: 强制出账快照 {key:?} 丢弃 {} 个 holder（{bytes}B）",
+                    holders.len()
+                );
+            }
         }
         Ok(())
-    }
-
-    /// **逐出一条状态快照域宿主快照**（共享池让位/复用宿主块用；纯账）。
-    ///
-    /// 出序 = `order_snap_victims`（Transient → History → Tail + 策略）；
-    /// 返回被逐键（None = 没有可逐候选）。
-    /// 盘上有副本时只降层，不整体丢弃（见 [`Self::evict_snap_host_tier`]）。
-    fn evict_one_snap_host(&mut self, protect: &[SnapKey]) -> StoreResult<Option<SnapKey>> {
-        let cands: Vec<EvictCandidate> = self
-            .snapshot
-            .state
-            .evict_candidates(protect)
-            .into_iter()
-            .filter(|c| {
-                c.tier == Tier::Host
-                    && c.snap
-                        .is_some_and(|k| self.snapshot.state.snap_drop_allowed(k))
-            })
-            .collect();
-        if cands.is_empty() {
-            return Ok(None);
-        }
-        let victim = crate::hooks::order_snap_victims(
-            self.gate.evict.as_ref(),
-            cands,
-            &self.snapshot.state,
-        )?
-        .into_iter()
-        .filter_map(|c| c.snap)
-        .next();
-        let Some(v) = victim else { return Ok(None) };
-        self.evict_snap_host_tier(v)?;
-        Ok(Some(v))
     }
 
     /// **快照下沉计划**(设备槽 `slot` 上的快照 → 宿主)。
@@ -453,10 +427,10 @@ impl StoreCore {
     /// 一条 ⇒ 全下沉 = 每 token 数 MiB 级 PCIe 流量,不可承受。拒语即事实
     /// (调用方回落已有"沉不下⇒丢"路;见 [`SnapDurability`])。
     pub fn plan_snap_offload(
-        &mut self,
+        &self,
         key: SnapKey,
         slot: u32,
-    ) -> StoreResult<(Vec<Vec<SwapPiece>>, SlotTable)> {
+    ) -> StoreResult<Vec<Vec<SwapPiece>>> {
         let bytes = self
             .snapshot
             .state
@@ -475,101 +449,9 @@ impl StoreCore {
                 self.world
             )));
         }
-        // **宿主满 ⇒ 先逐最冷**(2026-10-19 政策补口;G3 定档轮实测立案)。
-        //
-        // 旧行为:`acquire()` 预算越界直接 `Exhausted` ⇒ 调用方回落"丢**新**
-        // 快照" ⇒ **宿主梯从不逐出**。实测后果:开机做过几轮会话后,3 GB 宿主
-        // 梯被旧链边界占满 ⇒ 14k prompt 的 28 个边界里 **18 个被丢** ⇒ 后来
-        // 的"部分前缀"复用面从 ~97% 塔到 29%(7k 共享只复用 2k = 白重算 5k
-        // token ≈ 5 s/请求)。
-        //
-        // 政策 = **同一份快照出序**(`order_snap_victims`):先按 `SnapRole`
-        // 角色(`Transient → Extra → 老 Binary → Dense`),同档再交给
-        // `EvictPolicy`。只比 `Tier::Host` 的候选,排序后取第一个。
-        //
-        // 不能直接 `self.gate.evict.order`:那会绕过角色,宿主满时可能先丢
-        // 一条 Tail 尾锚点,却留下更冷的 History。代价说明:先逐后搬 ⇒ 若接下来
-        // 的 DMA 失败(`abort_snap_offload`),被逐条目已丢(比"丢新条目"代价小
-        // —— 它本来就在淘汰序最前)。
-        // **TTFT 保护（2026-11-18 现场）**：宿主块是 pageable 大块，池接近
-        // 容量时新分配/首次触碰会偶发数秒级停顿；`prefill.bnd` 曾实测
-        // `srv.swap.out.put` 5.8s ⇒ 首 token 门超时。若本账域已接近 3/4 容量
-        // 且空转表为空，先逐一条最冷宿主快照，**复用它的宿主块**，避免在
-        // prefill 关键路径上分配新大块。旧快照按 LRU/角色出序，代价可见。
-        let reuse_floor = self.snapshot.host.budget_bytes().saturating_mul(3) / 4;
-        if self.snapshot.host.free_bytes() == 0 && self.snapshot.host.used_bytes() >= reuse_floor {
-            if let Some(v) = self.evict_one_snap_host(&[key])? {
-                owl_shared::metrics::with_metrics_store(|m| {
-                    m.counter_add("store.snap.host_reuse_evict", 1, file!(), line!());
-                });
-                owl_shared::log_debug!(
-                    "store",
-                    "宿主快照近满 ⇒ 逐 {v:?} 复用宿主块(避免 prefill 路径新分配大块)"
-                );
-            }
-        }
-        let last = self.snapshot.host.used_bytes();
-        let mut guard = 0usize;
-        let buf = loop {
-            match self.snapshot.host.acquire() {
-                Ok(b) => break b,
-                Err(StoreError::Exhausted(why)) => {
-                    let cands: Vec<EvictCandidate> = self
-                        .snapshot
-                        .state
-                        .evict_candidates(&[])
-                        .into_iter()
-                        .filter(|c| {
-                            c.tier == Tier::Host
-                                && c.snap
-                                    .is_some_and(|k| self.snapshot.state.snap_drop_allowed(k))
-                        })
-                        .collect();
-                    if cands.is_empty() {
-                        // **共享池**：快照自己无可逐时，让 KV 块账房的宿主副本让位。
-                        // 先逐 KV 最冷（内容丢失；若盘层可用，计划面通常已先搬盘），
-                        // 再把 KV 空转缓冲真正 drop 掉 —— 空转缓冲仍占共享预算，
-                        // 不 drop 就只是把账从驻留挪到 free，腾不出给快照。
-                        let need_slots = self
-                            .snap_file_bytes()
-                            .div_ceil(self.kv_blocks.host_slot_bytes().max(1));
-                        let protect = self.kv_blocks.chain_blocks(key.boundary());
-                        let dropped = self.kv_blocks.host_relieve(need_slots, &protect)?;
-                        self.kv_blocks.host_drop_free();
-                        // KV 空转缓冲也可能占着共享预算；drop 后仍有位就继续。
-                        if dropped == 0 && self.snapshot.host.free_slots()? == 0 {
-                            // 宿主账与层账不一致(账说满而层无可逐)—— 不许静默
-                            return Err(StoreError::Invariant(format!(
-                                "宿主梯满且无 Host 层候选可逐({why};层账={last}B)"
-                            )));
-                        }
-                        continue;
-                    }
-                    let v = crate::hooks::order_snap_victims(
-                        self.gate.evict.as_ref(),
-                        cands,
-                        &self.snapshot.state,
-                    )?
-                    .into_iter()
-                    .filter_map(|c| c.snap)
-                    .next()
-                    .ok_or_else(|| StoreError::Invariant("驱逐候选缺 snap 键".into()))?;
-                    self.evict_snap_host_tier(v)?;
-                    guard += 1;
-                    if guard > 16 {
-                        return Err(StoreError::Invariant(
-                            "宿主梯逐出循环超限(16):预算与释放字节不一致".into(),
-                        ));
-                    }
-                }
-                Err(e) => return Err(e),
-            }
-        };
         let all = (0..self.world.max(1))
             .map(|plane| {
                 let mut pieces = self.snap_pieces(slot, plane)?;
-                // 片在宿主槽内**首尾相接**(每条快照 = 一个槽 × world 平面)
-                // 平面基址 = 该 rank 的快照字节(漏了 = peer 覆盖 rank0 的内容)
                 let mut off = plane * self.snapshot.bytes;
                 for p in &mut pieces {
                     p.conn_off = off;
@@ -578,7 +460,59 @@ impl StoreCore {
                 Ok(pieces)
             })
             .collect::<StoreResult<Vec<_>>>()?;
-        Ok((all, SlotTable::one(buf)))
+        Ok(all)
+    }
+
+    /// 显式借本次快照下沉的宿主槽台（begin 阶段副作用）。
+    pub fn begin_snap_offload(&mut self) -> StoreResult<SlotTable> {
+        Ok(SlotTable::one(self.snapshot.host.acquire()?))
+    }
+
+    /// **快照下沉前的宿主让位计划（纯查询）**：宿主无空槽，或接近容量且
+    /// 无空转块时，按 store 政策选出要逐出/降层的宿主快照；无快照可逐时
+    /// 才让 KV 宿主冷面让位。engine 执行 `commit_host_relief` 后重试下沉。
+    pub fn plan_snap_host_reclaim(&self, key: SnapKey) -> StoreResult<crate::HostReliefPlan> {
+        let host = &self.snapshot.host;
+        let free = host.free_slots()?;
+        let reuse_floor = host.budget_bytes().saturating_mul(3) / 4;
+        let reuse_block = host.free_bytes() == 0 && host.used_bytes() >= reuse_floor;
+        if free > 0 && !reuse_block {
+            return Ok(crate::HostReliefPlan::default());
+        }
+        let cands: Vec<crate::policy::EvictCandidate> = self
+            .snapshot
+            .state
+            .evict_candidates(&[key])
+            .into_iter()
+            .filter(|c| {
+                c.tier == Tier::Host
+                    && c.snap
+                        .is_some_and(|k| self.snapshot.state.snap_drop_allowed(k))
+            })
+            .collect();
+        if !cands.is_empty() {
+            let victim = crate::hooks::order_snap_victims(
+                self.gate.evict.as_ref(),
+                cands,
+                &self.snapshot.state,
+            )?
+            .into_iter()
+            .find_map(|c| c.snap);
+            if let Some(v) = victim {
+                return Ok(crate::HostReliefPlan {
+                    kv_chains: Vec::new(),
+                    snap_keys: vec![v],
+                });
+            }
+        }
+        if free > 0 {
+            return Ok(crate::HostReliefPlan::default());
+        }
+        let need_slots = self
+            .snap_file_bytes()
+            .div_ceil(self.kv_blocks.host_slot_bytes().max(1));
+        let protect = self.kv_blocks.chain_blocks(key.boundary());
+        self.plan_host_relief(need_slots, &protect)
     }
 
     /// **快照下沉记账**(搬运成功后;纯 host):内容落宿主 + 换层。
@@ -649,21 +583,23 @@ impl StoreCore {
         Ok(())
     }
 
-    /// **快照下沉回滚**(搬运失败):宿主缓冲随失败的 connector 释放,层不动。
-    pub fn abort_snap_offload(&mut self, _key: SnapKey) {}
+    /// **快照下沉回滚**(搬运失败):宿主缓冲随失败的 connector 释放,层不动；
+    /// begin 借出的 outstanding 计数需显式归还（否则后续预算少一块）。
+    pub fn abort_snap_offload(&mut self, _key: SnapKey) {
+        self.snapshot.host.cancel_staging(1);
+    }
 
     /// **快照回灌计划**(宿主 → 设备槽 `slot`)。
     pub fn plan_snap_onload(
-        &mut self,
+        &self,
         key: SnapKey,
         slot: u32,
-    ) -> StoreResult<(Vec<Vec<SwapPiece>>, SlotTable)> {
-        owl_shared::log_debug!(
-            "snap-trace",
-            "onload←Host {key:?} slot={slot} 宿主在场={}",
-            self.snapshot.host.get(key).is_some()
-        );
-        let buf = self.snapshot.host.take(key)?;
+    ) -> StoreResult<Vec<Vec<SwapPiece>>> {
+        if self.snapshot.state.locate(key) != Some(Tier::Host)
+            || !self.snapshot.host.contains(key)
+        {
+            return Err(StoreError::Unknown(format!("快照 {key:?} 不在宿主层")));
+        }
         let all = (0..self.world.max(1))
             .map(|plane| {
                 let mut pieces = self.snap_pieces(slot, plane)?;
@@ -675,7 +611,12 @@ impl StoreCore {
                 Ok(pieces)
             })
             .collect::<StoreResult<Vec<_>>>()?;
-        Ok((all, SlotTable::one(buf)))
+        Ok(all)
+    }
+
+    /// 显式取出宿主内容作为回灌槽台（begin 阶段副作用）。
+    pub fn begin_snap_onload(&mut self, key: SnapKey) -> StoreResult<SlotTable> {
+        Ok(SlotTable::one(self.snapshot.host.take(key)?))
     }
 
     /// **快照回灌记账**(搬运成功后):缓冲回池 + 层回设备。

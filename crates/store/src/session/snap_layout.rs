@@ -165,14 +165,14 @@ impl Store {
     /// 3. 旧键按 offset carry（`offset_carry` = 坐标是否可映射；leave-gap/
     ///    删图轮为 false）；
     /// 4. 旧尾/复用键补位（布局点存在但 carry 不到时补上）；
-    /// 5. 逐键 `reclassify_snap_for_session`（角色/会话 holder 同步）；
+    /// 5. 逐键纯检查可重分类性（角色/会话 holder 的提交归 `commit_turn_snap_layout`）；
     /// 6. 布局外 Durable 旧键 → `drop_keys`（过滤硬保护面 / 最新 Tail /
     ///    已不在账），engine 只负责按票释放设备槽。
     ///
     /// `offset_carry=false` 时**不出 drop 票**：坐标不可映射的轮次不在这里
     /// 做清账（避免把另一套坐标的键误删）。
     pub fn plan_turn_snap_layout(
-        &mut self,
+        &self,
         session: u64,
         input: &TurnSnapLayoutInput<'_>,
     ) -> crate::StoreResult<TurnSnapLayout> {
@@ -233,17 +233,12 @@ impl Store {
                 }
             }
         }
-        // 角色/会话 holder 同步（键已不在账 = 正常逐出，清掉残影）。
+        // 角色/会话 holder 可重分类性（纯查询；真正改账在 commit）。
         let mut reclassified = 0usize;
         let mut reclass_miss = 0usize;
-        for (i, slot) in keys.iter_mut().enumerate() {
+        for slot in keys.iter_mut() {
             let Some(key) = *slot else { continue };
-            if self
-                .core
-                .snapshot
-                .state
-                .reclassify_snap_for_session(session, key, layout.roles[i])
-            {
+            if self.core.snapshot.state.snap_reclassifiable(key) {
                 reclassified += 1;
             } else {
                 *slot = None;
@@ -280,6 +275,45 @@ impl Store {
             effective_density_pages: layout.effective_density_pages,
             missing_anchors: layout.missing_anchors,
         })
+    }
+
+    /// **提交快照布局**：把 `plan_turn_snap_layout` 选中的键重分类到会话
+    /// holder/角色。`plan_*` 自身零副作用；engine 拿到计划后调用本方法改账。
+    ///
+    /// 校验三列等长；若计划后某键消失/变 Transient，会从 `layout.keys`
+    /// 清掉并计入实际 miss（不留下“计划说在、账上无”的半态）。
+    pub fn commit_turn_snap_layout(
+        &mut self,
+        session: u64,
+        layout: &mut TurnSnapLayout,
+    ) -> crate::StoreResult<()> {
+        if layout.points.len() != layout.roles.len() || layout.points.len() != layout.keys.len() {
+            return Err(crate::StoreError::Invariant(format!(
+                "commit_turn_snap_layout: 三列不等长 points={} roles={} keys={}",
+                layout.points.len(),
+                layout.roles.len(),
+                layout.keys.len()
+            )));
+        }
+        let mut reclassified = 0usize;
+        let mut reclass_miss = 0usize;
+        for (i, slot) in layout.keys.iter_mut().enumerate() {
+            let Some(key) = *slot else { continue };
+            if self
+                .core
+                .snapshot
+                .state
+                .reclassify_snap_for_session(session, key, layout.roles[i])
+            {
+                reclassified += 1;
+            } else {
+                *slot = None;
+                reclass_miss += 1;
+            }
+        }
+        layout.reclassified = reclassified;
+        layout.reclass_miss = reclass_miss;
+        Ok(())
     }
 
     /// 快照捕获入账。

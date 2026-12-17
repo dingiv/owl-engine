@@ -556,7 +556,9 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                     face.dtoh(&scratch, &mut buf[k * blk_bytes..(k + 1) * blk_bytes])
                         .await?;
                 }
-                let _ = face.free(&[scratch.id]).await;
+                if let Err(e) = face.free(&[scratch.id]).await {
+                    owl_shared::log_warn!("executor", "释放临时 scratch 失败（继续收尾）: {e}");
+                }
                 kv[slot] = fnv1a64(&buf[..blk_bytes * want]);
                 if slot == 0 {
                     nz = buf[..blk_bytes * want].iter().filter(|b| **b != 0).count();

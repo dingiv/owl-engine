@@ -431,6 +431,25 @@ impl KvBlockStore {
         })
     }
 
+    /// **纯查询命中**（不 touch/不记 hit-miss）：plan_* 零副作用路径用。
+    pub fn lookup_prefix_tagged(
+        &self,
+        tokens: &[u32],
+        tags: &[crate::kv::BlockTag],
+    ) -> StoreResult<ChainHit> {
+        let pm: PrefixMatch = self.kv.lookup_prefix_tagged(tokens, tags);
+        if pm.matched_blocks == 0 {
+            return Ok(ChainHit::default());
+        }
+        let slots: Vec<Option<u32>> = pm.blocks.iter().map(|b| b.slot).collect();
+        let hashes = pm.blocks.iter().map(|b| b.chain).collect();
+        Ok(ChainHit {
+            matched_blocks: pm.matched_blocks,
+            slots,
+            hashes,
+        })
+    }
+
     /// 块表增长（**纯分配**；腾位已归 engine 的 `StoreHook::Acquire(Grow)`）。
     ///
     /// 池不足 ⇒ 响亮 `Exhausted`（带链名）；不再逐缓存、不再丢宿主副本。
@@ -576,7 +595,11 @@ impl KvBlockStore {
     /// 错误原样上抛（不许吞），调用方按“下沉未完成”整笔回滚/收摊。
     pub fn put_host(&mut self, chain: ChainHash, buf: crate::host::HostBlock) -> StoreResult<()> {
         self.host.put(chain, buf)?;
-        let _ = self.kv.mark_host(chain)?;
+        // 第二步失败 = 宿主已有副本、设备绑定仍在（错误必须上抛，不许吞）。
+        let old_slot = self.kv.mark_host(chain)?;
+        if let Some(slot) = old_slot {
+            owl_shared::log_debug!("kv-move", "put_host: {chain:?} 摘设备槽 {slot} 并归还池");
+        }
         Ok(())
     }
 
@@ -730,6 +753,13 @@ impl KvBlockStore {
     /// **宿主让位计数**(执行面兜底真删的块数;>0 = 计划面曾乐观/滞后)。
     pub fn host_relief_blocks(&self) -> u64 {
         self.ops.host_relief_blocks
+    }
+
+    /// 记录宿主让位实际丢掉的 KV 块数（commit 现场调用；统计口径同 `host_relieve`）。
+    pub fn record_host_relief(&mut self, n: usize) {
+        if n > 0 {
+            self.ops.host_relief_blocks += n as u64;
+        }
     }
 
     /// **宿主副本缺失**计数(幂等删除;>0 = 树账说宿主、内容已不在)。
@@ -951,7 +981,12 @@ impl KvBlockStore {
                         "块 {chain:?}(槽 {slot})引用 {refs} > 1,不可驱逐(活跃面)"
                     )));
                 }
-                let _ = self.kv.drop_entry(chain)?; // 内部 decref ⇒ 槽回池
+                let removed = self.kv.drop_entry(chain)?; // 内部 decref ⇒ 槽回池
+                if removed.is_none() {
+                    return Err(StoreError::Invariant(format!(
+                        "drop_cached: 块 {chain:?} 定位为 Gpu 但树条目已消失"
+                    )));
+                }
             }
             Some(crate::tier::Tier::Host) => {
                 // 宿主副本已不在 = 目标状态已达成（2026-10-25 粘性毒化案）。
@@ -969,10 +1004,18 @@ impl KvBlockStore {
                     }
                     Err(e) => return Err(e),
                 }
-                let _ = self.kv.drop_entry(chain)?;
+                if self.kv.drop_entry(chain)?.is_none() {
+                    return Err(StoreError::Invariant(format!(
+                        "drop_cached: 块 {chain:?} 定位为 Host 但树条目已消失"
+                    )));
+                }
             }
             Some(crate::tier::Tier::Disk) => {
-                let _ = self.kv.drop_entry(chain)?;
+                if self.kv.drop_entry(chain)?.is_none() {
+                    return Err(StoreError::Invariant(format!(
+                        "drop_cached: 块 {chain:?} 定位为 Disk 但树条目已消失"
+                    )));
+                }
             }
             None => return Err(StoreError::Unknown(format!("块 {chain:?} 不在账里"))),
         }
@@ -1508,7 +1551,7 @@ pub struct OutPlan {
 /// 纯 host(算片 + 借台);无票块**不影响**有票块;全无票 ⇒ `blocks` 为空、
 /// 不借宿主台(调用方零副作用即可早退)。
 pub fn plan_offload_blocks(
-    kv_blocks: &mut KvBlockStore,
+    kv_blocks: &KvBlockStore,
     chains: &[ChainHash],
 ) -> StoreResult<BlockOutPlan> {
     kv_blocks.pieces()?; // 未注册布局 = 先拒
@@ -1537,16 +1580,28 @@ pub fn plan_offload_blocks(
             skipped,
         });
     }
-    let bufs = kv_blocks.host.lend_slots(blocks.len())?; // 预算在借台处查(超界零副作用)
     let pieces = (0..kv_blocks.planes)
         .map(|p| out_pieces(kv_blocks, &blocks, p))
         .collect::<StoreResult<Vec<_>>>()?;
     Ok(BlockOutPlan {
         blocks,
         pieces,
-        table: SlotTable::new(bufs),
+        table: SlotTable::new(Vec::new()),
         skipped,
     })
+}
+
+/// 逐块下沉的显式宿主槽台预留。
+pub fn begin_offload_blocks(
+    kv_blocks: &mut KvBlockStore,
+    plan: &mut BlockOutPlan,
+) -> StoreResult<()> {
+    if plan.table.len() == plan.blocks.len() && !plan.blocks.is_empty() {
+        return Ok(());
+    }
+    let bufs = kv_blocks.host.lend_slots(plan.blocks.len())?;
+    plan.table = SlotTable::new(bufs);
+    Ok(())
 }
 
 /// **宿主占位符**(B-3e-2):会话块表里表示"该块内容在宿主层、无设备槽"的哨兵。
@@ -1622,7 +1677,7 @@ impl ReadPlan {
 
 /// **逐块只读出片**（见 [`ReadPlan`]）。纯 host、零 I/O、**不改任何账**。
 pub fn plan_read_blocks(
-    kv_blocks: &mut KvBlockStore,
+    kv_blocks: &KvBlockStore,
     chains: &[ChainHash],
 ) -> StoreResult<ReadPlan> {
     kv_blocks.pieces()?; // 未注册布局 = 先拒
@@ -1648,8 +1703,6 @@ pub fn plan_read_blocks(
             skipped,
         });
     }
-    // 与下沉共用同一口借台（预算在借台处查，超界零副作用）
-    let bufs = kv_blocks.host.lend_slots(blocks.len())?;
     let pieces = (0..kv_blocks.planes)
         .map(|p| out_pieces(kv_blocks, &blocks, p))
         .collect::<StoreResult<Vec<_>>>()?;
@@ -1657,9 +1710,19 @@ pub fn plan_read_blocks(
         chains: blocks.iter().map(|(c, _)| *c).collect(),
         blocks,
         pieces,
-        table: SlotTable::new(bufs),
+        table: SlotTable::new(Vec::new()),
         skipped,
     })
+}
+
+/// 只读拷贝的显式宿主槽台预留。
+pub fn begin_read_blocks(kv_blocks: &mut KvBlockStore, plan: &mut ReadPlan) -> StoreResult<()> {
+    if plan.table.len() == plan.blocks.len() && !plan.blocks.is_empty() {
+        return Ok(());
+    }
+    let bufs = kv_blocks.host.lend_slots(plan.blocks.len())?;
+    plan.table = SlotTable::new(bufs);
+    Ok(())
 }
 
 /// 归还只读计划的宿主缓冲（内容已消费完；**调用方传入 swap 回执的槽台**）。
@@ -1707,7 +1770,7 @@ pub fn reclaim_slot_table(conn: Box<dyn Connector + Send>) -> StoreResult<SlotTa
 /// **换出计划**:整条链(§14.6 粒度律)—— 先整条校验(`chain_down_span`)再算片;
 /// 已在宿主的块**幂等跳过**(同链/他链已搬走它)。
 /// 活跃面(设备块引用 > 1)或无可搬块 ⇒ `Busy`(**零副作用**,调用方跳过该条)。
-pub fn plan_offload(kv_blocks: &mut KvBlockStore, tail: ChainHash) -> StoreResult<OutPlan> {
+pub fn plan_offload(kv_blocks: &KvBlockStore, tail: ChainHash) -> StoreResult<OutPlan> {
     kv_blocks.pieces()?; // 未注册布局 = 先拒
     kv_blocks.kv.chain_down_span(tail).ok_or_else(|| {
         StoreError::Busy(format!(
@@ -1724,15 +1787,25 @@ pub fn plan_offload(kv_blocks: &mut KvBlockStore, tail: ChainHash) -> StoreResul
     if blocks.is_empty() {
         return Err(StoreError::Busy(format!("链 {tail:?} 没有可搬的设备块")));
     }
-    let bufs = kv_blocks.host.lend_slots(blocks.len())?; // 预算在借台处查(超界零副作用)
     let pieces = (0..kv_blocks.planes)
         .map(|p| out_pieces(kv_blocks, &blocks, p))
         .collect::<StoreResult<Vec<_>>>()?;
+    // 纯计划：宿主槽台由 `begin_offload` 显式借；plan 不碰宿主账。
     Ok(OutPlan {
         blocks,
         pieces,
-        table: SlotTable::new(bufs),
+        table: SlotTable::new(Vec::new()),
     })
+}
+
+/// 显式借宿主暂存槽台（begin 阶段副作用；失败零半态）。
+pub fn begin_offload(kv_blocks: &mut KvBlockStore, plan: &mut OutPlan) -> StoreResult<()> {
+    if plan.table.len() == plan.blocks.len() && !plan.blocks.is_empty() {
+        return Ok(());
+    }
+    let bufs = kv_blocks.host.lend_slots(plan.blocks.len())?;
+    plan.table = SlotTable::new(bufs);
+    Ok(())
 }
 
 /// **换出记账**(搬运成功后调用;纯 host):内容装回宿主层 + 摘绑定还槽 + 计数。
@@ -1794,6 +1867,9 @@ pub fn commit_offload(
 /// 槽台随失败的 connector 一起消失(内存释放),不在此回收。
 /// 不短路:每条都走完(半删 = 假账);返回第一处错误(`drop_entry` 的错 = 池引用账失衡)。
 pub fn abort_offload(kv_blocks: &mut KvBlockStore, blocks: &[(ChainHash, u32)]) -> StoreResult<()> {
+    // begin 借出的宿主槽台随失败的 connector 消失；归还 outstanding 计数，
+    // 防止预算被幽灵占用。
+    kv_blocks.host.cancel_staging(blocks.len());
     // 显式循环而不是 `try_fold`：后者遇错即停，会留下半删账。
     let mut first = Ok(());
     for (chain, _) in blocks {
@@ -1814,20 +1890,49 @@ pub fn abort_offload(kv_blocks: &mut KvBlockStore, blocks: &[(ChainHash, u32)]) 
 /// **一个 turn 失败后整台粘性毒化**(只能重启)。根因就是这里:
 /// 回灌失败时(i)宿主内容必须原样放回,(ii)不能用 recycle(那是“丢弃”语义)。
 /// 回归门:`plan_onload_slot_exhaustion_keeps_host_content`。
-pub fn plan_onload(kv_blocks: &mut KvBlockStore, chains: &[ChainHash]) -> StoreResult<InPlan> {
+pub fn plan_onload(kv_blocks: &KvBlockStore, chains: &[ChainHash]) -> StoreResult<InPlan> {
     if chains.is_empty() {
         return Ok(InPlan {
             chains: Vec::new(),
             slots: Vec::new(),
-            // 每平面一组空片(engine 的 `pieces.len() == world` 不变量)
             pieces: (0..kv_blocks.planes).map(|_| Vec::new()).collect(),
             table: SlotTable::new(Vec::new()),
         });
     }
-    kv_blocks.pieces()?; // 未注册布局 = 先拒(别先动宿主)
-                         // **零副作用预检**：槽不够时先拒，不能让“已从宿主 take 一半”的
-                         // 半态交给回滚（回滚失败就是账/内容分叉）。调用方应重新
-                         // pool_housekeeping 腾槽后再来。
+    kv_blocks.pieces()?; // 未注册布局 = 先拒
+    // 纯预检：槽够、所有身份真在宿主层；不 take/不分配。
+    if kv_blocks.kv.slots_free() < chains.len() {
+        return Err(StoreError::Exhausted(format!(
+            "回灌计划槽不足:需 {} / 空闲 {}（先腾设备槽再回灌）",
+            chains.len(),
+            kv_blocks.kv.slots_free()
+        )));
+    }
+    for c in chains {
+        if !kv_blocks.host_contains(*c) {
+            return Err(StoreError::Unknown(format!("块 {c:?} 不在宿主层")));
+        }
+    }
+    Ok(InPlan {
+        chains: chains.to_vec(),
+        slots: Vec::new(),
+        pieces: (0..kv_blocks.planes).map(|_| Vec::new()).collect(),
+        table: SlotTable::new(Vec::new()),
+    })
+}
+
+/// 显式占用宿主内容 + 分配设备槽 + 组片（begin 阶段副作用；失败自回滚）。
+pub fn begin_onload(kv_blocks: &mut KvBlockStore, plan: InPlan) -> StoreResult<InPlan> {
+    let chains = plan.chains;
+    if chains.is_empty() {
+        return Ok(InPlan {
+            chains,
+            slots: Vec::new(),
+            pieces: (0..kv_blocks.planes).map(|_| Vec::new()).collect(),
+            table: SlotTable::new(Vec::new()),
+        });
+    }
+    kv_blocks.pieces()?;
     if kv_blocks.kv.slots_free() < chains.len() {
         return Err(StoreError::Exhausted(format!(
             "回灌计划槽不足:需 {} / 空闲 {}（先腾设备槽再回灌）",
@@ -1840,19 +1945,18 @@ pub fn plan_onload(kv_blocks: &mut KvBlockStore, chains: &[ChainHash]) -> StoreR
         match kv_blocks.host.take(*c) {
             Ok(b) => bufs.push(b),
             Err(e) => {
-                // 部分取走 ⇒ 已取出的必须放回(否则树说宿主、内容已丢)。
                 let rb = put_back_host(kv_blocks, &chains[..i], bufs);
                 return Err(finish_rollback("回灌计划·宿主取块", e, rb));
             }
         }
     }
     let mut slots: Vec<u32> = Vec::with_capacity(chains.len());
-    for _ in chains {
+    for _ in &chains {
         match kv_blocks.kv.alloc_slot() {
             Ok(s) => slots.push(s),
             Err(e) => {
                 let rb =
-                    release_slots(kv_blocks, &slots).and(put_back_host(kv_blocks, chains, bufs));
+                    release_slots(kv_blocks, &slots).and(put_back_host(kv_blocks, &chains, bufs));
                 return Err(finish_rollback("回灌计划·槽分配", e, rb));
             }
         }
@@ -1864,12 +1968,13 @@ pub fn plan_onload(kv_blocks: &mut KvBlockStore, chains: &[ChainHash]) -> StoreR
     {
         Ok(p) => p,
         Err(e) => {
-            let rb = release_slots(kv_blocks, &slots).and(put_back_host(kv_blocks, chains, bufs));
+            let rb =
+                release_slots(kv_blocks, &slots).and(put_back_host(kv_blocks, &chains, bufs));
             return Err(finish_rollback("回灌计划·组片", e, rb));
         }
     };
     Ok(InPlan {
-        chains: chains.to_vec(),
+        chains,
         slots,
         pieces,
         table: SlotTable::new(bufs),
@@ -2029,19 +2134,34 @@ pub(crate) fn in_pieces(
 }
 
 impl KvBlockStore {
-    /// 整链下沉计划（账号 + 宿主物理；engine 执行 DMA）。
-    pub fn plan_offload(&mut self, tail: ChainHash) -> StoreResult<OutPlan> {
+    /// 整链下沉纯计划（不借宿主槽台；begin_offload 才改账）。
+    pub fn plan_offload(&self, tail: ChainHash) -> StoreResult<OutPlan> {
         plan_offload(self, tail)
     }
 
-    /// 逐块下沉计划。
-    pub fn plan_offload_blocks(&mut self, chains: &[ChainHash]) -> StoreResult<BlockOutPlan> {
+    /// 显式借整链下沉宿主槽台（begin 阶段）。
+    pub fn begin_offload_plan(&mut self, plan: &mut OutPlan) -> StoreResult<()> {
+        begin_offload(self, plan)
+    }
+
+    /// 逐块下沉纯计划。
+    pub fn plan_offload_blocks(&self, chains: &[ChainHash]) -> StoreResult<BlockOutPlan> {
         plan_offload_blocks(self, chains)
     }
 
-    /// 只读拷贝计划（设备 → 宿主）。
-    pub fn plan_read_blocks(&mut self, chains: &[ChainHash]) -> StoreResult<ReadPlan> {
+    /// 显式借逐块下沉宿主槽台。
+    pub fn begin_offload_blocks_plan(&mut self, plan: &mut BlockOutPlan) -> StoreResult<()> {
+        begin_offload_blocks(self, plan)
+    }
+
+    /// 只读拷贝纯计划（设备 → 宿主）。
+    pub fn plan_read_blocks(&self, chains: &[ChainHash]) -> StoreResult<ReadPlan> {
         plan_read_blocks(self, chains)
+    }
+
+    /// 显式借只读拷贝宿主槽台。
+    pub fn begin_read_blocks_plan(&mut self, plan: &mut ReadPlan) -> StoreResult<()> {
+        begin_read_blocks(self, plan)
     }
 
     /// 归还只读计划的宿主缓冲。
@@ -2049,9 +2169,14 @@ impl KvBlockStore {
         recycle_read_plan(self, table)
     }
 
-    /// 回灌计划（宿主 → 设备）。
-    pub fn plan_onload(&mut self, chains: &[ChainHash]) -> StoreResult<InPlan> {
+    /// 回灌纯计划（宿主 → 设备；不 take/不分配）。
+    pub fn plan_onload(&self, chains: &[ChainHash]) -> StoreResult<InPlan> {
         plan_onload(self, chains)
+    }
+
+    /// 显式占用宿主内容 + 分配设备槽 + 组片。
+    pub fn begin_onload_plan(&mut self, plan: InPlan) -> StoreResult<InPlan> {
+        begin_onload(self, plan)
     }
 
     /// 回灌记账。
@@ -2109,7 +2234,8 @@ mod tests {
         tail: ChainHash,
     ) -> StoreResult<usize> {
         let (blocks, pieces, table) = {
-            let p = plan_offload(kv_blocks, tail)?;
+            let mut p = plan_offload(kv_blocks, tail)?;
+            begin_offload(kv_blocks, &mut p)?;
             (p.blocks, p.pieces, p.table)
         };
         let conn = face
@@ -2127,7 +2253,8 @@ mod tests {
         chains: &[ChainHash],
     ) -> StoreResult<Vec<u32>> {
         let (cs, slots, pieces, table) = {
-            let p = plan_onload(kv_blocks, chains)?;
+            let spec = plan_onload(kv_blocks, chains)?;
+            let p = begin_onload(kv_blocks, spec)?;
             (p.chains, p.slots, p.pieces, p.table)
         };
         let conn = face
@@ -2512,8 +2639,9 @@ mod tests {
 
         // ① **计划面就该拒**:借到第 2 块时"在飞借台 1 块"必须计入预算
         //    (旧账看不见它 ⇒ 一路放行,直到 land 才以「需先驱逐」整发 500)
-        let err = match plan_offload(&mut l, tail) {
-            Ok(_) => panic!("在飞借台必须计入预算(旧账放行 = land 才炸)"),
+        let mut inflight = plan_offload(&l, tail).expect("纯计划可出片");
+        let err = match begin_offload(&mut l, &mut inflight) {
+            Ok(()) => panic!("在飞借台必须计入预算(旧账放行 = land 才炸)"),
             Err(e) => e,
         };
         assert!(
@@ -2567,7 +2695,8 @@ mod tests {
         let off = plan_offload_blocks(&mut l, &[h0]).expect("下沉计划");
         assert!(off.is_empty(), "下沉票必须跳过活跃块: {:?}", off.skipped);
         assert_eq!(off.skipped[0].1, SkipWhy::LiveRefs);
-        let p = plan_read_blocks(&mut l, &[h0]).expect("只读出片");
+        let mut p = plan_read_blocks(&l, &[h0]).expect("只读出片");
+        begin_read_blocks(&mut l, &mut p).expect("借只读槽台");
         assert_eq!(p.len(), 1, "只读票必须**不**看 refs");
         assert_eq!(p.chains, vec![h0]);
 
@@ -2957,8 +3086,9 @@ mod tests {
         // 松开一槽后回灌必须成功(内容一直可用,不是“失败即丢”)。
         let tail_b = l.match_prefix(&toks_b).expect("B 命中").hashes[0];
         l.drop_cached(tail_b).expect("腾一槽");
-        let p = plan_onload(&mut l, &[tail_a]).expect("有槽后回灌计划成功");
-        assert!(!l.host_contains(tail_a), "计划成功 = 内容已交给槽台");
+        let spec = plan_onload(&l, &[tail_a]).expect("有槽后回灌纯计划");
+        let p = begin_onload(&mut l, spec).expect("begin 取宿主内容");
+        assert!(!l.host_contains(tail_a), "begin 成功 = 内容已交给槽台");
         commit_onload(&mut l, &p.chains, &p.slots, p.table).expect("回灌记账");
         let hit = l.match_prefix(&toks_a).expect("A 命中");
         assert!(hit.slots[0].is_some(), "树已重绑设备槽");

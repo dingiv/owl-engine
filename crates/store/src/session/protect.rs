@@ -30,7 +30,7 @@ impl Store {
 
     /// **准入保护钩子**：engine 只报 turn/请求事实；保护名单与规则在 store。
     pub fn protect_admission(
-        &mut self,
+        &self,
         page: usize,
         prefix_cache: bool,
         active: &[ProtectTurnFact],
@@ -56,7 +56,7 @@ impl Store {
     /// Idle 语义由 store 自己追加。
     #[allow(clippy::too_many_arguments)]
     pub fn protect_housekeeping(
-        &mut self,
+        &self,
         page: usize,
         prefix_cache: bool,
         active: &[ProtectTurnFact],
@@ -84,7 +84,7 @@ impl Store {
 
     /// **启动/回灌面保护钩子**：只保护 busy 会话事实 + 显式额外链/快照。
     pub fn protect_busy(
-        &mut self,
+        &self,
         active: &[ProtectTurnFact],
         queued: &[ProtectTurnFact],
         extra_chains: &[crate::ChainHash],
@@ -106,7 +106,7 @@ impl Store {
     }
 
     /// **受保护面**（KV 链块 + 快照键）：由 store 根据会话账与 turn 事实计算。
-    fn plan_protect(&mut self, input: &ProtectInput<'_>) -> crate::StoreResult<crate::Protected> {
+    fn plan_protect(&self, input: &ProtectInput<'_>) -> crate::StoreResult<crate::Protected> {
         let mut chains: Vec<crate::ChainHash> = input.extra_chains.clone();
         let mut snaps: Vec<crate::SnapKey> = input.extra_snaps.clone();
         let mut active_sessions: Vec<u64> = Vec::new();
@@ -141,11 +141,28 @@ impl Store {
         if input.prefix_cache && input.page > 0 {
             if let Some(q) = &input.queued_prompt {
                 if !q.prompt_ids.is_empty() {
-                    if q.deletion_first_a
-                        .is_some_and(|a| a > 0 && a % input.page == 0)
-                    {
-                        if let Some(s) = self.sessions.get(q.session) {
-                            chains.extend(s.block_hashes.iter().copied());
+                    if q.deletion_first_a.is_some() || !q.deletion_ranges.is_empty() {
+                        // 删图轮只保护 leave-gap 真正会复用的旧页（前缀 + 幸存
+                        // suffix）和恢复点快照；不再整条旧链全保护——否则准入
+                        // 把旧链与新链双算，长上下文必撞 hardware_capacity。
+                        if let Some(plan) = self.leave_gap_reuse_plan(
+                            q.session,
+                            q.prompt_ids,
+                            q.deletion_ranges,
+                            input.page,
+                        ) {
+                            chains.extend(plan.hashes);
+                            snaps.extend(plan.restore_snap);
+                        } else if let Some(s) = self.sessions.get(q.session) {
+                            // 无可用恢复点：只保护删点前的公共前缀（保守）。
+                            let common = s
+                                .tokens
+                                .iter()
+                                .zip(q.prompt_ids.iter())
+                                .take_while(|(a, b)| a == b)
+                                .count();
+                            let n = s.block_hashes.len().min(common / input.page);
+                            chains.extend(s.block_hashes[..n].iter().copied());
                         }
                     } else if q.positions_gap {
                         if let Some(s) = self.sessions.get(q.session) {
@@ -165,7 +182,7 @@ impl Store {
                             q.img_spans,
                             q.positions,
                         );
-                        let (hit, _) = self.core.match_prefix_tagged(q.prompt_ids, &tags)?;
+                        let (hit, _) = self.core.lookup_prefix_tagged(q.prompt_ids, &tags)?;
                         let n = hit.matched_blocks.min(hit.hashes.len());
                         chains.extend(hit.hashes[..n].iter().copied());
                     }
@@ -197,7 +214,7 @@ impl Store {
     /// 给已由 store 生成的保护面追加 housekeeping 锚点（最近 Tail/持久 +
     /// 空闲会话持久锚点）及其边界块；engine 不持块名单。
     pub fn augment_housekeeping_protect(
-        &mut self,
+        &self,
         protect: &mut crate::Protected,
         extra_snaps: &[crate::SnapKey],
         snap_capacity: usize,

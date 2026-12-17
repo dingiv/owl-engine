@@ -229,6 +229,27 @@ impl StoreCore {
         Ok((m, hit))
     }
 
+    /// **纯查询命中**（不 touch/不记 hit-miss）：plan_* / protect 路径用。
+    pub fn lookup_prefix_tagged(
+        &self,
+        tokens: &[u32],
+        tags: &[crate::kv::BlockTag],
+    ) -> StoreResult<(ChainHit, RecallHit)> {
+        let m = self.kv_blocks.lookup_prefix_tagged(tokens, tags)?;
+        let tail = m.hashes.last().copied();
+        let kv_tier = match tail {
+            Some(t) => self.kv_tier_of(t)?,
+            None => None,
+        };
+        let snap_tier = tail.and_then(|t| self.snapshot.state.locate(SnapKey::at_boundary(t)));
+        let hit = RecallHit {
+            kv_tier,
+            snap_tier,
+            blocks: m.matched_blocks,
+        };
+        Ok((m, hit))
+    }
+
     /// **块表增长 = 消费 grant**(P0-4)。无 grant / 额度不足 = 结构化预算错,
     /// 不再靠“池里刚好有空槽”静默放行。
     pub fn ensure_for_len(
@@ -354,20 +375,22 @@ impl StoreCore {
         need: usize,
         protect: &[ChainHash],
     ) -> StoreResult<()> {
-        // 先把空转缓冲还给共享总账，再按**真实缺口**让位（多逐 = 白丢缓存）。
-        self.kv_blocks.host_drop_free();
-        let short = need.saturating_sub(self.kv_blocks.host_free_slots()?);
-        if short == 0 {
-            return Ok(());
-        }
-        let kv_dropped = self.kv_blocks.host_relieve(short, protect)?;
-        self.kv_blocks.host_drop_free();
+        let mut kv_dropped = 0usize;
         let mut snap_freed = 0usize;
-        let short = need.saturating_sub(self.kv_blocks.host_free_slots()?);
-        if short > 0 {
-            let need_bytes = short.saturating_mul(self.kv_blocks.host_slot_bytes());
-            snap_freed = self.evict_snap_host_bytes(need_bytes, &[])?;
-            self.kv_blocks.host_drop_free();
+        for _ in 0..8 {
+            if self.kv_blocks.host_free_slots()? >= need {
+                break;
+            }
+            let plan = self.plan_host_relief(need, protect)?;
+            if plan.is_empty() {
+                break;
+            }
+            let (kv, snap) = self.commit_host_relief(&plan)?;
+            kv_dropped += kv;
+            snap_freed += snap;
+            if kv == 0 && snap == 0 {
+                break;
+            }
         }
         if kv_dropped == 0 && snap_freed == 0 {
             owl_shared::log_warn!(
@@ -391,24 +414,18 @@ impl StoreCore {
     /// “计划曾经乐观/滞后”的指纹，engine 据此打点）。
     ///
     /// 宿主关层（0）= 旧行为：直接 `Exhausted`，不静默降级。
-    pub fn plan_kv_offload(
+    pub fn plan_kv_offload(&self, tail: ChainHash) -> StoreResult<crate::kv_block_store::OutPlan> {
+        // 纯计划：宿主满 = Exhausted，由 engine 先问 `plan_host_relief` 并
+        // `commit_host_relief` 再重试；本函数不改任何宿主账。
+        crate::kv_block_store::plan_offload(&self.kv_blocks, tail)
+    }
+
+    /// 显式借整链下沉宿主槽台（begin 阶段副作用）。
+    pub fn begin_kv_offload(
         &mut self,
-        tail: ChainHash,
-    ) -> StoreResult<crate::kv_block_store::OutPlan> {
-        match crate::kv_block_store::plan_offload(&mut self.kv_blocks, tail) {
-            Ok(p) => Ok(p),
-            Err(StoreError::Exhausted(why)) => {
-                let Some(need) = self.kv_blocks.chain_dev_span(tail) else {
-                    return Err(StoreError::Exhausted(why));
-                };
-                // 保护面 = 本链全部块（已在宿主的那些不能被“让位”删掉 ——
-                // 否则搬完设备的块，链上缺一段，前缀永远拼不回来）
-                let protect = self.kv_blocks.chain_blocks(tail);
-                self.relieve_host_slots("plan_kv_offload", need, &protect)?;
-                crate::kv_block_store::plan_offload(&mut self.kv_blocks, tail)
-            }
-            Err(e) => Err(e),
-        }
+        plan: &mut crate::kv_block_store::OutPlan,
+    ) -> StoreResult<()> {
+        crate::kv_block_store::begin_offload(&mut self.kv_blocks, plan)
     }
 
     /// **逐块下沉计划**（选择层生产路径;宿主满时**先逐最冷再重试**）。
@@ -426,10 +443,18 @@ impl StoreCore {
     /// `protect` = 本批要沉的链自己（它们的内容即将落宿主，让位时不能反手删掉
     /// 其中已在宿主的那几块，否则链上缺一段、前缀永远拼不回来）。
     pub fn plan_kv_offload_blocks(
-        &mut self,
+        &self,
         chains: &[ChainHash],
     ) -> StoreResult<crate::kv_block_store::BlockOutPlan> {
         self.plan_kv_offload_blocks_scoped(chains, &[])
+    }
+
+    /// 显式借逐块下沉宿主槽台（begin 阶段副作用）。
+    pub fn begin_kv_offload_blocks(
+        &mut self,
+        plan: &mut crate::kv_block_store::BlockOutPlan,
+    ) -> StoreResult<()> {
+        crate::kv_block_store::begin_offload_blocks(&mut self.kv_blocks, plan)
     }
 
     /// **带保护面的逐块下沉计划**：宿主满时让位只能动 `protect` 之外的块。
@@ -438,24 +463,110 @@ impl StoreCore {
     /// victim 腾宿主而把请求自己的 host 前缀 drop 掉——那会让“明明有 KV
     /// Cache”的请求 cold 重算（死在医院门口）。
     pub fn plan_kv_offload_blocks_scoped(
-        &mut self,
+        &self,
         chains: &[ChainHash],
-        protect: &[ChainHash],
+        _protect: &[ChainHash],
     ) -> StoreResult<crate::kv_block_store::BlockOutPlan> {
-        match crate::kv_block_store::plan_offload_blocks(&mut self.kv_blocks, chains) {
-            Ok(p) => Ok(p),
-            Err(StoreError::Exhausted(_why)) => {
-                // 需求 = 本批块数（上界；让位是多删无害的冷块，少删才会再撞）。
-                // 本批自身 + 请求保护面都不能被 drop。
-                let mut guarded = Vec::with_capacity(chains.len() + protect.len());
-                guarded.extend_from_slice(chains);
-                guarded.extend_from_slice(protect);
-                guarded.sort_unstable();
-                guarded.dedup();
-                self.relieve_host_slots("plan_kv_offload_blocks_scoped", chains.len(), &guarded)?;
-                crate::kv_block_store::plan_offload_blocks(&mut self.kv_blocks, chains)
-            }
-            Err(e) => Err(e),
+        // 纯计划：宿主满 = Exhausted，由 engine 调 `plan_host_relief` +
+        // `commit_host_relief` 再重试（保护面仍由调用方带进 relief 计划）。
+        crate::kv_block_store::plan_offload_blocks(&self.kv_blocks, chains)
+    }
+
+    /// **宿主让位计划（纯查询）**：宿主空闲槽不足 `need` 时，先按冷序列
+    /// 要丢的宿主 KV 块，仍缺则按快照出序列要逐出/降层的宿主快照。
+    /// plan 自身不改账；engine 执行 `commit_host_relief` 后才落账。
+    pub fn plan_host_relief(
+        &self,
+        need: usize,
+        protect: &[ChainHash],
+    ) -> StoreResult<crate::HostReliefPlan> {
+        let free = self.kv_blocks.host_free_slots()?;
+        let short = need.saturating_sub(free);
+        if short == 0 {
+            return Ok(crate::HostReliefPlan::default());
         }
+        let kv_chains = self.kv_blocks.host_prune_candidates(protect, short);
+        let remain = short.saturating_sub(kv_chains.len());
+        let mut snap_keys = Vec::new();
+        if remain > 0 {
+            let need_bytes = remain.saturating_mul(self.kv_blocks.host_slot_bytes());
+            let cands: Vec<crate::policy::EvictCandidate> = self
+                .snapshot
+                .state
+                .evict_candidates(&[])
+                .into_iter()
+                .filter(|c| {
+                    c.tier == Tier::Host
+                        && c.snap
+                            .is_some_and(|k| self.snapshot.state.snap_drop_allowed(k))
+                })
+                .collect();
+            let ordered = crate::hooks::order_snap_victims(
+                self.gate.evict.as_ref(),
+                cands,
+                &self.snapshot.state,
+            )?;
+            let mut freed = 0usize;
+            for cand in ordered {
+                let Some(key) = cand.snap else { continue };
+                let bytes = self
+                    .snapshot
+                    .host
+                    .get(key)
+                    .map(|b| b.len())
+                    .or_else(|| self.snapshot.state.snap_bytes(key))
+                    .unwrap_or(0);
+                snap_keys.push(key);
+                freed = freed.saturating_add(bytes);
+                if freed >= need_bytes {
+                    break;
+                }
+            }
+        }
+        Ok(crate::HostReliefPlan {
+            kv_chains,
+            snap_keys,
+        })
+    }
+
+    /// **提交宿主让位计划**：false/unknown 幂等跳过；返回实际
+    /// `(KV 块数, 快照字节)`。调用方据实际释放量决定是否重 plan。
+    pub fn commit_host_relief(
+        &mut self,
+        plan: &crate::HostReliefPlan,
+    ) -> StoreResult<(usize, usize)> {
+        self.kv_blocks.host_drop_free();
+        let mut kv_dropped = 0usize;
+        for chain in &plan.kv_chains {
+            match self.kv_blocks.drop_cached(*chain) {
+                Ok(()) => kv_dropped += 1,
+                Err(StoreError::Busy(_)) => {}
+                Err(StoreError::Unknown(_)) => {
+                    owl_shared::metrics::with_metrics_store(|m| {
+                        m.counter_add("store.host.relieve_unknown", 1, file!(), line!());
+                    });
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        self.kv_blocks.record_host_relief(kv_dropped);
+        self.kv_blocks.host_drop_free();
+        let mut snap_freed = 0usize;
+        for key in &plan.snap_keys {
+            let bytes = self
+                .snapshot
+                .host
+                .get(*key)
+                .map(|b| b.len())
+                .or_else(|| self.snapshot.state.snap_bytes(*key))
+                .unwrap_or(0);
+            if self.snapshot.state.locate(*key) != Some(Tier::Host) {
+                continue;
+            }
+            self.evict_snap_host_tier(*key)?;
+            snap_freed = snap_freed.saturating_add(bytes);
+        }
+        self.kv_blocks.host_drop_free();
+        Ok((kv_dropped, snap_freed))
     }
 }

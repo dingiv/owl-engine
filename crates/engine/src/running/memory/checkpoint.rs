@@ -69,7 +69,11 @@ impl Memory {
                 pieces,
                 table,
                 ..
-            } = self.bank.plan_read_blocks(&plan.dev)?;
+            } = {
+                let mut rp = self.bank.plan_read_blocks(&plan.dev)?;
+                self.bank.begin_read_blocks_plan(&mut rp)?;
+                rp
+            };
             if !chains.is_empty() {
                 let t = device
                     .swap_all_ranks(

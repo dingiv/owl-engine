@@ -499,29 +499,18 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 .dump_kv_page(&self.memory, sid, kv_slot, "after")
                 .await?;
         }
-        if prof {
+        if let (true, Some(t0)) = (prof, t0) {
+            let wall = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() % 100000)
+                .unwrap_or(0);
             owl_shared::log_info!(
                 "step-prof",
-                "pos={pos} fill+launch={:?} wall={}",
-                t0.unwrap().elapsed(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_millis()
-                    % 100000
+                "pos={pos} fill+launch={:?} wall={wall}",
+                t0.elapsed()
             );
-        }
-        if prof {
-            let total = t0.unwrap().elapsed();
-            owl_shared::log_info!(
-                "step-prof",
-                "pos={pos} step-total={total:?} wall2={}",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_millis()
-                    % 100000
-            );
+            let total = t0.elapsed();
+            owl_shared::log_info!("step-prof", "pos={pos} step-total={total:?} wall2={wall}");
         }
         self.ingress.active_turn_mut()?.fed += 1;
         // E2c:decode 跨页边界 → 快照拍摄(同流保序,先拍再采样)
@@ -748,16 +737,15 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             };
             let t_sample = prof.then(std::time::Instant::now);
             let nt = crate::sampler::sample(&mut logits, &eff_sampler, &mut rng, &history);
-            if prof {
+            if let (true, Some(t_sample)) = (prof, t_sample) {
+                let wall = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() % 100000)
+                    .unwrap_or(0);
                 owl_shared::log_info!(
                     "step-prof",
-                    "pos={pos} host-sample={:?} wall3={}",
-                    t_sample.unwrap().elapsed(),
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap()
-                        .as_millis()
-                        % 100000
+                    "pos={pos} host-sample={:?} wall3={wall}",
+                    t_sample.elapsed()
                 );
             }
             if self.boot.probes.debug {
@@ -867,12 +855,8 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 tok_f[0] as u32
             }
         };
-        if prof {
-            owl_shared::log_info!(
-                "step-prof",
-                "pos={pos} token-dtoh={:?}",
-                t_dtoh.unwrap().elapsed()
-            );
+        if let (true, Some(t_dtoh)) = (prof, t_dtoh) {
+            owl_shared::log_info!("step-prof", "pos={pos} token-dtoh={:?}", t_dtoh.elapsed());
         }
         mrec("decode.step", t_step.elapsed());
         // P2.2 侦察(2026-10-19):execute_decode 主体(321→此) vs 步间隔 ⇒ 定位

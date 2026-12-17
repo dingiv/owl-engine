@@ -79,6 +79,25 @@ pub struct KvCheckpointPlan {
     pub already_on_disk: usize,
 }
 
+/// **宿主让位计划**（纯查询；engine 只执行 KV 丢弃/快照逐出后回报 commit）。
+///
+/// `kv_chains` = 先丢的宿主 KV 块（按 store 冷序）；仍缺槽时 `snap_keys`
+/// = 要逐出/降层的宿主快照（按 store 快照出序）。两者都由 store 算。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HostReliefPlan {
+    /// 先丢的宿主 KV 块身份（一个身份占一个宿主块）。
+    pub kv_chains: Vec<ChainHash>,
+    /// 再逐出的宿主快照键（盘上有副本则只降层，不丢内容）。
+    pub snap_keys: Vec<SnapKey>,
+}
+
+impl HostReliefPlan {
+    /// 是否无票（无需让位）。
+    pub fn is_empty(&self) -> bool {
+        self.kv_chains.is_empty() && self.snap_keys.is_empty()
+    }
+}
+
 /// **准入计划（dry-run）**：只读 Store 状态算出的“如果现在放行，会占多少 / 会得到什么判决”。
 ///
 /// 判据分两段：

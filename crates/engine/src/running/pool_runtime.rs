@@ -92,45 +92,45 @@ impl<'a, D: DeviceClient> PoolRuntime<'a, D> {
             )?,
         };
         let mut verdict = self.memory.bank.plan_need(need, &protect)?;
-        // **快照空间不足 ⇒ 成对淘汰冷会话**（KV + GDN 一起），而不是只逐
-        // 快照、留下不可复用的 KV。每次淘汰后重 plan；最多试 4 个会话。
+        // **快照空间不足 ⇒ store 出会话级回收计划，engine 只执行**：
+        // 选 victim/成对下沉优先/drop 后账全部由 store 决定；每次落账后重 plan。
         if verdict.deny.is_some() && (need.snap_bytes > 0 || need.host_snap_slots > 0) {
-            let mut busy: std::collections::HashSet<u64> = self
-                .ingress
-                .turns
-                .active
-                .iter()
-                .map(|a| a.session_id)
-                .chain(self.ingress.queued_session_ids())
-                .collect();
-            for _ in 0..4 {
-                let Some(rank) = self
-                    .memory
-                    .bank
-                    .rank_cold_sessions(&busy, None, page)
-                    .into_iter()
-                    .next()
-                else {
+            let (active, queued) = self.ingress.protect_turn_facts_for_store();
+            let mut tried: Vec<u64> = Vec::new();
+            while verdict.deny.is_some() {
+                let Some(plan) = self.memory.bank.plan_snap_reclaim_step(
+                    &protect.snaps,
+                    &active,
+                    &queued,
+                    page,
+                    &tried,
+                ) else {
                     break;
                 };
-                let victim = rank.session;
-                busy.insert(victim);
-                let keys = self.memory.bank.session_snap_keys(victim);
-                if keys.iter().any(|k| protect.snaps.contains(k)) {
-                    continue;
-                }
-                self.memory
-                    .expire_session(
+                tried.push(plan.session);
+                match self
+                    .memory
+                    .execute_cold_reclaim_plan(
                         self.device,
                         self.ingress,
-                        victim,
-                        crate::running::ExpireScope::Whole,
+                        &plan,
+                        &active,
+                        &queued,
+                        page,
                     )
-                    .await?;
-                verdict = self.memory.bank.plan_need(need, &protect)?;
-                if verdict.deny.is_none() {
-                    break;
+                    .await
+                {
+                    Ok(true) => {
+                        self.memory.sync_pool_account(self.ingress)?;
+                    }
+                    Ok(false) => {}
+                    Err(e) => owl_shared::log_warn!(
+                        "store",
+                        "快照压力回收会话 {:#x} 失败（继续）：{e}",
+                        plan.session
+                    ),
                 }
+                verdict = self.memory.bank.plan_need(need, &protect)?;
             }
         }
         // **KV 设备槽不足 ⇒ 先回收 idle 会话前缀**（2026-12-02 单请求现场）：

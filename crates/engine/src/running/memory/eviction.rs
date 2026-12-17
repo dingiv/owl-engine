@@ -13,7 +13,64 @@ struct SwapBatch {
     in_table: owl_store::SlotTable,
 }
 
+/// 回收循环的目标口径（engine 只报目标类型/参数，策略在 store）。
+#[derive(Clone, Copy)]
+enum ReclaimGoal {
+    /// 直接给绝对空闲页目标（压力/启动等调用方）。
+    Absolute(usize),
+    /// 准入兜底：目标由 store 按 floor / ctx / reserved 计算。
+    Admission {
+        floor: owl_store::TurnFloor,
+        ctx_tokens: usize,
+        reserved_slots: usize,
+    },
+}
+
 impl Memory {
+    /// **逐块下沉计划 + 宿主满时的让位**：store 出纯计划；Exhausted 时
+    /// 向 store 要 `plan_host_relief` 并提交实际让位，再重试计划。
+    /// engine 不选 victim、不算让位次序。
+    pub(crate) fn plan_kv_offload_blocks_with_relief(
+        &mut self,
+        chains: &[owl_store::ChainHash],
+        protect: &[owl_store::ChainHash],
+    ) -> owl_store::StoreResult<owl_store::BlockOutPlan> {
+        let mut last_err: Option<owl_store::StoreError> = None;
+        for _ in 0..8 {
+            match self.bank.plan_kv_offload_blocks_scoped(chains, protect) {
+                Ok(mut p) => {
+                    self.bank.begin_kv_offload_blocks_plan(&mut p)?;
+                    return Ok(p);
+                }
+                Err(owl_store::StoreError::Exhausted(why)) => {
+                    let mut guarded = Vec::with_capacity(chains.len() + protect.len());
+                    guarded.extend_from_slice(chains);
+                    guarded.extend_from_slice(protect);
+                    guarded.sort_unstable();
+                    guarded.dedup();
+                    let plan = self.bank.plan_host_relief(chains.len(), &guarded)?;
+                    if plan.is_empty() {
+                        return Err(owl_store::StoreError::Exhausted(why));
+                    }
+                    let (kv, snap) = self.bank.commit_host_relief(&plan)?;
+                    if kv == 0 && snap == 0 {
+                        return Err(owl_store::StoreError::Exhausted(why));
+                    }
+                    owl_shared::log_info!(
+                        "store",
+                        "宿主让位:offload 前先逐最冷 {kv} 块 KV / {snap} 字节快照(store 计划;需 {} 槽)",
+                        chains.len()
+                    );
+                    last_err = Some(owl_store::StoreError::Exhausted(why));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            owl_store::StoreError::Exhausted("宿主让位重试超限".into())
+        }))
+    }
+
     /// **准入兜底：淘汰最冷空闲会话**（2026-11-22 用户裁决）。
     ///
     /// 单请求只要 `ctx < max_context_length`，就不能因为 idle 会话的
@@ -385,7 +442,7 @@ impl Memory {
         let _ = self
             .spill_host_kv_for_offload(ingress, hashes.len(), &hashes)
             .await?;
-        let plan = match self.bank.plan_kv_offload_blocks_scoped(&hashes, protect) {
+        let plan = match self.plan_kv_offload_blocks_with_relief(&hashes, protect) {
             Ok(p) => p,
             Err(owl_store::StoreError::Exhausted(why)) => {
                 // **swap 语义**：宿主只剩请求 B 的前缀时，不能 drop B。
@@ -471,65 +528,37 @@ impl Memory {
         Ok(n)
     }
 
-    /// **会话过期的唯一入口**（engine 其它模块只能调这里）。
-    ///
-    /// `scope` 决定保留边界；内部先做 KV+GDN 配对卸载，失败才成对 drop。
-    /// 返回 `(dropped_units, freed_pages)`；`Whole` 的 dropped 记 1 个会话。
-    pub(crate) async fn expire_session<D: owl_iface::contract::DeviceClient>(
+    /// **强制重建会话旧链**（准入最后兜底；保留会话账）：执行 store 计划，
+    /// 清旧链/快照并重置为 fresh 起点。
+    pub(crate) async fn force_rebuild_session<D: owl_iface::contract::DeviceClient>(
         &mut self,
         device: &mut crate::running::DeviceSet<D>,
         ingress: &crate::running::Ingress,
         session_id: u64,
-        scope: crate::running::ExpireScope,
     ) -> Result<(usize, usize)> {
-        match scope {
-            crate::running::ExpireScope::Whole => {
-                let free_before = self.bank.slots_free();
-                // Whole = 整个 session：先配对卸载；搬不走才成对 drop。
-                // 不能复用 `evict_session_pair` 的“保留锚点前缀”语义，
-                // 否则 Whole 过期会留下半截会话。
-                match self
-                    .offload_session_assets(device, ingress, session_id)
-                    .await
-                {
-                    Ok(n) if n > 0 => {
-                        return Ok((0, self.bank.slots_free().saturating_sub(free_before)));
-                    }
-                    Ok(_) => {}
-                    Err(e) => owl_shared::log_warn!(
-                        "store",
-                        "整会话配对卸载失败(session={session_id:#x})，回退成对 drop: {e}"
-                    ),
-                }
-                self.drop_session_snapshots(device, ingress, session_id)
-                    .await?;
-                let _ = self
-                    .evict_queued_session_cache(device, ingress, session_id)
-                    .await?;
-                self.close_session(session_id)?;
-                self.sync_pool_account(ingress)?;
-                Ok((1, self.bank.slots_free().saturating_sub(free_before)))
-            }
-            crate::running::ExpireScope::Above { keep_tokens } => {
-                if keep_tokens == 0 {
-                    let free_before = self.bank.slots_free();
-                    self.evict_session_pair(device, ingress, session_id).await?;
-                    return Ok((1, self.bank.slots_free().saturating_sub(free_before)));
-                }
-                self.evict_session_above_anchor(device, ingress, session_id, keep_tokens)
-                    .await
-            }
-            crate::running::ExpireScope::ZeroReuse => {
-                let free_before = self.bank.slots_free();
-                let evicted = self
-                    .evict_queued_session_cache(device, ingress, session_id)
-                    .await?;
-                Ok((
-                    usize::from(evicted),
-                    self.bank.slots_free().saturating_sub(free_before),
-                ))
-            }
-        }
+        let page = device.dev.pool.geom.page.max(1);
+        let (active, queued) = ingress.protect_turn_facts_for_store();
+        let Some(plan) = self
+            .bank
+            .plan_force_rebuild_step(session_id, &active, &queued)
+        else {
+            return Ok((0, 0));
+        };
+        let free_before = self.bank.slots_free();
+        let changed = self
+            .execute_cold_reclaim_plan(
+                device,
+                ingress,
+                &plan,
+                &active,
+                &queued,
+                page,
+            )
+            .await?;
+        Ok((
+            usize::from(changed),
+            self.bank.slots_free().saturating_sub(free_before),
+        ))
     }
 
     /// **快照侧配对卸载**：GPU → Host；Host/Disk 视为已卸载。
@@ -602,86 +631,6 @@ impl Memory {
             })
     }
 
-    /// **其它活跃/排队 turn 正在依赖的快照键**（2026-12-02）。
-    ///
-    /// 快照是内容身份，可能被多个会话共享；一个 idle 会话被淘汰时，不能
-    /// 顺手把另一个活跃 turn 的 `last_snap`（恢复点）或排队 turn 的布局键
-    /// 逐掉。否则下一次 `snap_onload`/`set_tier` 必撞
-    /// `身份未登记:快照 SnapKey(...)`，整个 turn 被弃置。
-    /// 丢掉一个会话中 offset > keep_tokens 的 GDN 快照（尾删 KV 后配对清理）。
-    pub(crate) async fn drop_session_snapshots_after<D: owl_iface::contract::DeviceClient>(
-        &mut self,
-        device: &mut crate::running::DeviceSet<D>,
-        ingress: &crate::running::Ingress,
-        session_id: u64,
-        keep_tokens: usize,
-    ) -> Result<()> {
-        let (active, queued) = ingress.protect_turn_facts_for_store();
-        let protect = self
-            .bank
-            .protected_snaps_for_drop(&active, &queued, session_id);
-        let mut keys: Vec<owl_store::SnapKey> = Vec::new();
-        if let Some(s) = self.bank.session_opt(session_id) {
-            for (at, key) in s.msg_snaps.iter().zip(s.msg_snap_keys.iter()) {
-                if *at > keep_tokens {
-                    if let Some(k) = key {
-                        keys.push(*k);
-                    }
-                }
-            }
-            if let (Some(at), Some(k)) = (s.tail_at, s.tail_snap) {
-                if at > keep_tokens {
-                    keys.push(k);
-                }
-            }
-        }
-        for key in keys {
-            if protect.contains(&key) {
-                continue;
-            }
-            if self.bank.snap_locate(key).is_none() {
-                // 布局键可能已被前一次下沉/替换出账；幂等跳过，不能
-                // 因“已经不在账”把整个 KV 尾回收卡死。
-                continue;
-            }
-            self.release_snap_for_session(device, session_id, key)?;
-        }
-        Ok(())
-    }
-
-    /// 丢掉一个会话的全部 GDN 快照（配对清理的 GDN 半边）。
-    pub(crate) async fn drop_session_snapshots<D: owl_iface::contract::DeviceClient>(
-        &mut self,
-        device: &mut crate::running::DeviceSet<D>,
-        ingress: &crate::running::Ingress,
-        session_id: u64,
-    ) -> Result<()> {
-        let (active, queued) = ingress.protect_turn_facts_for_store();
-        let protect = self
-            .bank
-            .protected_snaps_for_drop(&active, &queued, session_id);
-        for key in self.bank.session_snap_keys(session_id) {
-            if protect.contains(&key) {
-                continue;
-            }
-            if self.bank.snap_locate(key).is_none() {
-                continue;
-            }
-            self.release_snap_for_session(device, session_id, key)?;
-        }
-        Ok(())
-    }
-
-    /// 会话当前链尾的内容身份（事实查询；判据在 store）。
-    pub(crate) fn session_tail_hash<D: owl_iface::contract::DeviceClient>(
-        &self,
-        device: &crate::running::DeviceSet<D>,
-        id: u64,
-    ) -> Option<owl_store::ChainHash> {
-        self.bank
-            .session_tail_hash(id, device.dev.pool.geom.page.max(1))
-    }
-
     /// **H5 空转整理节拍**（Idle pump 计数；每 N 拍问一次）。
     ///
     /// **要不要整理由 store 回答**（2026-11-16 裁决，`runtime.idle_compact`
@@ -707,259 +656,7 @@ impl Memory {
         Ok(targets)
     }
 
-    /// **保留快照锚点，只回收锚点之后的 KV 尾巴/分支**（T4）。
-    ///
-    /// 有持久快照的 idle 会话不能整链清：`[0, at)` 的 KV + `at` 边界快照
-    /// 是一份可复用的精确前缀。这里只做：
-    ///
-    /// 1. 丢掉 `at` 之后的 GDN 快照；
-    /// 2. 从会话自己的 tail 向锚点裁（`truncate_session_tail`，最多到 `at`）；
-    /// 3. 用 `prune_session_to_depth` 把同一会话的**其他分支**也削到 `at`；
-    /// 4. 落账并返回 `(实丢块数, 腾出设备页数)`。
-    ///
-    /// `at == 0` 或没有持久快照 = 调用方走整对淘汰。
-    async fn evict_session_above_anchor<D: owl_iface::contract::DeviceClient>(
-        &mut self,
-        device: &mut crate::running::DeviceSet<D>,
-        ingress: &crate::running::Ingress,
-        session_id: u64,
-        at: usize,
-    ) -> Result<(usize, usize)> {
-        if at == 0 {
-            return Ok((0, 0));
-        }
-        // **先卸载，后 drop**（2026-12-01 用户裁决）：先把该会话设备前缀
-        // 搬到 host/disk；只要搬动成功，链和 GDN 快照都保留，绝不在这里
-        // 直接 truncate。只有 host/disk 都无路可走时才回退旧 drop 路径。
-        let free_before_offload = self.bank.slots_free();
-        match self
-            .offload_session_assets(device, ingress, session_id)
-            .await
-        {
-            Ok(n) if n > 0 => {
-                let freed = self.bank.slots_free().saturating_sub(free_before_offload);
-                owl_shared::log_info!(
-                    "store",
-                    "过期前置卸载:session={session_id:#x} 搬 {n} 块到宿主/盘，腾 {freed} 页；保留 KV+快照，不 drop"
-                );
-                return Ok((0, freed));
-            }
-            Ok(_) => {}
-            Err(e) => {
-                owl_shared::log_warn!(
-                    "store",
-                    "过期前置卸载失败(session={session_id:#x})，回退 drop: {e}"
-                );
-            }
-        }
-        let page = device.dev.pool.geom.page.max(1);
-        if !at.is_multiple_of(page) {
-            return Err(ModelError::EngineInvariant {
-                what: format!(
-                    "evict_session_above_anchor: session={session_id:#x} 锚点 {at} 非页对齐(page={page})"
-                ),
-            });
-        }
-        let free_before = self.bank.slots_free();
-        self.drop_session_snapshots_after(device, ingress, session_id, at)
-            .await?;
-        let tail = self.session_tail_hash(device, session_id);
-        let kv_tokens = tail
-            .map(|t| self.bank.chain_blocks(t).len() * page)
-            .unwrap_or(0);
-        let mut dropped = 0usize;
-        if kv_tokens > at {
-            dropped += self
-                .bank
-                .truncate_session_tail(session_id, at, page, tail)?;
-        }
-        // 同一会话可能有多条叶；自己的 tail 只覆盖一条，其他分支也要
-        // 削到锚点深度。`keep_blocks` 是绝对块深，`prune_branch` 遇共享/
-        // 活跃引用会自然停手，不会越过锚点。
-        dropped += self
-            .bank
-            .prune_session_to_depth(session_id, at / page, usize::MAX)?;
-        self.sync_pool_account(ingress)?;
-        let freed = self.bank.slots_free().saturating_sub(free_before);
-        Ok((dropped, freed))
-    }
-
-    /// **淘汰排队会话的旧前缀**（零复用补丁；2026-11-27 210k 死锁）。
-    ///
-    /// 与 [`Self::evict_cold_sessions_for_admission`] 的区别：那边把“排队 turn
-    /// 的会话”一律当 busy 排除；但同一 session id 可能已经被客户端换成了一条
-    /// **完全不复用旧前缀**的新 prompt（首图内容变 ⇒ `cached=0`）。此时旧链
-    /// 对本次请求没有价值，继续保护它只会让准入永远凑不够槽。
-    ///
-    /// 只在该会话没有活跃 turn 时调用；调用方必须确认新 prompt 与旧会话的
-    /// 公共前缀不足一页（`cached_tokens` 是提交时估值，可能为 0 但实际仍有
-    /// 8k 盘上前缀；按 token 公共前缀复核，避免误丢可复用面）。
-    async fn evict_queued_session_cache<D: owl_iface::contract::DeviceClient>(
-        &mut self,
-        device: &mut crate::running::DeviceSet<D>,
-        ingress: &crate::running::Ingress,
-        session_id: u64,
-    ) -> Result<bool> {
-        if ingress
-            .turns
-            .active
-            .iter()
-            .any(|a| a.session_id == session_id)
-        {
-            return Ok(false);
-        }
-        // **本次 queued prompt 真正命中的会话前缀必须在保护面**（2026-12-03）。
-        // 旧路径只按“叫 ZeroReuse”就清当前会话；但准入算不出/低估 cached 时，
-        // 会把明明可复用的 49k 前缀当成零复用整链丢掉。这里按 token 公共
-        // 前缀复核：≥ 一页就拒绝 zero-reuse，让上层走其它淘汰/排队路径。
-        let page = device.dev.pool.geom.page.max(1);
-        if let Some(t) = ingress
-            .turns
-            .queue
-            .iter()
-            .find(|t| t.session_id == session_id)
-        {
-            if self
-                .bank
-                .session_prefix_covers_page(session_id, &t.prompt_ids, page)
-            {
-                owl_shared::log_warn!(
-                    "store",
-                    "拒绝 zero-reuse:session={session_id:#x} 与新 prompt 公共前缀 ≥ 一页({page})（store 判据）"
-                );
-                return Ok(false);
-            }
-        }
-        // 零复用只是“对本次 prompt 不复用”，不代表资产该丢；先尝试配对
-        // 下沉。成功则两边都留在 Host，失败才进入成对清理。
-        match self
-            .offload_session_assets(device, ingress, session_id)
-            .await
-        {
-            Ok(n) if n > 0 => return Ok(false),
-            Ok(_) => {}
-            Err(e) => {
-                owl_shared::log_warn!(
-                    "store",
-                    "zero-reuse 配对下沉失败(session={session_id:#x})，回退成对清理: {e}"
-                );
-            }
-        }
-        // KV 要清 ⇒ 该会话的 GDN 快照也一起清（配对律：快照单独留下没有 KV
-        // 可组合 = 不可复用垃圾）。
-        for key in self.bank.session_snap_keys(session_id) {
-            self.release_snap_for_session(device, session_id, key)?;
-        }
-        let free_before = self.bank.slots_free();
-        // **保留会话账本身**：只清旧历史/链游标（start 仍按同一 session id
-        // 走 `plan_fresh` 的 rebase；直接 close 会让 start 报“会话账缺失”）。
-        self.bank.reset_session_for_rebuild(session_id)?;
-        // **整会话所有分支**（T4）：只看 `session_tail_hash` 会停在分叉点，
-        // 共享设备前缀永远不变叶 —— 真机 = “淘汰 1 个会话，腾 0 页”。
-        let dropped = self.bank.prune_session(session_id, usize::MAX)?;
-        self.sync_pool_account(ingress)?;
-        let freed = self.bank.slots_free().saturating_sub(free_before);
-        owl_shared::log_warn!(
-            "store",
-            "准入兜底：排队会话 {session_id:#x} 新请求零复用 ⇒ 淘汰旧前缀 {dropped} 块 / 腾 {freed} 页（free {free_before}→{}）",
-            self.bank.slots_free()
-        );
-        Ok(true)
-    }
-
-    /// **成对淘汰一个会话的 KV + GDN 快照**（2026-11-27 用户裁决）。
-    ///
-    /// 为什么必须成对：KV 单独存在、GDN 快照全死 = 不可复用垃圾；
-    /// 快照单独存在、KV 全死同理。快照空间不足时优先整对丢掉冷会话，
-    /// 一次腾出设备槽 + 快照槽 + 宿主/盘字节，而不是只逐快照把别人的 KV
-    /// 变成垃圾。
-    async fn evict_session_pair<D: owl_iface::contract::DeviceClient>(
-        &mut self,
-        device: &mut crate::running::DeviceSet<D>,
-        ingress: &crate::running::Ingress,
-        session_id: u64,
-    ) -> Result<()> {
-        if ingress
-            .turns
-            .active
-            .iter()
-            .any(|a| a.session_id == session_id)
-        {
-            return Ok(());
-        }
-        let keys = self.bank.session_snap_keys(session_id);
-        // **配对卸载优先**：KV + GDN 都能搬才保留；不能搬就一起 drop。
-        match self
-            .offload_session_assets(device, ingress, session_id)
-            .await
-        {
-            Ok(n) if n > 0 => {
-                owl_shared::log_info!(
-                    "store",
-                    "配对过期前置卸载:session={session_id:#x} KV+快照已下沉，跳过 drop"
-                );
-                return Ok(());
-            }
-            Ok(_) => {}
-            Err(e) => {
-                owl_shared::log_warn!(
-                    "store",
-                    "配对过期前置卸载失败(session={session_id:#x})，回退成对 drop: {e}"
-                );
-            }
-        }
-        // **部分配对淘汰**（2026-11-27 用户裁决）：有持久快照边界时只丢
-        // `at` 之后的快照与 KV 尾，保留 [0, at) 的可复用前缀 + 锚点；
-        // 不再“一有压力就整会话全丢”。只有 at == 0 / KV 已空才整对清。
-        let persistent = self.bank.session_evict_anchor(session_id);
-        let current_len = self
-            .bank
-            .session_opt(session_id)
-            .map(|s| s.tokens.len())
-            .unwrap_or(0);
-        if let Some((at, _)) = persistent {
-            // `at == current_len` = 锚点就在链尾，锚点之上没有可保留的尾；
-            // 卸载失败时只能成对 drop，不能拿“保留前缀”当借口不腾页。
-            if at > 0 && at < current_len {
-                let (dropped, freed) = self
-                    .evict_session_above_anchor(device, ingress, session_id, at)
-                    .await?;
-                owl_shared::log_info!(
-                    "store",
-                    "配对淘汰(锚点):session={session_id:#x} 保留 {at} tok / 锚点，丢 {dropped} 块 KV 尾+分支 / 腾 {freed} 页 / 界外快照 {} 张",
-                    keys.len()
-                );
-                return Ok(());
-            }
-        }
-        self.drop_session_snapshots(device, ingress, session_id)
-            .await?;
-        // KV 侧整条清空；整会话过期必须连会话账一起关，不能留下
-        // tokens=0 的壳（后续 LRU 会反复选中它，且快照归属会漂）。
-        let _ = self
-            .evict_queued_session_cache(device, ingress, session_id)
-            .await?;
-        self.close_session(session_id)?;
-        self.sync_pool_account(ingress)?;
-        if !keys.is_empty() {
-            owl_shared::log_info!(
-                "store",
-                "配对淘汰:session={session_id:#x} 丢 {} 张 GDN 快照 + KV 前缀",
-                keys.len()
-            );
-        }
-        Ok(())
-    }
-
-    /// **配对协调器：清理空闲会话的孤儿资产**（2026-11-27 用户裁决）。
-    ///
-    /// 所有淘汰路径（快照替换、TTFT 保槽、宿主/盘压力、turn 收口）落账后
-    /// 调这里，保证：
-    /// - **无持久快照但有 KV 的会话：保留 KV**（文本会话的 Transient Tail
-    ///   仍可复用；不能把 session tokens 清成 0）；
-    /// - KV 已空的会话 ⇒ 剩余快照全丢；
-    /// - 有快照但 KV 尾超出最后快照 ⇒ 从链尾裁到快照边界。
-    ///   活跃/排队会话不参与。
+    /// **配对协调器：清理空闲会话的孤儿资产**（engine 只执行 store 计划）。
     pub(crate) async fn reconcile_idle_session_pairs<D: owl_iface::contract::DeviceClient>(
         &mut self,
         device: &mut crate::running::DeviceSet<D>,
@@ -969,97 +666,27 @@ impl Memory {
             return Ok(());
         }
         let page = device.dev.pool.geom.page.max(1);
-        let busy: std::collections::HashSet<u64> = ingress
-            .turns
-            .active
-            .iter()
-            .map(|a| a.session_id)
-            .chain(ingress.queued_session_ids())
-            .collect();
-        // **有活跃/排队 turn 时，配对协调器只做“元数据清理”，不搬 idle 前缀。**
-        //
-        // 2026-12-01 双 3080 现场：24k 缓存命中的 decode 被同一拍里
-        // `idle offload`（把另一条 120k idle 会话 1.8GB 搬到宿主）压到
-        // 58.8 t/s，而冷 prefill 同上下文 106 t/s；offload/onload 与
-        // decode 共用 PCIe。idle 前缀下沉本应发生在空转拍；有活跃 turn 时
-        // 只保留账目/孤儿清理，容量腾位由准入路径显式决定。
-        let live_turn =
-            !ingress.turns.active.is_empty() || ingress.queued_session_ids().next().is_some();
-        let ids: Vec<u64> = self
-            .bank
-            .rank_cold_sessions(&busy, None, page)
-            .into_iter()
-            .map(|r| r.session)
-            .collect();
-        for sid in ids {
-            let keys = self.bank.session_snap_keys(sid);
-            // **状态账优先**（2026-11-27 ABA）：布局键会丢 Tail/History，
-            // 但状态账里的持久快照仍能与 KV 组合。只看 `msg_snap_keys`
-            // 会在 B 进场时把 A 判成“无快照”并整对淘汰。
-            let snap = self.bank.session_evict_anchor(sid);
-            let tail = self.session_tail_hash(device, sid);
-            let kv_tokens = tail
-                .map(|t| self.bank.chain_blocks(t).len() * page)
-                .unwrap_or(0);
-            match snap {
-                // **无持久快照 ≠ 无复用价值**（2026-11-28 ABA 242K 现场）：
-                // 文本会话只有 Transient Tail 快照时，旧实现会把 KV 整对丢掉，
-                // 连 session tokens 也清成 0；B 的失败准入随后把 A 变成无主
-                // cache。KV 仍可按内容/会话链复用，保留它，只在 KV 已空时
-                // 清孤儿快照。
-                None => {
-                    let has_tokens = self
-                        .bank
-                        .session_opt(sid)
-                        .is_some_and(|s| !s.tokens.is_empty());
-                    if !has_tokens && !keys.is_empty() {
-                        self.evict_session_pair(device, ingress, sid).await?;
-                    }
-                }
-                Some((0, _)) => {
-                    let has_tokens = self
-                        .bank
-                        .session_opt(sid)
-                        .is_some_and(|s| !s.tokens.is_empty());
-                    if !has_tokens && !keys.is_empty() {
-                        self.evict_session_pair(device, ingress, sid).await?;
-                    }
-                }
-                Some((at, _)) => {
-                    if kv_tokens > at {
-                        if live_turn {
-                            owl_shared::metrics::with_metrics_store(|m| {
-                                m.counter_add("store.reconcile.defer_active", 1, file!(), line!());
-                            });
-                            continue;
-                        }
-                        match self.offload_session_assets(device, ingress, sid).await {
-                            Ok(n) if n > 0 => continue,
-                            Ok(_) => {}
-                            Err(e) => {
-                                // **空闲整理不得因 Transient Tail 不可下沉就
-                                // 截 KV**：一截就把 66k 之后的 13k 后缀丢给
-                                // 下一轮重算（3080 图像滑窗 TTFT 10s 现场）。
-                                // 保留 KV+快照；真正的容量压力由 expire_session
-                                // 的成对过期路径处理。
-                                owl_shared::log_warn!(
-                                    "store",
-                                    "idle 配对卸载失败(session={sid:#x})，保留 KV 尾不裁: {e}"
-                                );
-                                continue;
-                            }
-                        }
-                    } else if kv_tokens == 0 && !keys.is_empty() {
-                        // 有 tokens 但链尾取不到（位置洞/链重建中）≠ 空会话；
-                        // 整对淘汰会把 A 的 242K 历史清成 0。
-                        let has_tokens = self
-                            .bank
-                            .session_opt(sid)
-                            .is_some_and(|s| !s.tokens.is_empty());
-                        if !has_tokens {
-                            self.evict_session_pair(device, ingress, sid).await?;
-                        }
-                    }
+        let (active, queued) = ingress.protect_turn_facts_for_store();
+        let mut tried: Vec<u64> = Vec::new();
+        loop {
+            let Some(plan) = self
+                .bank
+                .plan_idle_reconcile_step(&active, &queued, page, &tried)
+            else {
+                break;
+            };
+            tried.push(plan.session);
+            match self
+                .execute_cold_reclaim_plan(device, ingress, &plan, &active, &queued, page)
+                .await
+            {
+                Ok(_) => {}
+                Err(e) => {
+                    owl_shared::log_warn!(
+                        "store",
+                        "idle 配对协调会话 {:#x} 失败（继续下一位）：{e}",
+                        plan.session
+                    );
                 }
             }
         }
@@ -1088,57 +715,41 @@ impl Memory {
         want_free: usize,
         protect_session: u64,
     ) -> Result<usize> {
-        let mut busy: std::collections::HashSet<u64> = ingress
-            .turns
-            .active
-            .iter()
-            .map(|a| a.session_id)
-            .chain(ingress.queued_session_ids())
-            .collect();
-        if protect_session != 0 {
-            busy.insert(protect_session);
-        }
-        // 请求自己的 host/disk 前缀是待回灌资产：victim 下沉时让位
-        // 只能动它之外的块。
-        let protect_chains = self
-            .bank
-            .session_opt(protect_session)
-            .map(|s| s.block_hashes.clone())
-            .unwrap_or_default();
-        let mut moved = 0usize;
         let page = device.dev.pool.geom.page.max(1);
+        let (active, queued) = ingress.protect_turn_facts_for_store();
+        let mut tried: Vec<u64> = Vec::new();
+        let mut moved = 0usize;
         loop {
-            let free = self.bank.slots_free();
-            if free >= want_free {
-                break;
-            }
-            let short = want_free.saturating_sub(free);
-            let Some(rank) = self
-                .bank
-                .rank_cold_sessions(
-                    &busy,
-                    if protect_session == 0 {
-                        None
-                    } else {
-                        Some(protect_session)
-                    },
-                    page,
-                )
-                .into_iter()
-                .next()
+            let Some(owl_store::ColdReclaimStep::OffloadIdleTail {
+                session,
+                max_blocks,
+                protect_chains,
+            }) = self.bank.plan_idle_tail_offload_step(
+                want_free,
+                protect_session,
+                &active,
+                &queued,
+                page,
+                &tried,
+            )
             else {
                 break;
             };
-            let victim = rank.session;
-            busy.insert(victim);
+            tried.push(session);
             match self
-                .offload_idle_session_prefix(device, ingress, victim, Some(short), &protect_chains)
+                .offload_idle_session_prefix(
+                    device,
+                    ingress,
+                    session,
+                    Some(max_blocks),
+                    &protect_chains,
+                )
                 .await
             {
                 Ok(n) => moved += n,
                 Err(e) => owl_shared::log_warn!(
                     "store",
-                    "idle 尾段下沉失败(session={victim:#x},继续下一位): {e}"
+                    "idle 尾段下沉失败(session={session:#x},继续下一位): {e}"
                 ),
             }
         }
@@ -1154,48 +765,27 @@ impl Memory {
         reserved_slots: usize,
         protect_session: u64,
     ) -> Result<bool> {
-        let page = device.dev.pool.geom.page.max(1);
-        let floor_pages = floor.floor_pages(new_ctx_tokens, page);
-        let free = self.bank.slots_free();
-        let total = self.bank.slots_total();
-        let budget_pages = reserved_slots.max(floor_pages);
-        let want_free = budget_pages.min(total);
-        // 2026-11-27：不能再用 `session_held == 0` 提前返回。turn 收口后
-        // `session_held` 会归零，但 KV 仍在 **cache 面**（可驱逐）；池满时
-        // 新请求会一直 EvictThen。这里直接按 session LRU 尾删 cache。
-        if want_free <= free {
-            return Ok(false);
-        }
-        // **先下沉 idle 前缀，再考虑淘汰**：有界尾段下沉与 store_load 的
-        // 精确补缺共用同一实现 (`offload_idle_tails_until`)，不再各写一套 loop。
-        let moved = self
-            .offload_idle_tails_until(device, ingress, want_free, protect_session)
-            .await?;
-        if moved > 0 {
-            self.sync_pool_account(ingress)?;
-            if self.bank.slots_free() >= want_free {
-                owl_shared::log_warn!(
-                    "store",
-                    "准入兜底:idle 尾段下沉搬 {moved} 页（free {free}→{}，目标 {want_free}）",
-                    self.bank.slots_free()
-                );
-                return Ok(true);
-            }
-        }
-        let (n, pages) = self
-            .evict_cold_sessions(device, ingress, want_free, protect_session)
+        let (evicted, pages, changed) = self
+            .run_cold_reclaim(
+                device,
+                ingress,
+                ReclaimGoal::Admission {
+                    floor,
+                    ctx_tokens: new_ctx_tokens,
+                    reserved_slots,
+                },
+                protect_session,
+            )
             .await;
-        if n == 0 {
-            return Ok(false);
+        if changed {
+            self.sync_pool_account(ingress)?;
+            owl_shared::log_warn!(
+                "store",
+                "准入兜底：store 回收计划执行 {evicted} 个会话 / 变更释放 {pages} 页（free→{}）",
+                self.bank.slots_free()
+            );
         }
-        self.sync_pool_account(ingress)?;
-        owl_shared::log_warn!(
-            "store",
-            "准入兜底：淘汰最冷空闲会话 {n} 个 / 腾 {pages} 页\
-             （地板 {floor_pages} 页 / 完整预算 {budget_pages} 页，free {free}→{}）",
-            self.bank.slots_free()
-        );
-        Ok(true)
+        Ok(changed)
     }
 
     /// **整会话淘汰到自由页目标**（原始算法 §30/§32；2026-11-16）。
@@ -1220,302 +810,205 @@ impl Memory {
         want_free: usize,
         protect_session: u64,
     ) -> (usize, usize) {
-        let mut busy: std::collections::HashSet<u64> = ingress
-            .turns
-            .active
-            .iter()
-            .map(|a| a.session_id)
-            .chain(ingress.queued_session_ids())
-            .collect();
-        if protect_session != 0 {
-            busy.insert(protect_session);
-        }
+        let (evicted, freed, _) = self
+            .run_cold_reclaim(
+                device,
+                ingress,
+                ReclaimGoal::Absolute(want_free),
+                protect_session,
+            )
+            .await;
+        (evicted, freed)
+    }
+
+    /// **store 出计划、engine 执行的统一回收循环**。
+    async fn run_cold_reclaim<D: owl_iface::contract::DeviceClient>(
+        &mut self,
+        device: &mut crate::running::DeviceSet<D>,
+        ingress: &crate::running::Ingress,
+        goal: ReclaimGoal,
+        protect_session: u64,
+    ) -> (usize, usize, bool) {
         let page = device.dev.pool.geom.page.max(1);
         let free0 = self.bank.slots_free();
         let mut evicted = 0usize;
-        while self.bank.slots_free() < want_free {
-            let Some(rank) = self
-                .bank
-                .rank_cold_sessions(
-                    &busy,
-                    if protect_session == 0 {
-                        None
-                    } else {
-                        Some(protect_session)
-                    },
+        let mut changed = false;
+        let (active, queued) = ingress.protect_turn_facts_for_store();
+        let mut offload_tried: Vec<u64> = Vec::new();
+        let mut reclaim_tried: Vec<u64> = Vec::new();
+        loop {
+            let step = match goal {
+                ReclaimGoal::Absolute(want_free) => self.bank.plan_cold_reclaim_step(
+                    want_free,
+                    protect_session,
+                    &active,
+                    &queued,
                     page,
-                )
-                .into_iter()
-                .next()
-            else {
-                break; // 只剩忙会话 ⇒ 压力只能由后续 turn 自行消化
+                    &offload_tried,
+                    &reclaim_tried,
+                ),
+                ReclaimGoal::Admission {
+                    floor,
+                    ctx_tokens,
+                    reserved_slots,
+                } => self.bank.plan_admission_reclaim_step(
+                    floor,
+                    ctx_tokens,
+                    reserved_slots,
+                    protect_session,
+                    &active,
+                    &queued,
+                    page,
+                    &offload_tried,
+                    &reclaim_tried,
+                ),
             };
-            let victim = rank.session;
-            busy.insert(victim);
-            // **先配对卸载，后任何 drop**：KV + GDN 都能搬走就保留资产，
-            // 不在这里裁尾；搬不动才进入下面的旧 drop 臂。
-            match self.offload_session_assets(device, ingress, victim).await {
-                Ok(n) if n > 0 => {
-                    if self.bank.slots_free() >= want_free {
-                        break;
-                    }
-                    continue;
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    owl_shared::log_warn!(
-                        "store",
-                        "压力缓解:配对卸载失败(session={victim:#x})，回退锚点/Tail drop: {e}"
-                    );
-                }
-            }
-            // **已经在 Host/Disk 的整条前缀不是“可 drop 的缓存”**。
-            // `offload_idle_session_prefix` 对全在宿主/盘的会话返回 0；
-            // 旧路径把 0 当失败，继续走 `expire_session`，把树里的 234 块
-            // 整段清掉（B2 回灌现场）。这里先看会话是否还有设备块：
-            // 没有 ⇒ 跳过该 victim，保留内容，换下一个。
-            let has_device = rank.has_device;
-            if !has_device {
-                owl_shared::log_debug!(
-                    "kv-move",
-                    "evict-cold skip session={victim:#x}: 无设备块（前缀已在 Host/Disk）"
-                );
-                continue;
-            }
-            // **有持久快照的 idle 会话**：只回收到锚点，保留 [0, at) +
-            // 锚点快照；锚点之后的多叶分支交给 `prune_session_to_depth`。
-            // 旧实现见 `device_span == 0` 直接跳过，或在设备尾上盲删 KV
-            // 越过锚点，都会让“有快照”变成“不可腾”。
-            if let Some((at, _)) = rank.anchor {
-                let free_before = self.bank.slots_free();
-                let current_len = rank.tokens_len;
-                // 卸载失败时必须真的还设备页：锚点若在链尾，就以本次
-                // 缺口反推 keep_tokens（而不是拿“锚点在尾”当不腾页的
-                // 借口）。卸载成功时前面已经 return，不会走到这里。
-                let page = device.dev.pool.geom.page.max(1);
-                let need = want_free.saturating_sub(self.bank.slots_free());
-                let current_blocks = current_len / page;
-                let keep_blocks = current_blocks.saturating_sub(need);
-                let keep_tokens = keep_blocks.saturating_mul(page);
-                let at = at.min(keep_tokens);
-                let scope = if at == 0 {
-                    crate::running::ExpireScope::Whole
-                } else {
-                    crate::running::ExpireScope::Above { keep_tokens: at }
-                };
-                let res = self
-                    .expire_session(device, ingress, victim, scope)
-                    .await
-                    .map(|_| ());
-                if let Err(e) = res {
-                    owl_shared::log_warn!(
-                        "store",
-                        "压力缓解:锚点会话 {victim:#x} 回收失败（继续下一个）：{e}"
-                    );
-                    continue;
-                }
-                if let Err(e) = self.sync_pool_account(ingress) {
-                    owl_shared::log_warn!(
-                        "store",
-                        "压力缓解:锚点会话 {victim:#x} 落账失败（继续下一个）：{e}"
-                    );
-                    continue;
-                }
-                let freed = self.bank.slots_free().saturating_sub(free_before);
-                if freed > 0 {
-                    evicted += 1;
-                    owl_shared::log_warn!(
-                        "store",
-                        "压力缓解:有锚点 idle 会话 {victim:#x} 锚点={} tok ⇒ 回收尾/分支，腾 {freed} 页（free {}）",
-                        at,
-                        self.bank.slots_free()
-                    );
-                }
-                continue;
-            }
-            let Some(tail) = rank.tail else {
-                // **无链尾不等于空会话**（2026-11-28 ABA 242K 现场）：
-                // 会话账仍有 tokens/历史，但旧实现直接 close ⇒ session 被清成
-                // history=0，KV 留在 cache 且无 owner；随后准入仍失败，A 的
-                // 内容身份也丢了。空会话才 close；非空且无持久快照 ⇒
-                // **先解引用再 prune**（T2：块表引用不释放，树节点永远 refs>1）。
-                let empty = rank.tokens_len == 0;
-                if empty {
-                    let _ = self.drop_session_snapshots(device, ingress, victim).await;
-                    if let Err(e) = self.close_session(victim) {
-                        owl_shared::log_warn!(
-                            "session",
-                            "压力缓解:关空会话 {victim:#x} 失败（继续下一个）：{e}"
-                        );
-                    }
-                    evicted += 1;
-                    continue;
-                }
-                match self
-                    .expire_session(
-                        device,
-                        ingress,
-                        victim,
-                        crate::running::ExpireScope::ZeroReuse,
-                    )
-                    .await
-                    .map(|(evicted, _)| evicted > 0)
-                {
-                    Ok(true) => {
-                        evicted += 1;
-                        owl_shared::log_warn!(
-                            "store",
-                            "压力缓解:无链尾 idle 会话 {victim:#x} ⇒ 解引用+prune（free {}）",
-                            self.bank.slots_free()
-                        );
-                        continue;
-                    }
-                    Ok(false) => continue,
-                    Err(e) => {
-                        owl_shared::log_warn!(
-                            "store",
-                            "压力缓解:idle 会话 {victim:#x} 解引用失败（继续）：{e}"
-                        );
-                        continue;
-                    }
-                }
-            };
-            let span = rank.chain_blocks;
-            if span == 0 {
-                let has_tokens = rank.tokens_len > 0;
-                if has_tokens {
-                    if rank.snap_count > 0 {
-                        continue;
-                    }
+            let Some(step) = step else { break };
+            match step {
+                owl_store::ColdReclaimStep::OffloadIdleTail {
+                    session,
+                    max_blocks,
+                    protect_chains,
+                } => {
+                    offload_tried.push(session);
                     match self
-                        .expire_session(
+                        .offload_idle_session_prefix(
                             device,
                             ingress,
-                            victim,
-                            crate::running::ExpireScope::ZeroReuse,
+                            session,
+                            Some(max_blocks),
+                            &protect_chains,
                         )
                         .await
-                        .map(|(evicted, _)| evicted > 0)
+                    {
+                        Ok(n) => {
+                            if n > 0 {
+                                changed = true;
+                                owl_shared::log_debug!(
+                                    "store",
+                                    "压力缓解:idle 尾段下沉 session={session:#x} {n} 块（free {}→{}）",
+                                    free0,
+                                    self.bank.slots_free()
+                                );
+                            }
+                        }
+                        Err(e) => owl_shared::log_warn!(
+                            "store",
+                            "压力缓解:idle 尾段下沉失败（继续下一位；session={session:#x}）: {e}"
+                        ),
+                    }
+                }
+                owl_store::ColdReclaimStep::ReclaimSession(plan) => {
+                    reclaim_tried.push(plan.session);
+                    let before = self.bank.slots_free();
+                    match self
+                        .execute_cold_reclaim_plan(device, ingress, &plan, &active, &queued, page)
+                        .await
                     {
                         Ok(true) => {
                             evicted += 1;
-                            owl_shared::log_warn!(
-                                "store",
-                                "压力缓解:断链 idle 会话 {victim:#x} ⇒ 解引用+prune（free {}）",
-                                self.bank.slots_free()
-                            );
+                            changed = true;
+                            let freed = self.bank.slots_free().saturating_sub(before);
+                            if freed > 0 {
+                                owl_shared::log_info!(
+                                    "store",
+                                    "压力缓解:回收会话 {:#x} 腾 {freed} 页（free {}→{}）",
+                                    plan.session,
+                                    before,
+                                    self.bank.slots_free()
+                                );
+                            }
                         }
                         Ok(false) => {}
                         Err(e) => owl_shared::log_warn!(
                             "store",
-                            "压力缓解:idle 会话 {victim:#x} 解引用失败（继续）：{e}"
+                            "压力缓解:会话 {:#x} 回收失败（继续下一位）：{e}",
+                            plan.session
                         ),
                     }
-                    continue;
-                }
-                let _ = self.drop_session_snapshots(device, ingress, victim).await;
-                let _ = self.close_session(victim);
-                evicted += 1;
-                continue;
-            }
-            // **只削设备尾**（2026-11-27 用户裁决）：目标是腾设备槽；宿主块
-            // 尾删不增加 `slots_free`，只会白丢可复用前缀（3×200K 实测：
-            // A 的 6220 块在宿主，尾删 6219 后 free 仍 3987→3987）。
-            // 链尾是宿主块 ⇒ 本会话对“设备槽目标”无贡献，跳过。
-            let device_span = rank.device_span;
-            if device_span == 0 {
-                // **无快照 idle 会话的冷尾不可削**（2026-11-29 真机 no_memory）：
-                // 旧 149K 会话仍占设备块，但尾块 refs>1/在宿主 ⇒ 常规尾删
-                // 0 页。它没有持久快照可复用，压力下按“零复用旧前缀”整链
-                // reset+prune；不碰 active/queued（busy 已排除）。
-                match self
-                    .expire_session(
-                        device,
-                        ingress,
-                        victim,
-                        crate::running::ExpireScope::ZeroReuse,
-                    )
-                    .await
-                    .map(|(evicted, _)| evicted > 0)
-                {
-                    Ok(true) => {
-                        evicted += 1;
-                        owl_shared::log_warn!(
-                            "store",
-                            "压力缓解:无快照 idle 会话 {victim:#x} 尾不可削 ⇒ 整链回收（free {}）",
-                            self.bank.slots_free()
-                        );
-                        continue;
-                    }
-                    Ok(false) => continue,
-                    Err(e) => {
-                        owl_shared::log_warn!(
-                            "store",
-                            "压力缓解:idle 会话 {victim:#x} 整链回收失败（继续）：{e}"
-                        );
-                        continue;
-                    }
                 }
             }
-            let need = want_free.saturating_sub(self.bank.slots_free());
-            let drop_target = need.min(device_span).max(1);
-            let keep_blocks = span.saturating_sub(drop_target);
-            let keep_tokens = keep_blocks.saturating_mul(page);
-            let dropped =
-                match self
-                    .bank
-                    .truncate_session_tail(victim, keep_tokens, page, Some(tail))
-                {
-                    Ok(n) => n,
-                    Err(e) => {
-                        owl_shared::log_warn!(
-                            "store",
-                            "压力缓解:会话 {victim:#x} 尾删失败（继续）：{e}"
-                        );
-                        continue;
-                    }
-                };
-            if dropped == 0 {
-                continue;
-            }
-            evicted += 1;
-            if dropped >= span {
-                // 整条链都删空 ⇒ 整对回收（KV + GDN 快照），不留无主快照。
-                if let Err(e) = self.drop_session_snapshots(device, ingress, victim).await {
-                    owl_shared::log_warn!(
-                        "session",
-                        "压力缓解:尾删后清快照 {victim:#x} 失败（继续）：{e}"
-                    );
-                }
-                if let Err(e) = self.close_session(victim) {
-                    owl_shared::log_warn!(
-                        "session",
-                        "压力缓解:尾删后关会话 {victim:#x} 失败（继续）：{e}"
-                    );
-                }
-            } else {
-                let keep_blocks = span - dropped;
-                let keep_tokens = keep_blocks.saturating_mul(page);
-                if let Err(e) = self
-                    .drop_session_snapshots_after(device, ingress, victim, keep_tokens)
-                    .await
-                {
-                    owl_shared::log_warn!(
-                        "session",
-                        "压力缓解:会话 {victim:#x} 尾删后清超界快照失败（继续）：{e}"
-                    );
-                }
-                // 会话账已由 `truncate_session_tail` 与树一起落账；
-                // 这里只清超界快照。
-            }
-            owl_shared::log_info!(
-                "store",
-                "压力缓解:会话 {victim:#x} 尾删 {dropped}/{span} 块（保留前缀 {} 块，free {}→{}）",
-                span.saturating_sub(dropped),
-                free0,
-                self.bank.slots_free()
-            );
         }
-        (evicted, self.bank.slots_free().saturating_sub(free0))
+        (evicted, self.bank.slots_free().saturating_sub(free0), changed)
     }
+
+    /// **执行 store 给出的会话回收计划**：只做 I/O/落账，不做取舍。
+    pub(crate) async fn execute_cold_reclaim_plan<D: owl_iface::contract::DeviceClient>(
+        &mut self,
+        device: &mut crate::running::DeviceSet<D>,
+        ingress: &crate::running::Ingress,
+        plan: &owl_store::ColdSessionReclaimPlan,
+        active: &[owl_store::ProtectTurnFact],
+        queued: &[owl_store::ProtectTurnFact],
+        page: usize,
+    ) -> Result<bool> {
+        let sid = plan.session;
+        if plan.try_offload {
+            match self.offload_session_assets(device, ingress, sid).await {
+                Ok(n) if n > 0 => return Ok(true),
+                Ok(_) => {}
+                Err(e) => {
+                    owl_shared::log_warn!(
+                        "store",
+                        "压力缓解:配对卸载失败(session={sid:#x})，回退 store 回收计划: {e}"
+                    );
+                }
+            }
+        }
+        let mut changed = false;
+        for op in &plan.fallback {
+            match op {
+                owl_store::ColdReclaimOp::DropSnaps { after_tokens } => {
+                    let keys =
+                        self.bank
+                            .plan_session_snap_drop_keys(sid, *after_tokens, active, queued);
+                    for key in keys {
+                        self.release_snap_for_session(device, sid, key)?;
+                        changed = true;
+                    }
+                }
+                owl_store::ColdReclaimOp::TruncateTail {
+                    keep_tokens,
+                    tail,
+                } => {
+                    let dropped =
+                        self.bank
+                            .truncate_session_tail(sid, *keep_tokens, page, *tail)?;
+                    if dropped > 0 {
+                        changed = true;
+                    }
+                }
+                owl_store::ColdReclaimOp::PruneToDepth { keep_blocks } => {
+                    self.bank
+                        .prune_session_to_depth(sid, *keep_blocks, usize::MAX)?;
+                    changed = true;
+                }
+                owl_store::ColdReclaimOp::ResetForRebuild => {
+                    self.bank.reset_session_for_rebuild(sid)?;
+                    changed = true;
+                }
+                owl_store::ColdReclaimOp::PruneAll => {
+                    self.bank.prune_session(sid, usize::MAX)?;
+                    changed = true;
+                }
+                owl_store::ColdReclaimOp::Close => {
+                    self.close_session(sid)?;
+                    changed = true;
+                }
+                owl_store::ColdReclaimOp::FinishTailReclaim => {
+                    let cleanup = self.bank.plan_session_tail_cleanup(sid, active, queued);
+                    for key in cleanup.drop_snaps {
+                        self.release_snap_for_session(device, sid, key)?;
+                        changed = true;
+                    }
+                    if cleanup.close {
+                        self.close_session(sid)?;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        Ok(changed)
+    }
+
 }

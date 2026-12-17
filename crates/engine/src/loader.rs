@@ -1317,7 +1317,12 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
             (None, Qwen4Src::Dir(d)) => {
                 owl_models::formats::qwen4::Qwen4Cfg::from_path(&d.join("config.json"))?
             }
-            (None, Qwen4Src::Gguf(_)) => unreachable!("gguf_src 与 src 同源"),
+            (None, Qwen4Src::Gguf(p)) => {
+                return Err(ModelError::Msg(format!(
+                    "Qwen4 loader: GGUF 源 {} 未建立 gguf_src（内部状态不一致）",
+                    p.display()
+                )));
+            }
         };
         let local = match self.stage {
             // **流水线段**（PP M1）：v1 只接 GGUF 档（其余臂的 staged 装载面

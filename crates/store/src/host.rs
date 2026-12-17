@@ -575,6 +575,12 @@ impl<K: HostKey> HostTier<K> {
         self.duplicate_landings
     }
 
+    /// 取消一批已借出但不会回执的槽台（失败 connector 的缓冲已 drop）；
+    /// 只回收 outstanding 计数，防止预算虚占。
+    pub fn cancel_staging(&mut self, n: usize) {
+        self.outstanding = self.outstanding.saturating_sub(n);
+    }
+
     /// **批量回收空转缓冲**(换入后内容已上行;超 `free_cap` 的真释放)。
     pub fn recycle_many(&mut self, bufs: Vec<HostBlock>) {
         // 这些都是**借出台还回来**的缓冲(超界回滚 / 回灌失败回滚)

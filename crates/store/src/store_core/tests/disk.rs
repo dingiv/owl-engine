@@ -1090,8 +1090,11 @@ fn offload_scoped_does_not_drop_pending_host_prefix() {
         "宿主只有 B"
     );
 
-    let err = match r.plan_kv_offload_blocks_scoped(&[a], &[b]) {
-        Ok(_) => panic!("保护面 B 仍在宿主时必须响亮失败，不能 drop B"),
+    let mut pure = r
+        .plan_kv_offload_blocks_scoped(&[a], &[b])
+        .expect("纯计划可出片");
+    let err = match r.begin_kv_offload_blocks(&mut pure) {
+        Ok(()) => panic!("宿主被保护面 B 占满时借台必须响亮失败，不能 drop B"),
         Err(e) => e,
     };
     assert!(matches!(err, StoreError::Exhausted(_)), "得 {err:?}");

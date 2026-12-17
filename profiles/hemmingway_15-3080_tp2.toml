@@ -43,11 +43,10 @@ embed_quant = "f16"
 admission_on_full = "reject"
 ttft_on_expire = "warn"
 # 与 27B 双 3080 生产档同形（int8 池 + d6 + 12 快照槽 + slab 112）。
-# 自动池单请求可服务 ≈ 209876 tok；取 163840 留足瞬态（chunk 2048 = 45504 tok）。
-max_context_length = 163840
+max_context_length = 262144
 max_generation_length = 32768
 max_concurrency = 2
-prefill_chunk = 2048
+prefill_chunk = 1024
 
 [sampling]
 # Hemmingway 模型卡 / vLLM 默认：T=1.0, topk=20, topp=0.95, rep_penalty=1.0。
@@ -57,7 +56,7 @@ mode = "sampling"
 temp = 1.0
 topk = 20
 topp = 0.95
-rep_penalty = 1.05
+rep_penalty = 1.0
 
 [spec]
 # TP2 档：AWQ 目录里带 `model-mtp.safetensors`（MTP 头），但 MTP × TP
@@ -88,11 +87,11 @@ disk_pool_dir = ""
 [store.gdn]
 # 与 27B 生产档同形：12 槽 / 单会话 30 张 / GPU 上限 8 / Tail 6 全在设备。
 # 旧 4 槽/2 Tail 会在 50k 级 agent 会话持续「快照槽挤兑」强制丢弃。
-snap_device_slots = 12
+snap_device_slots = 4
 snap_msg_delim = ""
 snap_session_cap = 30
-snap_session_device_cap = 8
-snap_tail_keep = 6
+snap_session_device_cap = 0
+snap_tail_keep = 2
 
 [vision]
 enabled = true

@@ -390,6 +390,11 @@ impl Ingress {
             positions: &t.positions,
             positions_gap: t.positions_gap,
             deletion_first_a: t.deletion.as_ref().and_then(|d| d.first()).map(|f| f.a),
+            deletion_ranges: t
+                .deletion
+                .as_ref()
+                .map(|d| d.ranges.as_slice())
+                .unwrap_or(&[]),
         })
     }
 

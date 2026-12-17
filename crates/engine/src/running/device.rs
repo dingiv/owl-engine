@@ -883,7 +883,9 @@ impl<D: DeviceClient> DeviceSet<D> {
             .await?;
         let mut buf = vec![0u8; n];
         face.dtoh(&scratch, &mut buf).await?;
-        let _ = face.free(&[scratch.id]).await;
+        if let Err(e) = face.free(&[scratch.id]).await {
+            owl_shared::log_warn!("executor", "释放临时 scratch 失败（继续收尾）: {e}");
+        }
         std::fs::write(
             crate::probe_dump::probe_path(&format!("kv-{tag}.bin")),
             &buf,

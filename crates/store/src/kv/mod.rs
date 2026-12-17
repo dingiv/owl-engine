@@ -336,6 +336,11 @@ impl KvStore {
         Ok(())
     }
 
+    /// **纯查询命中**（不 touch/不记 hit-miss）：plan_* 零副作用路径用。
+    pub fn lookup_prefix_tagged(&self, tokens: &[u32], tags: &[BlockTag]) -> PrefixMatch {
+        self.tree.lookup_blocks(tokens, tags)
+    }
+
     /// 命中查询(纯查询 + 触达;块级命中/未命中计数入账)。
     pub fn match_prefix(&mut self, tokens: &[u32]) -> PrefixMatch {
         self.match_prefix_tagged(tokens, &[])

@@ -1405,7 +1405,9 @@ async fn capture_tower_graph<D: DeviceClient>(
     let out = match eval {
         Ok(v) => v,
         Err(e) => {
-            let _ = face.graph_abort().await;
+            if let Err(ae) = face.graph_abort().await {
+                owl_shared::log_warn!("executor", "graph_abort 失败（原错误仍上抛）: {ae}");
+            }
             owl_shared::slab_hint::clear_hint();
             return Err(e);
         }
@@ -1413,7 +1415,9 @@ async fn capture_tower_graph<D: DeviceClient>(
     let gid = match face.graph_end().await {
         Ok(g) => g,
         Err(e) => {
-            let _ = face.graph_abort().await;
+            if let Err(ae) = face.graph_abort().await {
+                owl_shared::log_warn!("executor", "graph_abort 失败（原错误仍上抛）: {ae}");
+            }
             owl_shared::slab_hint::clear_hint();
             return Err(e);
         }

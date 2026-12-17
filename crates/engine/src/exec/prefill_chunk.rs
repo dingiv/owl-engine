@@ -2173,17 +2173,20 @@ fn row_stats(raw: &[u8], dt: Dtype) -> (u64, f32, f32) {
     let mut sum = 0f64;
     let mut mx = 0f32;
     let mut n = 0usize;
-    let take = |b: &[u8]| -> f32 {
-        match dt {
-            Dtype::F16 => half::f16::from_le_bytes([b[0], b[1]]).to_f32(),
-            Dtype::BF16 => half::bf16::from_le_bytes([b[0], b[1]]).to_f32(),
-            Dtype::F32 => f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
-            other => panic!("pf-bisect: 未处理 dtype {other:?}"),
-        }
-    };
     let esz = dt.size_bytes();
     for c in raw.chunks_exact(esz) {
-        let v = take(c);
+        let v = match dt {
+            Dtype::F16 => half::f16::from_le_bytes([c[0], c[1]]).to_f32(),
+            Dtype::BF16 => half::bf16::from_le_bytes([c[0], c[1]]).to_f32(),
+            Dtype::F32 => f32::from_le_bytes([c[0], c[1], c[2], c[3]]),
+            other => {
+                owl_shared::log_debug!(
+                    "pf-bisect",
+                    "row_stats: 未处理 dtype {other:?}，只回 checksum（rms/max 置 0）"
+                );
+                return (fnv1a64(raw), 0.0, 0.0);
+            }
+        };
         sum += f64::from(v) * f64::from(v);
         mx = mx.max(v.abs());
         n += 1;

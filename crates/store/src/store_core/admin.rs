@@ -316,13 +316,18 @@ impl StoreCore {
     ///
     /// 幂等：重复调用 = 全零报告。**调用方只该调这一个**，不要再分三步。
     pub fn finish_turn(&mut self, turn: u64) -> StoreResult<TurnRelease> {
-        let grants = self.gate.release_turn_grants(turn).len();
-        // release 返回 Unknown = 本来就不在账上（幂等语义，不是错）。
-        let admission = self.gate.admission.release(turn).is_ok();
+        // 先做会失败的行归还：它 Err 时 grants/admission 尚未动，不留半态。
         let row = self
             .snapshot
             .state
             .release_row_of(crate::tier::Owner::Turn(turn))?;
+        let grants = self.gate.release_turn_grants(turn).len();
+        // 幂等仅限 Unknown；其它错误原样上抛，不能吞成 false。
+        let admission = match self.gate.admission.release(turn) {
+            Ok(_) => true,
+            Err(StoreError::Unknown(_)) => false,
+            Err(e) => return Err(e),
+        };
         Ok(TurnRelease {
             admission,
             grants,

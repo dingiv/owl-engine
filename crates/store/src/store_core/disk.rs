@@ -15,7 +15,12 @@ impl StoreCore {
             if self.kv_blocks.host_contains(h) || self.disk.kv_disk_contains(h) {
                 continue;
             }
-            let _ = self.kv_blocks.drop_entry(h)?;
+            let removed = self.kv_blocks.drop_entry(h)?;
+            if removed.is_none() {
+                return Err(StoreError::Invariant(format!(
+                    "reconcile_host_presence: 条目 {h:?} 在 unbound_keys 后消失（账漂）"
+                )));
+            }
             missing += 1;
         }
         Ok(missing)
@@ -327,7 +332,14 @@ impl StoreCore {
             if self.snapshot.state.locate(*key) != Some(Tier::Disk) {
                 continue;
             }
-            let _ = self.snapshot.state.drop_snap_force(*key)?;
+            let (bytes, holders) = self.snapshot.state.drop_snap_force(*key)?;
+            if !holders.is_empty() {
+                owl_shared::log_debug!(
+                    "store",
+                    "盘层逐出快照 {key:?} 丢弃 {} 个 holder（{bytes}B）",
+                    holders.len()
+                );
+            }
             forgotten += 1;
         }
         if forgotten > 0 {

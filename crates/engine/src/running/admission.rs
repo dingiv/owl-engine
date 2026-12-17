@@ -253,6 +253,10 @@ impl<D: DeviceClient> Engine<D> {
                 positions: &positions,
                 positions_gap,
                 deletion: deletion_fact,
+                deletion_ranges: deletion
+                    .as_ref()
+                    .map(|plan| plan.ranges.as_slice())
+                    .unwrap_or(&[]),
                 session_busy,
             })?;
         let session_prefix = prefix_plan.session_prefix;
@@ -360,7 +364,7 @@ impl<D: DeviceClient> Engine<D> {
         let (active_facts, queued_facts) = self.ingress.protect_turn_facts_for_store();
         // **树形布局（账本唯一产地）**：分叉/密度/降级/锚点缺口/旧键沿用/
         // 键回填/reclassify/保护面/布局外旧键出票全部在 store。
-        let layout = self.memory.bank.plan_turn_snap_layout(
+        let mut layout = self.memory.bank.plan_turn_snap_layout(
             session_id,
             &owl_store::TurnSnapLayoutInput {
                 page,
@@ -376,6 +380,10 @@ impl<D: DeviceClient> Engine<D> {
                 carry_until: session_prefix,
             },
         )?;
+        // layout 计划零副作用；提交实际重分类改账（与计划同源、复核残影）。
+        self.memory
+            .bank
+            .commit_turn_snap_layout(session_id, &mut layout)?;
         if layout.degraded {
             owl_shared::metrics::with_metrics_store(|m| {
                 m.counter_add("store.snap.density_degraded", 1, file!(), line!());

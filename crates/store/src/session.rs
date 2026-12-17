@@ -43,12 +43,19 @@ use crate::{BlockClass, KvBlockConfig, KvBlockStore, PoolLayout, StoreCore};
 
 mod boot;
 mod ingress;
+mod leave_gap;
 mod protect;
+mod reclaim;
 mod sessions;
 mod snap_layout;
 pub use ingress::{
     AdmissionDecision, AdmissionRequest, IdleSessionHit, IdleSessionLookup, RequestDeletionFact,
     RequestPrefixFacts, RequestPrefixPlan,
+};
+pub use leave_gap::{layout_multi_delete, GapPageLayout, GapRestore, TextDelete};
+pub use reclaim::{
+    AdmissionRecoveryFacts, AdmissionRecoveryStage, ColdReclaimOp, ColdReclaimStep,
+    ColdSessionReclaimPlan, SessionTailCleanup,
 };
 pub use sessions::SessionStore;
 
@@ -89,6 +96,8 @@ pub struct ProtectPromptFact<'a> {
     pub positions_gap: bool,
     /// 删图轮第一段删除起点（`a`; 页对齐）；`None` = 非删图轮。
     pub deletion_first_a: Option<usize>,
+    /// 删图轮完整删除区间（padded 坐标；store 用来算出真实 leave-gap 复用面）。
+    pub deletion_ranges: &'a [TextDelete],
 }
 
 /// 受保护面计算的内部输入（**不对外暴露**；engine 经 `Store::protect_*`
@@ -253,6 +262,36 @@ pub struct SessionPrefixHit {
     pub positioned: bool,
     /// 会话 tokens 与 prompt 的公共前缀（token 数）。
     pub common: usize,
+}
+
+/// `eval_session_prefix` 的返回值 + `touch=true` 调用方所需日志事实。
+struct SessionPrefixEval {
+    result: SessionPrefixHit,
+    local_used: bool,
+    rebuilt_blocks: Option<usize>,
+    truncated: Option<(usize, usize)>,
+    local_none_log: Option<(usize, usize, usize, usize)>,
+}
+
+impl Default for SessionPrefixEval {
+    fn default() -> Self {
+        Self {
+            result: SessionPrefixHit {
+                hit: crate::ChainHit::default(),
+                recall: crate::RecallHit {
+                    kv_tier: None,
+                    snap_tier: None,
+                    blocks: 0,
+                },
+                positioned: false,
+                common: 0,
+            },
+            local_used: false,
+            rebuilt_blocks: None,
+            truncated: None,
+            local_none_log: None,
+        }
+    }
 }
 
 /// **leave-gap 删除后的会话重写包**（`Store::commit_image_gap`）。
@@ -521,16 +560,12 @@ impl Store {
         Ok(Some(up))
     }
 
-    /// **同会话前缀查询**（内容树 + session-local 快路一次算完）。
+    /// **同会话前缀纯查询**（内容树 + session-local 快路一次算完）。
     ///
-    /// 这是原 `with_session_core_mtp` 闭包里“读会话 + 读/写两个账域”的只读半边：
-    /// 查询阶段不修改会话/块表，调用方拿到 [`SessionPrefixHit`] 后再决定
-    /// 复用面（裁剪、懒回灌），最后经 [`Self::commit_session_prefix`] 一次性
-    /// 落账。
-    // 结构性豁免：查询参数就是 store 的只读接口面，拆结构体只会多一层装箱。
+    /// 只读：不 touch 树、不记命中计数、不写日志；`plan_*` / 准入保护面用它。
     #[allow(clippy::too_many_arguments)]
-    pub fn session_prefix_hit(
-        &mut self,
+    pub(crate) fn session_prefix_peek(
+        &self,
         sid: u64,
         prompt: &[u32],
         tags: &[crate::BlockTag],
@@ -542,8 +577,124 @@ impl Store {
     ) -> Result<SessionPrefixHit> {
         let (tree_hit, tree_recall) = self
             .core
-            .match_prefix_tagged(prompt, tags)
+            .lookup_prefix_tagged(prompt, tags)
             .map_err(ModelError::from)?;
+        let eval = self.eval_session_prefix(
+            sid,
+            prompt,
+            tags,
+            session_tags,
+            prompt_positions,
+            positions_gap,
+            page,
+            turn_id,
+            tree_hit,
+            tree_recall,
+        )?;
+        Ok(eval.result)
+    }
+
+    /// 同会话前缀查询（`touch=true` 刷新树 LRU 并记命中；`false` 为 plan 纯查询）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn session_prefix_hit(
+        &mut self,
+        sid: u64,
+        prompt: &[u32],
+        tags: &[crate::BlockTag],
+        session_tags: &[crate::BlockTag],
+        prompt_positions: &[[i32; 3]],
+        positions_gap: bool,
+        page: usize,
+        turn_id: u64,
+        touch: bool,
+    ) -> Result<SessionPrefixHit> {
+        let (tree_hit, tree_recall) = if touch {
+            self.core
+                .match_prefix_tagged(prompt, tags)
+                .map_err(ModelError::from)?
+        } else {
+            self.core
+                .lookup_prefix_tagged(prompt, tags)
+                .map_err(ModelError::from)?
+        };
+        let eval = self.eval_session_prefix(
+            sid,
+            prompt,
+            tags,
+            session_tags,
+            prompt_positions,
+            positions_gap,
+            page,
+            turn_id,
+            tree_hit,
+            tree_recall,
+        )?;
+        if touch {
+            if let Some(blocks) = eval.rebuilt_blocks {
+                owl_shared::log_info!(
+                    "kvmem",
+                    "session-local 从 hashes 重建(设备前缀):session={:#x} turn={} blocks={}",
+                    sid,
+                    turn_id,
+                    blocks
+                );
+            }
+            if let Some((full, usable)) = eval.truncated {
+                owl_shared::log_info!(
+                    "img-evict",
+                    "session-local 截断:session={:#x} turn={} full={} usable={} 块(page={} tok) ⇒ 从该块前复用",
+                    sid,
+                    turn_id,
+                    full,
+                    usable,
+                    page
+                );
+            }
+            if let Some(none_log) = eval.local_none_log {
+                owl_shared::log_info!(
+                    "img-evict",
+                    "session-local 未用:session={:#x} turn={} chain={} bh={} table={} common={} blocks={} tree_m={}",
+                    sid,
+                    turn_id,
+                    none_log.0,
+                    none_log.1,
+                    none_log.2,
+                    eval.result.common,
+                    eval.result.common / page,
+                    none_log.3
+                );
+            }
+            if eval.local_used {
+                let hit = &eval.result.hit;
+                self.core
+                    .kv_blocks
+                    .touch_chains(&hit.hashes[..hit.matched_blocks]);
+                owl_shared::counter_add!("kvmem.session_local_hit", 1);
+                owl_shared::counter_add!(
+                    "kvmem.session_local_blocks",
+                    hit.matched_blocks as u64
+                );
+            }
+        }
+        Ok(eval.result)
+    }
+
+    /// 纯查询求值（`&self`）：返回结果 + 需由 `touch=true` 调用方补做的日志事实。
+    #[allow(clippy::too_many_arguments)]
+    fn eval_session_prefix(
+        &self,
+        sid: u64,
+        prompt: &[u32],
+        tags: &[crate::BlockTag],
+        session_tags: &[crate::BlockTag],
+        prompt_positions: &[[i32; 3]],
+        positions_gap: bool,
+        page: usize,
+        _turn_id: u64,
+        tree_hit: crate::ChainHit,
+        tree_recall: crate::RecallHit,
+    ) -> Result<SessionPrefixEval> {
+        let tree_matched_blocks = tree_hit.matched_blocks;
         let s = self
             .sessions
             .get(sid)
@@ -552,11 +703,14 @@ impl Store {
             })?;
         let positioned = s.local_chain || positions_gap;
         if !positioned {
-            return Ok(SessionPrefixHit {
-                hit: tree_hit,
-                recall: tree_recall,
-                positioned,
-                common: 0,
+            return Ok(SessionPrefixEval {
+                result: SessionPrefixHit {
+                    hit: tree_hit,
+                    recall: tree_recall,
+                    positioned,
+                    common: 0,
+                },
+                ..SessionPrefixEval::default()
             });
         }
 
@@ -567,6 +721,7 @@ impl Store {
             .take_while(|(a, b)| a == b)
             .count();
         let mut local = s.local_chain_hit(page, common);
+        let mut rebuilt_blocks = None;
         // turn 末 table 已释放，但 gapped 链的 block_hashes 仍保留：用
         // hashes + store 层账重建连续前缀；设备给真槽，宿主给 None。
         if local.is_none() && !s.block_hashes.is_empty() {
@@ -588,21 +743,16 @@ impl Store {
             }
             let blocks = slots.len();
             if blocks > 0 {
+                rebuilt_blocks = Some(blocks);
                 local = Some(crate::ChainHit {
                     matched_blocks: blocks,
                     slots,
                     hashes: s.block_hashes[..blocks].to_vec(),
                 });
-                owl_shared::log_info!(
-                    "kvmem",
-                    "session-local 从 hashes 重建(设备前缀):session={:#x} turn={} blocks={}",
-                    sid,
-                    turn_id,
-                    blocks
-                );
             }
         }
 
+        let mut truncated = None;
         if let Some(h) = local.as_mut() {
             let full = h.matched_blocks;
             let mut usable = full;
@@ -627,15 +777,7 @@ impl Store {
                 local = None;
             } else {
                 if usable < full {
-                    owl_shared::log_info!(
-                        "img-evict",
-                        "session-local 截断:session={:#x} turn={} full={} usable={} 块(page={} tok) ⇒ 从该块前复用",
-                        sid,
-                        turn_id,
-                        full,
-                        usable,
-                        page
-                    );
+                    truncated = Some((full, usable));
                 }
                 h.matched_blocks = usable;
                 h.hashes.truncate(usable);
@@ -646,10 +788,6 @@ impl Store {
         match local {
             Some(hit) => {
                 let blocks = hit.matched_blocks;
-                // 内容命中就是“最近使用”：刷新树 access。否则 session-local
-                // 快路不 touch 树，活跃会话的块在 LRU 里看着很老，
-                // 容量收口会先把它踢掉（2026-12-16 事故：当前链被截断 2903→2189）。
-                self.core.kv_blocks.touch_chains(&hit.hashes[..blocks]);
                 let snap_tier = self
                     .core
                     .snapshot
@@ -660,39 +798,38 @@ impl Store {
                 } else {
                     Some(crate::Tier::Host)
                 };
-                owl_shared::counter_add!("kvmem.session_local_hit", 1);
-                owl_shared::counter_add!("kvmem.session_local_blocks", blocks as u64);
-                Ok(SessionPrefixHit {
-                    hit,
-                    recall: crate::RecallHit {
-                        kv_tier,
-                        snap_tier,
-                        blocks,
+                Ok(SessionPrefixEval {
+                    result: SessionPrefixHit {
+                        hit,
+                        recall: crate::RecallHit {
+                            kv_tier,
+                            snap_tier,
+                            blocks,
+                        },
+                        positioned,
+                        common,
                     },
-                    positioned,
-                    common,
+                    local_used: true,
+                    rebuilt_blocks,
+                    truncated,
+                    ..SessionPrefixEval::default()
                 })
             }
-            None => {
-                owl_shared::log_info!(
-                    "img-evict",
-                    "session-local 未用:session={:#x} turn={} chain={} bh={} table={} common={} blocks={} tree_m={}",
-                    sid,
-                    turn_id,
-                    s.chain.blocks(),
-                    s.block_hashes.len(),
-                    s.block_table.len(),
-                    common,
-                    common / page,
-                    tree_hit.matched_blocks
-                );
-                Ok(SessionPrefixHit {
+            None => Ok(SessionPrefixEval {
+                result: SessionPrefixHit {
                     hit: tree_hit,
                     recall: tree_recall,
                     positioned,
                     common,
-                })
-            }
+                },
+                local_none_log: Some((
+                    s.chain.blocks(),
+                    s.block_hashes.len(),
+                    s.block_table.len(),
+                    tree_matched_blocks,
+                )),
+                ..SessionPrefixEval::default()
+            }),
         }
     }
 

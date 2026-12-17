@@ -512,7 +512,45 @@ impl Memory {
             }
         }
         let ev0 = self.bank.snap_host_evicted_bytes();
-        let (pieces, table) = self.bank.plan_snap_offload(key, slot)?;
+        // store 决定是否先让位（宿主无空槽/近容量复用），engine 只执行并重试
+        // 纯下沉计划；不再让 plan 内偷偷逐别人。
+        let mut pre = self.bank.plan_snap_host_reclaim(key)?;
+        while !pre.is_empty() {
+            let (kv, snap) = self.bank.commit_host_relief(&pre)?;
+            if kv == 0 && snap == 0 {
+                break;
+            }
+            owl_shared::log_info!(
+                "store",
+                "快照下沉前宿主让位:KV {kv} 块 / 快照 {snap} 字节（target={key:?}）"
+            );
+            pre = self.bank.plan_snap_host_reclaim(key)?;
+        }
+        let (pieces, table) = {
+            let pieces = self.bank.plan_snap_offload(key, slot)?;
+            let mut attempt = 0usize;
+            loop {
+                match self.bank.begin_snap_offload() {
+                    Ok(table) => break (pieces, table),
+                    Err(e) if attempt < 8 => {
+                        let plan = self.bank.plan_snap_host_reclaim(key)?;
+                        if plan.is_empty() {
+                            return Err(e.into());
+                        }
+                        let (kv, snap) = self.bank.commit_host_relief(&plan)?;
+                        if kv == 0 && snap == 0 {
+                            return Err(e.into());
+                        }
+                        owl_shared::log_info!(
+                            "store",
+                            "快照下沉宿主仍满 ⇒ 让位 KV {kv} 块 / 快照 {snap} 字节后重试(target={key:?})"
+                        );
+                        attempt += 1;
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        };
         let table = match device
             .swap_all_ranks(
                 self.bank.world().max(1),
@@ -570,7 +608,8 @@ impl Memory {
         key: owl_store::SnapKey,
         slot: u32,
     ) -> Result<()> {
-        let (pieces, table) = self.bank.plan_snap_onload(key, slot)?;
+        let pieces = self.bank.plan_snap_onload(key, slot)?;
+        let table = self.bank.begin_snap_onload(key)?;
         let table = match device
             .swap_all_ranks(
                 self.bank.world().max(1),
@@ -643,7 +682,7 @@ impl Memory {
         let (active_facts, queued_facts) = ingress.protect_turn_facts_for_store();
         // **唯一产地**：store 算布局、复用锚点必留、carry/补键、保护面/reclassify、
         // 布局外旧键出票。engine 只执行设备释放并把结果写回 turn 账。
-        let layout = self
+        let mut layout = self
             .bank
             .plan_turn_snap_layout(
                 session_id,
@@ -663,6 +702,8 @@ impl Memory {
                 },
             )
             .map_err(|e| ModelError::Msg(format!("快照布局: {e}")))?;
+        self.bank
+            .commit_turn_snap_layout(session_id, &mut layout)?;
         if layout.degraded {
             owl_shared::metrics::with_metrics_store(|m| {
                 m.counter_add("store.snap.density_degraded", 1, file!(), line!());

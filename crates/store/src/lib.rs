@@ -93,7 +93,8 @@ pub use kv::{
 };
 pub use kv_block_store::CachePolicy;
 pub use kv_block_store::{
-    abort_offload, abort_onload, commit_offload, commit_onload, is_host_placeholder, plan_offload,
+    abort_offload, abort_onload, begin_offload, begin_offload_blocks, begin_onload,
+    begin_read_blocks, commit_offload, commit_onload, is_host_placeholder, plan_offload,
     plan_offload_blocks, plan_onload, plan_read_blocks, reclaim_slot_table, recycle_read_plan,
     BlockClass, BlockOutPlan, Carrier, ChainCand, ChainHit, InPlan, KvBlockConfig, KvBlockOps,
     KvBlockStats, KvBlockStore, OutPlan, PieceSpec, PoolLayout, ReadPlan, SkipWhy,
@@ -121,11 +122,14 @@ pub use select::{
     ViewPlan,
 };
 pub use session::{
-    block_tags, block_tags_pos, AdmissionDecision, AdmissionRequest, AgentSession, BankPlan,
-    ChainAdvance, ColdSessionRank, IdleSessionHit, IdleSessionLookup, ImageGapCommit, ImgSpan,
-    Pos3, ProtectPromptFact, ProtectTurnFact, RequestDeletionFact, RequestPrefixFacts,
-    RequestPrefixPlan, SessionAssets, SessionPrefixHit, SessionTable, Store, TurnLedgerCommit,
-    TurnSnapLayout, TurnSnapLayoutInput, WrittenPrefixCommit,
+    block_tags, block_tags_pos, layout_multi_delete, AdmissionDecision, AdmissionRequest,
+    AdmissionRecoveryFacts, AdmissionRecoveryStage, AgentSession, BankPlan, ChainAdvance,
+    ColdReclaimOp, ColdReclaimStep, ColdSessionRank, ColdSessionReclaimPlan, GapPageLayout,
+    GapRestore, IdleSessionHit, IdleSessionLookup,
+    ImageGapCommit, ImgSpan, Pos3, ProtectPromptFact, ProtectTurnFact, RequestDeletionFact,
+    RequestPrefixFacts, RequestPrefixPlan, SessionAssets, SessionPrefixHit, SessionTable,
+    SessionTailCleanup, Store, TextDelete, TurnLedgerCommit, TurnSnapLayout, TurnSnapLayoutInput,
+    WrittenPrefixCommit,
 };
 pub use shared_budget::{SharedTierBudget, SharedTierBudgetRef};
 pub use snap_plan::{plan as plan_snap_layout, SnapPlan, SnapPlanCfg, SnapPlanInput};
@@ -134,8 +138,8 @@ pub use state::{
 };
 pub use store_core::{
     AdmissionApplied, AdmissionPlan, AdoptChainsReport, DiskAttach, DiskSessionUsage, EventBook,
-    KvCheckpointPlan, OpenLoan, Protected, RecallHit, RecallMode, SnapAssetDrop, SnapDropPlan,
-    SnapEvictPreview, SnapRelease, StoreCore, StoreReport, SwapKvPlan, TurnRelease,
+    HostReliefPlan, KvCheckpointPlan, OpenLoan, Protected, RecallHit, RecallMode, SnapAssetDrop,
+    SnapDropPlan, SnapEvictPreview, SnapRelease, StoreCore, StoreReport, SwapKvPlan, TurnRelease,
 };
 pub use tier::{
     book_lock, ledger_entry, shared_ledger, tier_budget_of, AssetKind, EventRow, LedgerBook,

@@ -453,14 +453,28 @@ fn plan_kv_offload_relieves_host_before_lending_slots() {
         "宿主已满"
     );
 
-    let p = r.plan_kv_offload(b).expect("先逐最冷再借台");
-    assert_eq!(p.blocks.len(), 1, "B 的一整块拿到票");
+    // 纯计划：宿主满时 begin 借台必须 Exhausted，不得在 plan 里偷偷丢宿主条目。
+    let mut pure = r.plan_kv_offload(b).expect("纯计划可出片");
+    assert!(matches!(
+        r.begin_kv_offload(&mut pure),
+        Err(StoreError::Exhausted(_))
+    ));
+    assert!(r.kv_blocks.host_contains(a), "plan/begin 失败不得改宿主账");
+    // 让位本身也是 plan（纯）→ commit（实际改账）两步。
+    let relief = r.plan_host_relief(1, &[]).expect("宿主让位计划");
+    assert_eq!(relief.kv_chains, vec![a], "store 选最冷宿主链");
+    assert!(r.kv_blocks.host_contains(a), "让位 plan 零副作用");
+    let (kv, _snap) = r.commit_host_relief(&relief).expect("提交让位");
+    assert_eq!(kv, 1);
     assert_eq!(
         r.kv_blocks.host_relief_blocks(),
         1,
         "让位块数入账（可观测）"
     );
     assert!(!r.kv_blocks.host_contains(a), "最冷宿主链已被丢");
+    let mut p = r.plan_kv_offload(b).expect("让位后纯计划");
+    r.begin_kv_offload(&mut p).expect("借台");
+    assert_eq!(p.blocks.len(), 1, "B 的一整块拿到票");
     assert_eq!(p.table.len(), 1, "借到 1 个宿主槽台（未提交前 B 仍在设备）");
 }
 
@@ -513,16 +527,24 @@ fn plan_kv_offload_blocks_relieves_host_before_lending_slots() {
         "宿主已满"
     );
 
-    let p = r
-        .plan_kv_offload_blocks(&[b])
-        .expect("逐块票:先逐最冷再借台");
-    assert_eq!(p.blocks.len(), 1, "B 拿到一块票");
+    let mut pure = r.plan_kv_offload_blocks(&[b]).expect("纯计划");
+    assert!(matches!(
+        r.begin_kv_offload_blocks(&mut pure),
+        Err(StoreError::Exhausted(_))
+    ));
+    assert!(r.kv_blocks.host_contains(a), "plan/begin 失败不得改宿主账");
+    let relief = r.plan_host_relief(1, &[]).expect("宿主让位计划");
+    assert_eq!(relief.kv_chains, vec![a]);
+    r.commit_host_relief(&relief).expect("提交让位");
     assert_eq!(
         r.kv_blocks.host_relief_blocks(),
         1,
         "让位块数入账（可观测）"
     );
     assert!(!r.kv_blocks.host_contains(a), "最冷宿主链已被丢");
+    let mut p = r.plan_kv_offload_blocks(&[b]).expect("让位后逐块纯计划");
+    r.begin_kv_offload_blocks(&mut p).expect("借台");
+    assert_eq!(p.blocks.len(), 1, "B 拿到一块票");
     assert_eq!(p.table.len(), 1, "借到 1 个宿主槽台（未提交前 B 仍在设备）");
 }
 
@@ -775,7 +797,8 @@ fn swap_kv_moves_device_slot_from_out_to_incoming() {
     }
     let a = r.kv_blocks.tail_hash(&ta, 1).expect("A");
     let b = r.kv_blocks.tail_hash(&tb, 1).expect("B");
-    let off = r.plan_kv_offload_blocks(&[b]).expect("B 下沉计划");
+    let mut off = r.plan_kv_offload_blocks(&[b]).expect("B 下沉纯计划");
+    r.begin_kv_offload_blocks(&mut off).expect("借宿主槽台");
     r.kv_blocks
         .commit_offload(&off.blocks, off.table)
         .expect("B 入宿主");
@@ -839,7 +862,8 @@ fn swap_kv_works_when_host_is_exactly_full() {
     }
     let a = r.kv_blocks.tail_hash(&ta, 1).expect("A");
     let b = r.kv_blocks.tail_hash(&tb, 1).expect("B");
-    let off = r.plan_kv_offload_blocks(&[b]).expect("B 下沉计划");
+    let mut off = r.plan_kv_offload_blocks(&[b]).expect("B 下沉纯计划");
+    r.begin_kv_offload_blocks(&mut off).expect("借宿主槽台");
     r.kv_blocks
         .commit_offload(&off.blocks, off.table)
         .expect("B 入宿主");

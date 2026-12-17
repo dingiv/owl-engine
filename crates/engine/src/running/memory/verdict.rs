@@ -41,8 +41,7 @@ impl Memory {
                         // 宿主满时先把冷宿主 KV 落盘（内容不丢），再下沉。
                         let _ = self.spill_host_kv_for_offload(ingress, want, &tail).await?;
                         let plan = self
-                            .bank
-                            .plan_kv_offload_blocks_scoped(&tail, &[])
+                            .plan_kv_offload_blocks_with_relief(&tail, &[])
                             .map(|p| (p.blocks, p.pieces, p.table));
                         let (blocks, pieces, table) = match plan {
                             Ok(p) => p,
@@ -188,7 +187,10 @@ impl Memory {
         for chain in &verdict.in_ {
             let (cs, slots, pieces, table) = {
                 match self.bank.plan_onload(std::slice::from_ref(chain)) {
-                    Ok(p) => (p.chains, p.slots, p.pieces, p.table),
+                    Ok(spec) => match self.bank.begin_onload_plan(spec) {
+                        Ok(p) => (p.chains, p.slots, p.pieces, p.table),
+                        Err(e) => return Err(e.into()),
+                    },
                     Err(e) => return Err(e.into()),
                 }
             };

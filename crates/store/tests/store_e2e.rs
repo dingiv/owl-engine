@@ -41,7 +41,8 @@ async fn engine_offload(
     tail: ChainHash,
 ) -> StoreResult<usize> {
     let (blocks, pieces, table) = {
-        let p = plan_offload(kv_blocks, tail)?; // 纯 host(算片 + 借台);Busy = 零副作用
+        let mut p = plan_offload(kv_blocks, tail)?; // 纯计划
+        kv_blocks.begin_offload_plan(&mut p)?; // 显式借台
         (p.blocks, p.pieces, p.table)
     };
     let conn = match face.swap(SwapDir::Out, &pieces[0], Box::new(table)).await {
@@ -64,7 +65,8 @@ async fn engine_onload(
     chains: &[ChainHash],
 ) -> StoreResult<Vec<u32>> {
     let (cs, slots, pieces, table) = {
-        let p = plan_onload(kv_blocks, chains)?; // 纯 host(取内容 + 分配槽 + 组片)
+        let spec = plan_onload(kv_blocks, chains)?; // 纯计划
+        let p = kv_blocks.begin_onload_plan(spec)?; // 显式取内容+分配槽
         (p.chains, p.slots, p.pieces, p.table)
     };
     let conn = match face.swap(SwapDir::In, &pieces[0], Box::new(table)).await {
@@ -326,7 +328,10 @@ async fn engine_offload_blocks(
     chains: &[ChainHash],
 ) -> StoreResult<(usize, usize)> {
     let (blocks, pieces, table, skipped) = {
-        let p = plan_offload_blocks(kv_blocks, chains)?; // 纯 host
+        let mut p = plan_offload_blocks(kv_blocks, chains)?; // 纯计划
+        if !p.blocks.is_empty() {
+            kv_blocks.begin_offload_blocks_plan(&mut p)?; // 显式借台
+        }
         (p.blocks, p.pieces, p.table, p.skipped)
     };
     if blocks.is_empty() {

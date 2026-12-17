@@ -124,7 +124,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             let (blocks, pieces, tbl) = {
                 // diag-only(store-hook): 选择层诊断直接取搬运计划，不走生产
                 // StoreHook；生产路径只经 pump/store_hook。
-                let p = self.memory.bank.plan_kv_offload_blocks(&hashes)?;
+                let p = self.memory.plan_kv_offload_blocks_with_relief(&hashes, &[])?;
                 if !p.skipped.is_empty() {
                     owl_shared::log_warn!(
                         "cov-probe",
@@ -249,7 +249,8 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             let t_plan = std::time::Instant::now();
             let (cs, slots, pieces, tbl) = {
                 // diag-only(store-hook): 同上；仅诊断/选择层探针。
-                let p = self.memory.bank.plan_onload(&hashes)?;
+                let spec = self.memory.bank.plan_onload(&hashes)?;
+                let p = self.memory.bank.begin_onload_plan(spec)?;
                 (p.chains, p.slots, p.pieces, p.table)
             };
             rec_phase("select.rec.in_plan", t_plan);
@@ -544,7 +545,9 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                 }
             }
         }
-        let _ = face.free(&[scratch.id]).await;
+        if let Err(e) = face.free(&[scratch.id]).await {
+            owl_shared::log_warn!("executor", "释放临时 scratch 失败（继续收尾）: {e}");
+        }
         Ok(h)
     }
 

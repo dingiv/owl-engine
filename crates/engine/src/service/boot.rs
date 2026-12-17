@@ -343,7 +343,12 @@ async fn load_shard(
                     "Qwen4 AWQ 档只接 quant = w4a8，得到 {q:?}"
                 )));
             }
-            _ => unreachable!("外层 arm 门已限定"),
+            _ => {
+                return Err(ModelError::Msg(format!(
+                    "Qwen4 装载:不支持的 (arm={arm:?}, quant={:?}) 组合",
+                    spec.quant
+                )));
+            }
         };
         // ── **数值护栏（2026-12-17）**：`residency < 1.0` 且无 CPU 腿 ⇒ 拒启 ──
         //
