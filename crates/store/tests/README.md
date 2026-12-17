@@ -7,10 +7,10 @@
 > 快速跑：
 
 ```bash
-cargo test -p owl-store --lib                  # 域内单测（rel/tests/*，304 项）
+cargo test -p owl-store --lib                  # 域内单测（store_core/tests/*，304 项）
 cargo test -p owl-store --test store_scenarios # 计划面场景台账（12 项，秒级）
 cargo test -p owl-store --test store_e2e       # 无卡端到端（真字节搬运）
-cargo test -p owl-store --test snap_leg        # 状态腿三层化
+cargo test -p owl-store --test snap_state        # 状态快照域三层化
 cargo test -p owl-engine --lib snap            # engine 执行臂（会真搬 mock 设备）
 ```
 
@@ -38,7 +38,7 @@ cargo test -p owl-engine --lib snap            # engine 执行臂（会真搬 mo
 
 ---
 
-## 二、域内单测（`src/rel/tests/`，按账域分）
+## 二、域内单测（`src/store_core/tests/`，按账域分）
 
 ### admin.rs —— 准入 / 预留 / 通用账
 
@@ -53,18 +53,18 @@ finish_orphan_turns_closes_entries_outside_live_set
 ensure_for_len_consumes_grant_and_release_returns_it
 ensure_for_len_refunds_grant_on_pool_exhaustion
 open_rejects_unmeasured_budget_and_geometry
-recall_semantics_are_the_relation_layer_business
+recall_semantics_are_the_store_core_business
 grant_ledger_keeps_kinds_separate
 ```
 
-### kv.rs —— KV 腿（链 / 保护面 / 出序 / 搬运）
+### kv.rs —— KV 块账房（链 / 保护面 / 出序 / 搬运）
 
 ```text
 tree_account_excludes_shared_prefix_from_executable_bytes
 tree_account_marks_pinned_device_leaf
 prune_session_collapses_all_branches_then_shared_prefix
 prune_session_to_depth_keeps_anchor_prefix
-plan_need_merges_both_legs_and_respects_protect
+plan_need_merges_both_domains_and_respects_protect
 protected_prefix_caps_drop_span_and_blocks_whole_chain_offload
 protected_active_turn_floor_is_never_evicted
 evict_anchor_snapshot_is_extra_and_evictable
@@ -82,7 +82,7 @@ partially_hosted_leaf_keeps_lru_priority
 partially_hosted_device_prefix_goes_to_host_not_drop
 ```
 
-### state.rs —— 状态腿（快照生命周期 / 强制丢弃 / 配对）
+### state.rs —— 状态快照域（快照生命周期 / 强制丢弃 / 配对）
 
 ```text
 drop_snap_asset_clears_host_and_state
@@ -135,14 +135,14 @@ plan_need_counts_spare_host_buffers_as_available
 ### report.rs —— 报告面
 
 ```text
-report_surfaces_both_legs_and_faces
-report_host_used_includes_leg_host_blocks
+report_surfaces_both_domains_and_faces
+report_host_used_includes_kv_block_host_blocks
 index_registers_into_the_ledger_and_balances
 ```
 
 ---
 
-## 三、无卡端到端（`tests/store_e2e.rs` / `snap_leg.rs`）
+## 三、无卡端到端（`tests/store_e2e.rs` / `snap_kv_block_store.rs`）
 
 `store_e2e.rs`（真字节搬运，engine 式编排样板）：
 
@@ -168,7 +168,7 @@ snapshot_cascade_spills_host_before_dropping_gpu
 two_tier_host_snapshot_relief_respects_role
 ```
 
-`snap_leg.rs`（状态腿三层化）：
+`snap_kv_block_store.rs`（状态快照域三层化）：
 
 ```text
 snapshot_offload_and_reload_is_byte_identical

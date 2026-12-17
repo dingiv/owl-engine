@@ -5,66 +5,6 @@
 use super::*;
 
 impl Memory {
-    /// **N4 池清点**(缺口 4 的节点面):把**已在 store 池里**的 `Turn(t)` 名下块
-    /// 改归属 `Cache`(池 = 共享复用面,不再是某 turn 的临时面),返回 `(块数, 字节)`。
-    ///
-    /// 安全性:池成员**按构造**无活持有者(只在 `free` 路径入池)⇒ 换归属不改任何
-    /// 持有事实;而"真没归还"的块(不在池里)**不换** —— 它们继续归 `Turn(t)`,
-    /// 继续在 N4 清单里点名 ⇒ **"池内复用"与"泄漏"从此可分**。
-    /// **N4 未归还清单**(turn 收尾按块清点 `Turn(t)` 名下仍开着的块)。
-    ///
-    /// 2026-11-15 起 store 不再有临时复用池：任何仍开着的块都是**真未归还**，
-    /// 不再有 "pooled=true 非泄漏" 的豁免分支。
-    pub(crate) fn n4_report_unreturned(&self, turn: u64) -> owl_store::StoreResult<()> {
-        let cell = self.bank.ledger_cell();
-        let loans =
-            owl_store::book_lock(&cell)?.open_loans(|o| o == owl_iface::handle::Owner::Turn(turn));
-        if loans.is_empty() {
-            return Ok(());
-        }
-        let mut agg: std::collections::BTreeMap<String, (usize, usize)> =
-            std::collections::BTreeMap::new();
-        for (_, l) in &loans {
-            let e = agg.entry(l.name.clone()).or_insert((0, 0));
-            e.0 += 1;
-            e.1 += l.bytes;
-        }
-        let total_kib: usize = agg.values().map(|(_, b)| *b).sum::<usize>() / 1024;
-        let detail: Vec<String> = agg
-            .iter()
-            .map(|(n, (c, b))| format!("{n} ×{c} / {}B", b))
-            .collect();
-        let small = loans.len() <= 4 && total_kib <= 64;
-        if small {
-            owl_shared::log_debug!(
-                "store",
-                "N4 残块(兜底将清):turn {turn} {} 块 / {total_kib} KiB —— {}",
-                loans.len(),
-                detail.join(" ｜ ")
-            );
-            return Ok(());
-        }
-        owl_shared::log_warn!(
-            "store",
-            "N4 未归还清单:turn {turn} 名下仍有 {} 块 / {total_kib} KiB 开着 —— {}",
-            loans.len(),
-            detail.join(" ｜ ")
-        );
-        Ok(())
-    }
-
-    /// **turn 末释放设备表**：表出账归还（引用减一）；历史 `tokens` 保留。
-    ///
-    /// 不在 turn 之间保留任何 block_table。所有块回到 store 缓存面，由
-    /// 引用计数 + LRU/过期策略回收；下一轮可重新按内容命中，命中不了就重建。
-    /// 这样不存在“空闲会话仍持有、store 不能动”的块。
-    // Phase 3：H6 执行臂。唯一调用者是 `StoreHook::Release`；
-    // engine 其它位置不得直呼。
-    pub(crate) fn release_turn_table(&mut self, session_id: u64) -> Result<()> {
-        // 表归还 + 会话级前缀账归零由 store 同屋完成（2026-11-15 下沉）。
-        self.bank.release_turn_table(session_id)
-    }
-
     /// **N4 兜底释放**(2026-10-20;§78 P1 的收口)。
     ///
     /// **为什么需要**:`n4_report_unreturned` 只**报告**不处置。实测 27B 4k prefill

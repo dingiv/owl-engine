@@ -18,7 +18,7 @@
 | **client 已是唯一咽喉** | `owl-cuda` 的 `GpuClient`;engine/models/kernels/server 都直接依赖 `owl-cuda` | 收编点就在这里,**不必新增 crate** |
 | **分配已带点名** | `models/interpreters/eval.rs`:`face.alloc(dtype, n_elems, **name**)`("全量记名纪律") | 归属只需再加一个维度,**调用点不必改** |
 | **server 侧已有**:slab 切块 / 归池 / 块账房 | `cuda/server/mod.rs`:`handle_alloc_inner`(捕获期 `carve_block(n_bytes,name)`)、`handle_free`→`free_blocks`(**归池 = 复用已存在**)、`trace_alloc_done`/`block_ledger_dump`(`/debug/blocks`) | 复用与账的**机制**都在;**缺的是"事件导出 + owner 归属"** |
-| **engine 直 poke 规模** | 83 处 `alloc/free/htod/dtoh`;52 处 `bank.rel.{leg,state}.*`(变更面 ~10) | 迁移是**有界**的 |
+| **engine 直 poke 规模** | 83 处 `alloc/free/htod/dtoh`;52 处 `bank.core.{kv_blocks,state}.*`(变更面 ~10) | 迁移是**有界**的 |
 | **store 已具备账本** | `TierLedger`(三层 × 类别 + **owner 维**,2026-10-19 第 0/0.5 刀已落) | store 只差"被喂事件" |
 | **引擎单线程** | 引擎 actor = `current_thread` 运行时(收件与泵不相交) | ⇒ `Rc/RefCell` 足够,**无锁、无跨线程** |
 | **批发送的真实需求** | prefill 线 M0"命令批/零回执"(每 chunk ~250ms 宿主税) | `batch()` 的直接动机 |
@@ -103,7 +103,7 @@ impl AllocLedger for TierLedger {
     }
 }
 ```
-`Rel.ledger` 由 `TierLedger` 变 **`Rc<RefCell<TierLedger>>`**(约 10 处 `borrow_mut()`;`report()` 也走同一把 Rc ⇒ 两边看同一本账)。
+`StoreCore.ledger` 由 `TierLedger` 变 **`Rc<RefCell<TierLedger>>`**(约 10 处 `borrow_mut()`;`report()` 也走同一把 Rc ⇒ 两边看同一本账)。
 
 **三律(写进 trait 文档)**:
 1. **下沉 ≠ 归还**:`MoveEvent` 只换层;只有 `FreeEvent`/逐出才注销;
@@ -235,7 +235,7 @@ impl Command {
 // engine boot(loader.rs)
 let ledger: Rc<RefCell<dyn AllocLedger>> = Rc::new(RefCell::new(store_ledger));
 let dev = DeviceHandle::new(gpu_client, Some(ledger.clone()));
-// store 侧 Rel.ledger 持同一个 Rc ⇒ 一本账
+// store 侧 StoreCore.ledger 持同一个 Rc ⇒ 一本账
 
 // engine 主循环(节点设 owner)
 N1 TurnBegin   → dev.set_owner(Owner::Turn(t));
@@ -269,7 +269,7 @@ N4 TurnEnd     → dev.set_owner(Owner::System);      // 复位;无上下文时�
 | 步 | 文件 | 内容 | 判据 |
 |---|---|---|---|
 | **1** | `crates/backends/iface/src/handle.rs`(新)+ `lib.rs` 重导出 | `AssetClass`/`AllocEvent`/`FreeEvent`/`MoveEvent` + `trait AllocLedger` + `Command` + `DeviceHandle`(薄转发 + 钩子 + `exec/batch` + 宏) | 单测:钩子事件序列正确;`batch` 的 `first_err` 语义;**cuda 零改动** |
-| **2** | `crates/store/src/{tier.rs,rel.rs}` | `impl AllocLedger for TierLedger`;`Rel.ledger` → `Rc<RefCell<TierLedger>>`(约 10 处) | 单测:alloc→free 账平;换层不改 owner;幽灵归还拒 |
+| **2** | `crates/store/src/{tier.rs,store_core.rs}` | `impl AllocLedger for TierLedger`;`StoreCore.ledger` → `Rc<RefCell<TierLedger>>`(约 10 处) | 单测:alloc→free 账平;换层不改 owner;幽灵归还拒 |
 | **3** | `crates/engine/src/{loader.rs,running.rs}` | boot 接线 + N1/N4/N5 设 owner(先只记账,**零行为变化**) | `/debug/vram` 出现 `turn:N`/`system` 临时面字节,且与块账房对齐 |
 | **4** | `crates/models`(face 类型) | `GpuClient` → `DeviceHandle<GpuClient>`(**调用点签名不变**) | 全量单测绿;`/debug/vram` 的临时面归属正确 |
 | **5** | 后端(可选) | **原生批**(N 条合成一次 ack)+ 封印(§六) | `segments`/`srv.seg.*` 下降 + **token 逐位恒等门**;审计 grep 归零 |
@@ -328,7 +328,7 @@ N4 TurnEnd     → dev.set_owner(Owner::System);      // 复位;无上下文时�
 | 件 | 内容 |
 |---|---|
 | `crates/store/src/tier.rs` | ① **`Owner` 改为复用 `owl_iface::handle::Owner`**(删本地定义 —— 单一真源,避免"两套接口");② `AssetKind += Temp` + `impl From<AssetClass> for AssetKind`(单点映射);③ **`TierLedger::move_owned(owner, kind, from, to, bytes)`**(换层:owner/entries 不变,源层无账/同层/超账**响亮拒**);④ **`LedgerHandle`**(`Rc<RefCell<TierLedger>>` + **出借登记** `id → (owner, kind, tier, bytes)` + `hook_fail`)实现 `AllocLedger` |
-| `crates/store/src/rel.rs` | `ledger: TierLedger` → **`Rc<RefCell<TierLedger>>`**(3 处使用点加 `borrow()/borrow_mut()`)+ `Rel::ledger_handle()`(给 boot 接线) |
+| `crates/store/src/store_core.rs` | `ledger: TierLedger` → **`Rc<RefCell<TierLedger>>`**(3 处使用点加 `borrow()/borrow_mut()`)+ `StoreCore::ledger_handle()`(给 boot 接线) |
 | `crates/store/src/lib.rs` | 无需改(`tier::*` 已导出 `Owner`/`LedgerHandle` 经 `pub use tier::{..}`? —— 见下注) |
 
 **三门(全绿)**:
@@ -341,14 +341,14 @@ N4 TurnEnd     → dev.set_owner(Owner::System);      // 复位;无上下文时�
 
 `owl-store` **86/86** · `owl-engine` **54/54** · `server` **46/46** · `cargo check --workspace --all-targets` **干净**。
 
-**设计澄清(重要)**:事件账(`LedgerHandle`)与**腿自报对账**(§8.3 的 `leg_accounting`)是**两个独立来源**——
+**设计澄清(重要)**:事件账(`LedgerHandle`)与**账房自报对账**(§8.3 的 `kv_block_accounting`)是**两个独立来源**——
 前者是"出借/归还"的**事件流**,后者是"腿里此刻真的躺着多少"。二者**互相校验**:
 步 3 接线后,`/debug/vram` 同时给两面,**对不上就是 bug**(这是比"单一来源"更强的判据)。
 因此 `report()` 暂**不**合并事件账(避免双计);步 3 视接线情况再决定是否切换主账源。
 
 ### 12.4 下一步(步 3/4/5)
 
-步 2:`impl AllocLedger for TierLedger` + `Rel.ledger → Rc<RefCell<..>>`;
+步 2:`impl AllocLedger for TierLedger` + `StoreCore.ledger → Rc<RefCell<..>>`;
 步 3:boot 接线 + N1/N4/N5 设 owner(零行为变化);
 步 4:`face` 类型替换;步 5:原生批 + 封印(§六)。
 
@@ -368,7 +368,7 @@ N4 TurnEnd     → dev.set_owner(Owner::System);      // 复位;无上下文时�
 |---|---|
 | `iface/handle.rs` | `pub type LedgerCell = Arc<Mutex<dyn AllocLedger>>`(trait 加 `Send` 超界);`DeviceHandle.ctx: Arc<Mutex<Ctx>>`(**共享上下文**:face_clone 出来的句柄与本体同源 ⇒ 节点设一次全族生效) |
 | `store/tier.rs` | `LedgerBook { tiers, open, hook_fail }`(三层账 + 出借登记**同屋**:一笔出借同时改两处,分两处必分叉)+ `SharedLedger` + `book_lock()`(**锁中毒不许 panic 级联**:取回内部数据 + 计数可见)+ `LedgerEntry`(`AllocLedger` 的 store 适配器)+ `shared_ledger()`/`ledger_entry()`(boot 唯一入口) |
-| `store/rel.rs` | `Rel.ledger: SharedLedger`;`Rel::open(.., ledger)` **交叉校验**账本预算与 `VramBudget::tier_budget()` 逐字相等(不符 = boot 算式漂了 ⇒ 响亮拒) |
+| `store/store_core.rs` | `StoreCore.ledger: SharedLedger`;`StoreCore::open(.., ledger)` **交叉校验**账本预算与 `VramBudget::tier_budget()` 逐字相等(不符 = boot 算式漂了 ⇒ 响亮拒) |
 | `store/lib.rs` + `engine` | `tier_budget_of(ram_pool_size, snap_host_mb)` = **中层预算唯一算式**(boot 造账与 `BudgetInputs.host_bytes` 同源) |
 
 两层锁的分工:**外层** = 事件入口对象(`LedgerCell`),**内层** = 账本本体(store 自查也要它);
@@ -484,7 +484,7 @@ only_block_ids = [1099511627777 … +17]   ⇒ 账本 id 1 的前 18 个块
 
 ⇒ 另注:事件账面**看不到 480 MB/turn 量级的增长** ⇒ 那部分若复现,不在"设备块"这一层
 (属于腿/池的**复用缓存**面或视窗口径),与本节不冲突 —— 但**说明"爬坡"必须两面一起看**
-(事件账 = 块面;腿自报 = 池面),这正是 `/debug/vram` 三面同刻的理由。
+(事件账 = 块面;账房自报 = 池面),这正是 `/debug/vram` 三面同刻的理由。
 
 
 ### 12.8 刀 N4-a:副作用哑根治理(7 块/轮 → 2 块/轮;2026-10-19)
@@ -708,7 +708,7 @@ device_ledger 2(断言"turn 后池非空 + hits+misses>0")· 真机三轮同上�
 - 与 N6-step1 的关系:**分配失败的即时自愈**(池排空 + 重试)在前,**节点级预防**(N6)在后,
   两条合起来 = "先收缩、再降级、才拒且不死"。
 
-**门**:engine 54 · workspace check 干净 · store 88;次序门(需腿内有块的单测)仍在
+**门**:engine 54 · workspace check 干净 · store 88;次序门(需账域内有块的单测)仍在
 `hooks.rs` 的 FIXME 上 —— 与真机判据同刀收(构造用例:池贴顶 + 临时需求)。
 
 
@@ -717,7 +717,7 @@ device_ledger 2(断言"turn 后池非空 + hits+misses>0")· 真机三轮同上�
 > 2026-10-25 更新：本节记录的 `Node` 已收编为 `StoreHook::{Acquire,Release,Maintain}`，
 > metrics 名由 `store.node.*` 改为 `store.hook.*`；Phase 2 又把
 > `ensure_for_len` 改为纯分配（`ops.ensure_evicted` 恒 0 canary）；
-> Phase 3 收编 H3/H6 与状态腿；Phase 4 修 `FixedAfter` 并删除 pump N6。
+> Phase 3 收编 H3/H6 与状态快照域；Phase 4 修 `FixedAfter` 并删除 pump N6。
 > 以下保留当时的施工事实。
 
 #### (1) 步 4:全部保洁收进**唯一节点入口** `RunningEngine::node(Node)`
@@ -785,7 +785,7 @@ N7 装载/拆卸期)。⇒ 日志已改成**如实报数**(`drained` 恒 0 也�
 | **P0-1** | 池键 `(kind,bytes)` → **`(rank,kind,bytes)`**;`AllocLedger::pool_acquire(rank,class,bytes)` | store 单测:rank1 不许拿 rank0 的块 |
 | **P0-2** | `Loan.pooled` 标记;**二次入池 = 响亮拒**(`hook_fail+1`,不产生第二份、也不交回调用方去 free —— 它已在池里) | store 单测:池内仍 1 份 + 计数 |
 | **P0-3** | **捕获窗内禁止取池**(窗栈非空 ⇒ `pool_acquire` 恒 `None`):窗内块必须真分配/slab 切块,否则指针烘进图后被复用 = UAF | cpu 行为门 `pool_is_disabled_inside_capture_window` |
-| **P1-1** | 池上限进配置:`[pool] pool_cap_mb`(缺省 256,0=不限)→ `EngineKnobs` → `Rel::set_pool_cap`;boot 逐行打印 | `device_ledger` 门断言 `pool_cap()==32<<20` 且池字节 ≤ 上限 |
+| **P1-1** | 池上限进配置:`[pool] pool_cap_mb`(缺省 256,0=不限)→ `EngineKnobs` → `StoreCore::set_pool_cap`;boot 逐行打印 | `device_ledger` 门断言 `pool_cap()==32<<20` 且池字节 ≤ 上限 |
 | **P2-1** | 池指标入 metrics:N4 每 turn 记 `store.pool.{entries,bytes,hits,misses,evicted,drained}` | dump 可见时序 |
 | **P2-3** | `PoolReport.by_class` + `/debug/vram` 的 `events.pool.by_class[]` | 与 `events.rows` 同口径 |
 
@@ -809,7 +809,7 @@ N7 装载/拆卸期)。⇒ 日志已改成**如实报数**(`drained` 恒 0 也�
 | 日期 | 版本 | 变更 |
 |---|---|---|
 | 2026-10-19 | v0.4 | **步 3 完成**:账本原语 `Arc<Mutex>`(真 Send)+ 词表扩 4 类 + 相位 RAII 上下文 + **全出生/死亡钩子**(含图窗自述契约)+ `/debug/vram` 三面同刻(事件账/句柄计数/**全等门**对账);CPU mock 集成门实测 weight/pool/graph 三类账落地;三条教训入档(自锁死两处 / launch 不产块 / TP 拆装只能接着用) |
-| 2026-10-19 | v0.3 | **步 2 完成**:store 侧 `impl AllocLedger`(`LedgerHandle`:出借登记 + 双持/幽灵拒 + 换层不注销)+ `TierLedger::move_owned` + `Owner` 复用 iface(单一真源)+ `Rel.ledger → Rc<RefCell<..>>`;三门全绿;澄清"事件账 vs 腿自报"互为校验 |
+| 2026-10-19 | v0.3 | **步 2 完成**:store 侧 `impl AllocLedger`(`LedgerHandle`:出借登记 + 双持/幽灵拒 + 换层不注销)+ `TierLedger::move_owned` + `Owner` 复用 iface(单一真源)+ `StoreCore.ledger → Rc<RefCell<..>>`;三门全绿;澄清"事件账 vs 账房自报"互为校验 |
 | 2026-10-19 | v0.2 | **步 1 完成**:`iface/handle.rs` 落地(Owner/AssetClass/三事件/AllocLedger/Command+链式/Outcome/BatchOutcome/DeviceHandle + `alloc!`·`free!` 宏);`contract.rs` 仅把裸 client 的 `alloc!` 改名 `client_alloc!`;行为门 7 条全绿(真实 CpuFace 作内层);三条教训入档(宏归位 / `Outcome::Buf` / dev-dep 成环双实例) |
 | 2026-10-19 | v0.1 | 立项:三事同层(收编分配 / 账本接口 / 命令批发送);方案甲(`Rc<RefCell<dyn AllocLedger>>`)+ iface 薄包装(cuda 零改动);`Command` 链式构造 + `exec/batch` + `alloc!/free!` 宏;5 步施工序与判据 |
 

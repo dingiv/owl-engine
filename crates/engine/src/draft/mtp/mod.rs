@@ -5,7 +5,7 @@
 //! ```text
 //! mod.rs      ← 族句柄（`MtpPredictor` 本身）+ `Drafter` 实现（本文件）
 //! propose.rs  ← 三个入口：首轮 eager / 轮末 eager / 轮末图桶
-//! chain.rs    ← 链页表（`leg_mtp`+ring）；Qwen4 内建 MTP 也用它（同一条池）
+//! chain.rs    ← 链页表（`mtp_blocks`+ring）；Qwen4 内建 MTP 也用它（同一条池）
 //! prefill.rs  ← prefill 期的链 extend（把提示词灌进草稿 KV）
 //! ```
 //!
@@ -89,8 +89,7 @@ impl Drafter for MtpPredictor {
                     // eager：块 + 当场 D2H（块即焚；与搬家前调用点同序）
                     let hidden = spec.hidden.ok_or_else(|| {
                         owl_iface::contract::ModelError::EngineInvariant {
-                            what: "27B MTP 轮末: 缺 verify hidden 块（eager 路要吃行 0..m）"
-                                .into(),
+                            what: "27B MTP 轮末: 缺 verify hidden 块（eager 路要吃行 0..m）".into(),
                         }
                     })?;
                     let nd = eng

@@ -17,7 +17,7 @@
 //!
 //! **2026-11-15 自 `owl-engine::serve::session` 下沉到 `owl-store`**：
 //! KV/快照/准入的容量决策需要直接看到会话账（`tokens` / 链 / 快照资产），
-//! 会话账因此与 `Rel`/`BlockLeg`/`StateStore` 同屋；engine 侧保留
+//! 会话账因此与 `StoreCore`/`KvBlockStore`/`StateStore` 同屋；engine 侧保留
 //! `crate::session` 路径兼容。
 //!
 //! **2026-11-16 语义收口**：历史长度只有一个真源 = `tokens.len()`；
@@ -39,12 +39,17 @@
 
 use owl_iface::contract::ModelError;
 
-use crate::{BlockClass, BlockLeg, LegConfig, PoolLayout, Rel};
+use crate::{BlockClass, KvBlockStore, KvBlockConfig, PoolLayout, StoreCore};
 
-mod facade;
-mod mtp;
+mod boot;
+mod ingress;
+mod protect;
 mod sessions;
-pub use mtp::MtpStore;
+mod snap_layout;
+pub use ingress::{
+    AdmissionDecision, AdmissionRequest, IdleSessionHit, IdleSessionLookup, RequestDeletionFact,
+    RequestPrefixFacts, RequestPrefixPlan,
+};
 pub use sessions::SessionStore;
 
 /// 会话账错误（契约面 `ModelError`；不是存储 I/O 的 `StoreError`）。
@@ -68,44 +73,48 @@ pub struct ProtectTurnFact {
     pub reuse_snap: Option<crate::SnapKey>,
 }
 
-/// 当前排队 turn 的前缀匹配事实（prompt/tags 由调用方给出；保护哪些块由 store 算）。
+/// 当前排队 turn 的前缀匹配事实（engine 只报 prompt/位置/图像事实；
+/// 块指纹与保护名单由 store 自己算）。
 #[derive(Clone, Debug)]
 pub struct ProtectPromptFact<'a> {
     /// 归属会话 id。
     pub session: u64,
     /// 本轮 prompt token。
     pub prompt_ids: &'a [u32],
-    /// 逐块图像/位置指纹（与 prompt 同源）。
-    pub tags: &'a [crate::BlockTag],
+    /// 本轮 prompt 的图像段账（与 prompt 同坐标）。
+    pub img_spans: &'a [ImgSpan],
+    /// 本轮 prompt 的逐 token 位置账（与 prompt 等长）。
+    pub positions: &'a [Pos3],
     /// 是否 leave-gap（用同会话公共前缀兜底）。
     pub positions_gap: bool,
     /// 删图轮第一段删除起点（`a`; 页对齐）；`None` = 非删图轮。
     pub deletion_first_a: Option<usize>,
 }
 
-/// 受保护面计算的输入事实（engine 只收集 turn/请求事实，不枚举保护 block）。
+/// 受保护面计算的内部输入（**不对外暴露**；engine 经 `Store::protect_*`
+/// 生命周期钩子提交事实，不组装本结构，也不决定 `latest_snaps`/容量等策略字段）。
 #[derive(Clone, Debug, Default)]
-pub struct ProtectInput<'a> {
+pub(crate) struct ProtectInput<'a> {
     /// 页宽（token/块）。
-    pub page: usize,
+    pub(crate) page: usize,
     /// 是否开启前缀缓存（关 = 不保护命中前缀）。
-    pub prefix_cache: bool,
+    pub(crate) prefix_cache: bool,
     /// 活跃 turn 事实。
-    pub active: Vec<ProtectTurnFact>,
+    pub(crate) active: Vec<ProtectTurnFact>,
     /// 排队 turn 事实（用于会话级保护与布局键）。
-    pub queued: Vec<ProtectTurnFact>,
+    pub(crate) queued: Vec<ProtectTurnFact>,
     /// 当前排队 turn 的前缀匹配事实。
-    pub queued_prompt: Option<ProtectPromptFact<'a>>,
+    pub(crate) queued_prompt: Option<ProtectPromptFact<'a>>,
     /// 调用方显式给出的额外保护链（如待回灌批次）。
-    pub extra_chains: Vec<crate::ChainHash>,
+    pub(crate) extra_chains: Vec<crate::ChainHash>,
     /// 调用方显式给出的额外保护快照。
-    pub extra_snaps: Vec<crate::SnapKey>,
+    pub(crate) extra_snaps: Vec<crate::SnapKey>,
     /// 是否追加最近 Tail/持久快照锚点（housekeeping 面）。
-    pub latest_snaps: bool,
+    pub(crate) latest_snaps: bool,
     /// 非 0 时追加空闲会话的持久快照锚点；值 = 设备快照容量。
-    pub idle_snap_capacity: usize,
+    pub(crate) idle_snap_capacity: usize,
     /// 需求来源（Idle 时由 store 追加最近会话链/全部 busy 会话链）。
-    pub need_why: Option<crate::hooks::NeedWhy>,
+    pub(crate) need_why: Option<crate::hooks::NeedWhy>,
 }
 
 /// store 给冷会话排的序（分高/先后由 store 定；engine 只按此序执行）。
@@ -148,8 +157,10 @@ pub struct TurnSnapLayoutInput<'a> {
     pub old_tail: Option<(usize, crate::SnapKey)>,
     /// 本 turn 起跑复用的边界快照（engine `reuse_snap`）—— 必留。
     pub reuse_anchor: Option<(usize, crate::SnapKey)>,
-    /// 其它 in-flight turn 的硬保护键（engine 提供事实）。
-    pub protected: &'a [crate::SnapKey],
+    /// 其它 in-flight turn 的硬保护事实（哪些快照必须保留由 store 判）。
+    pub active: &'a [crate::ProtectTurnFact],
+    /// 排队 turn 的生命周期事实。
+    pub queued: &'a [crate::ProtectTurnFact],
     /// 旧键能否按 offset 沿用（leave-gap / 删图轮 = false）。
     pub offset_carry: bool,
     /// 只沿用**该 token 偏移以内**的旧布局键（0 = 不限）。
@@ -190,7 +201,7 @@ pub use table::{carry_msg_snap_keys, SessionAssets, SessionTable, MATCH_TAIL_TOL
 // 按状态域拆解 —— 本节收编**会话账 + 双块账房**及其复合操作)
 // ===========================================================================
 
-/// 块腿几何(boot 一次;S3-3 后 engine 只认 `BlockLeg`,`KvStore` 收成 store 内部件)。
+/// KV 块账房几何(boot 一次;S3-3 后 engine 只认 `KvBlockStore`,`KvStore` 收成 store 内部件)。
 pub struct BankPlan {
     /// 池块容量(**管理面**页数)
     pub nb: usize,
@@ -204,22 +215,22 @@ pub struct BankPlan {
     pub paged: bool,
     /// MTP 草稿链页池启用
     pub mtp: bool,
-    /// MTP 草稿 KV 物理环(占位不向 BlockLeg 领页;表由 ring 映射)
+    /// MTP 草稿 KV 物理环(占位不向 KvBlockStore 领页;表由 ring 映射)
     pub mtp_ring: bool,
     /// **草稿链的内容寻址复用**（`[spec] mtp_chain_reuse`；false = 每会话重建）
     pub mtp_reuse: bool,
     /// 前缀缓存开关(容量策略见 [`crate::CachePolicy`])
     pub prefix_cache: bool,
-    /// target 腿宿主层预算(字节;0 = 关层,REQ C4 默认关)
+    /// target 块账房宿主层预算(字节;0 = 关层,REQ C4 默认关)
     pub host_bytes: usize,
-    /// **TP world**(2026-10-20):宿主腿每条链占 `world` 个平面
+    /// **TP world**(2026-10-20):宿主层每条链占 `world` 个平面
     /// (单卡 1;双 rank 2 ⇒ 单链宿主字节 = world × 单页,**预算语义不变**)。
     pub world: usize,
     /// **流水线段数**（PP；2026-12-13 B1）：1 = 单段 / TP 双 rank 镜像；
     /// 2 = layer split（两块设备池）。
     ///
-    /// 为什么 store 要知道：块账（`Rel`/`BlockLeg`）是**单本**的，而
-    /// 双段的宿主腿/盘腿要各自一本 —— 未接线前必须在这里**响亮拒**，
+    /// 为什么 store 要知道：块账（`StoreCore`/`KvBlockStore`）是**单本**的，而
+    /// 双段的宿主层/盘层要各自一本 —— 未接线前必须在这里**响亮拒**，
     /// 不能拿单本的字节数去算两段的预算。
     pub stages: usize,
     /// **每段每页字节**（`stages > 1` 时长度必须 == `stages`；空 = 单段）。
@@ -236,7 +247,7 @@ pub struct BankPlan {
 pub struct SessionPrefixHit {
     /// 内容树 / session-local 合并后的块命中。
     pub hit: crate::ChainHit,
-    /// 两腿召回面（KV + 快照）。
+    /// 两个账域召回面（KV + 快照）。
     pub recall: crate::RecallHit,
     /// 本次是否走 gapped/session-local 语义。
     pub positioned: bool,
@@ -247,7 +258,7 @@ pub struct SessionPrefixHit {
 /// **leave-gap 删除后的会话重写包**（`Store::commit_image_gap`）。
 ///
 /// engine 只负责算新链/位置账；旧 target/MTP 表的摘除与释放留在 Store，
-/// 避免调用方同时持有会话、target 腿和 MTP 腿三把可变引用。
+/// 避免调用方同时持有会话、target 块账房和 MTP 块账房三把可变引用。
 pub struct ImageGapCommit {
     /// 新链的逐块内容身份（与 `block_table` 等长）。
     pub block_hashes: Vec<crate::ChainHash>,
@@ -348,14 +359,17 @@ pub struct WrittenPrefixCommit<'a> {
 /// 迁入 `owl-store`(`KvStore` = 槽池 + 内容身份前缀树),engine 只留
 /// 会话块表(`Vec<u32>`)与设备叶子 —— 裁决①的落点。设备叶子(池缓冲)
 /// 仍归 `StatePool`;store 只发槽号与身份。
-/// **S3b(2026-10-17)**:target 链从裸 `BlockLeg` 升为 **`Rel` 门面**
-/// (块腿 + 状态账 + 预算 + 准入账;设计卷 §23.1)—— engine 经门面走,
-/// 准入判决也从这里出。MTP 链仍为裸腿(独立页池,裁决④推后 S5)。
+/// **S3b(2026-10-17)**:target 链升为 **`StoreCore` 组合核心**
+/// (KV 块账房 + 状态账 + 预算 + 准入账；设计卷 §23.1)。`Store` 直接公开
+/// `sessions` / `core` 子域；纯账域操作直接访问子域字段，`Store` 只保留
+/// 会话 + 跨账域的复合语义。
 pub struct Store {
-    /// 会话账 + MTP 从属账房。
-    sessions: SessionStore,
-    /// target 链门面(块腿 = `rel.leg`;预算/准入账同屋)
-    rel: Rel,
+    /// 会话账 + MTP 草稿链账房。
+    pub(crate) sessions: SessionStore,
+    /// 跨账域组合核心（KV 块账房、状态快照账房、盘层、准入账）。
+    pub(crate) core: StoreCore,
+    /// **分页池开关**（boot 定型；legacy 无块表 = false）。
+    paged: bool,
     /// **内容身份复用开关**（`[store] prefix_cache`；boot 定型）。
     ///
     /// 唯一消费者 = `release_turn_table` 的草稿链归还判据：开着 ⇒ 空闲会话
@@ -376,7 +390,7 @@ pub struct Store {
 
 /// **双段（layer split）的账本边界**（2026-12-13 B1；纯校验，可单测）。
 ///
-/// 块账是单本的；宿主腿/盘腿/TP 平面都假定“一条链 = 一本账”。双段要么两本账，
+/// 块账是单本的；宿主层/盘层/TP 平面都假定“一条链 = 一本账”。双段要么两本账，
 /// 要么两段同 `nb` 且只用设备池 —— v1 选后者，未接线的组合必须在这里响亮拒。
 fn check_stage_accounting(plan: &BankPlan) -> Result<()> {
     if plan.stages <= 1 {
@@ -390,7 +404,7 @@ fn check_stage_accounting(plan: &BankPlan) -> Result<()> {
     }
     if plan.host_bytes > 0 {
         return Err(ModelError::Msg(format!(
-            "store: stages={} 时宿主腿未接线（host_bytes={}）；\
+            "store: stages={} 时宿主层未接线（host_bytes={}）；\
              layer split v1 只接设备池，请把 store.ram_pool_size 设为 0",
             plan.stages, plan.host_bytes
         )));
@@ -402,7 +416,7 @@ fn check_stage_accounting(plan: &BankPlan) -> Result<()> {
             plan.stage_block_bytes.len()
         )));
     }
-    // 块账只描述**主位（首段）**那本腿；`stage_block_bytes` 里第 0 项必须与它一致，
+    // 块账只描述**主位（首段）**那本账域；`stage_block_bytes` 里第 0 项必须与它一致，
     // 其余段只作诊断（两段每页字节天然不同：各自只含本段层）。
     let primary = plan.stage_block_bytes.first().copied().unwrap_or(0);
     if plan.block_bytes != primary {
@@ -421,20 +435,12 @@ impl Store {
         &self.stage_block_bytes
     }
 
-    /// 只读：按 id 取会话账（唯一语义入口）。
-    pub fn session(&self, id: u64) -> Result<&AgentSession> {
-        self.sessions.session(id)
-    }
-    /// `Option` 形态（诊断/淘汰候选；不存在 = None）。
-    pub fn session_opt(&self, id: u64) -> Option<&AgentSession> {
-        self.sessions.get(id)
-    }
     /// **按槽位补丁修改 target 块表**（stage-in / offload 回滚的唯一入口）。
     ///
     /// 所有下标/槽号先全量校验，再统一写入；失败不留半截表。占位槽
     /// (`HOST_PLACEHOLDER`) 合法，真槽必须落在设备池容量内。
     pub fn patch_block_slots(&mut self, sid: u64, patches: &[(usize, u32)]) -> Result<()> {
-        let total = self.rel.slots_total();
+        let total = self.core.kv_blocks.slots_total();
         let s = self.sessions.session_mut(sid)?;
         let mut seen = std::collections::BTreeSet::new();
         for (idx, slot) in patches {
@@ -467,7 +473,7 @@ impl Store {
     ///
     /// 只允许覆盖已存在的前缀，不允许借机增长/缩短会话表；槽号先全量校验。
     pub fn commit_block_table_prefix(&mut self, sid: u64, prefix: &[u32]) -> Result<()> {
-        let total = self.rel.slots_total();
+        let total = self.core.kv_blocks.slots_total();
         let s = self.sessions.session_mut(sid)?;
         if prefix.len() > s.block_table.len() {
             return Err(ModelError::EngineInvariant {
@@ -491,28 +497,31 @@ impl Store {
         Ok(())
     }
 
-    /// **发布会话链到共享树**（sessions + rel 复合口）。
+    /// **发布会话链到共享树**（sessions + core 复合口）。
     /// 位置账与 token 账不齐 = 拒绝发布（返回 None），由调用方决定日志。
     pub fn publish_session_chain(
         &mut self,
         session: u64,
-        tags: &[crate::BlockTag],
+        page: usize,
     ) -> Result<Option<crate::kv::CacheUpdate>> {
+        let page = page.max(1);
         let Some(s) = self.sessions.get(session) else {
             return Ok(None);
         };
         if s.positions.len() != s.tokens.len() {
             return Ok(None);
         }
+        let tags = tags::block_tags_pos(s.tokens.len(), page, &s.img_spans, &s.positions);
         let up = self
-            .rel
-            .register_chain_owned_tagged(&s.tokens, &s.block_table, s.id, tags)?;
+            .core
+            .kv_blocks
+            .register_chain_owned_tagged(&s.tokens, &s.block_table, s.id, &tags)?;
         Ok(Some(up))
     }
 
     /// **同会话前缀查询**（内容树 + session-local 快路一次算完）。
     ///
-    /// 这是原 `with_session_rel_mtp` 闭包里“读会话 + 读/写两腿”的只读半边：
+    /// 这是原 `with_session_core_mtp` 闭包里“读会话 + 读/写两个账域”的只读半边：
     /// 查询阶段不修改会话/块表，调用方拿到 [`SessionPrefixHit`] 后再决定
     /// 复用面（裁剪、懒回灌），最后经 [`Self::commit_session_prefix`] 一次性
     /// 落账。
@@ -530,7 +539,7 @@ impl Store {
         turn_id: u64,
     ) -> Result<SessionPrefixHit> {
         let (tree_hit, tree_recall) = self
-            .rel
+            .core
             .match_prefix_tagged(prompt, tags)
             .map_err(ModelError::from)?;
         let s = self
@@ -562,7 +571,7 @@ impl Store {
             let limit = s.block_hashes.len().min(common / page);
             let mut slots: Vec<Option<u32>> = Vec::new();
             for h in s.block_hashes.iter().take(limit) {
-                match self.rel.carrier_of(*h) {
+                match self.core.carrier_of(*h) {
                     Ok(crate::Carrier::Device(slot)) => slots.push(Some(slot)),
                     // **Disk 也是可回灌载体**（2026-12-16 定谳）：
                     // `execute_begin` 的 `pending_loads` 会走
@@ -638,10 +647,10 @@ impl Store {
                 // 内容命中就是“最近使用”：刷新树 access。否则 session-local
                 // 快路不 touch 树，活跃会话的块在 LRU 里看着很老，
                 // 容量收口会先把它踢掉（2026-12-16 事故：当前链被截断 2903→2189）。
-                self.rel.touch_chains(&hit.hashes[..blocks]);
+                self.core.kv_blocks.touch_chains(&hit.hashes[..blocks]);
                 let snap_tier = self
-                    .rel
-                    .state_locate(crate::SnapKey::at_boundary(hit.hashes[blocks - 1]));
+                    .core
+                    .snapshot.state.locate(crate::SnapKey::at_boundary(hit.hashes[blocks - 1]));
                 let kv_tier = if hit.slots.iter().any(|x| x.is_some()) {
                     Some(crate::Tier::Gpu)
                 } else {
@@ -705,14 +714,14 @@ impl Store {
                 ),
             });
         }
-        self.rel
+        self.core
             .carrier_of(tail)
             .map_err(|e| ModelError::EngineInvariant {
                 what: format!("commit_session_prefix: session={sid} 尾 {tail:?} 不在缓存树: {e}"),
             })?;
         for &slot in &chain[..m] {
             if !crate::is_host_placeholder(slot) {
-                self.rel.incref(slot)?;
+                self.core.kv_blocks.incref(slot)?;
             }
         }
         let (mut old_mtp, mut old_table) = {
@@ -757,7 +766,7 @@ impl Store {
             });
         }
         self.sessions.mtp_release_table(&mut old_mtp)?;
-        self.rel.release_table(&mut old_table)?;
+        self.core.kv_blocks.release_table(&mut old_table)?;
         let old = self.sessions.take(sid)?;
         let mut next = old.reopen_chain()?;
         next.chain.seed(m, tail);
@@ -771,7 +780,7 @@ impl Store {
     /// **leave-gap 删除后的会话重写**（唯一入口）。
     ///
     /// 与旧闭包语义逐项一致：先归还旧 MTP 表（失败则不改会话），再写
-    /// token/位置/快照布局，最后摘下旧 target 表并交还块腿。
+    /// token/位置/快照布局，最后摘下旧 target 表并交还KV 块账房。
     pub fn commit_image_gap(&mut self, sid: u64, c: ImageGapCommit) -> Result<()> {
         let mut old_mtp = {
             let s = self.sessions.session_mut(sid)?;
@@ -798,7 +807,7 @@ impl Store {
             s.local_chain = true;
             old
         };
-        self.rel.release_table(&mut old_table)?;
+        self.core.kv_blocks.release_table(&mut old_table)?;
         Ok(())
     }
 
@@ -952,54 +961,9 @@ impl Store {
                 what: format!("match_session_prefix_tagged: 会话 {sid} 不在账"),
             }
         })?;
-        self.rel
+        self.core
             .match_prefix_tagged(&s.tokens, tags)
             .map_err(Into::into)
-    }
-
-    /// **准入 dry-run**（store 唯一产地；engine 不拆 `rel`）。
-    pub fn plan_admission(
-        &self,
-        turn: u64,
-        floor: crate::TurnFloor,
-        ctx_tokens: usize,
-        reserved_slots: usize,
-        alloc_slots: usize,
-        protect: &crate::Protected,
-    ) -> crate::StoreResult<crate::AdmissionPlan> {
-        self.rel.plan_admission(
-            turn,
-            floor,
-            ctx_tokens,
-            reserved_slots,
-            alloc_slots,
-            protect,
-        )
-    }
-
-    /// **准入提交**：只收 engine 实际完成的地板/槽数。
-    pub fn commit_admission(
-        &mut self,
-        turn: u64,
-        floor_bytes: usize,
-        reserved_slots: usize,
-        alloc_slots: usize,
-    ) -> crate::StoreResult<crate::AdmissionApplied> {
-        self.rel
-            .commit_admission(turn, floor_bytes, reserved_slots, alloc_slots)
-    }
-
-    /// **turn 终局归还**（Grant + 准入账 + GDN 行一次收口）。
-    pub fn finish_turn(&mut self, turn: u64) -> crate::StoreResult<crate::TurnRelease> {
-        self.rel.finish_turn(turn)
-    }
-
-    /// **准入快照票**：为 active turn 预留一条快照槽（复合账口）。
-    pub fn reserve_snap_for_turn(&mut self, turn: u64) -> Result<()> {
-        let grant = self.rel.reserve_snap(turn)?;
-        let bytes = self.rel.snap_file_bytes();
-        self.rel.consume_capacity(grant.id, 1, bytes)?;
-        Ok(())
     }
 
     /// **尾删会话账 + KV 树**（唯一入口）。
@@ -1043,7 +1007,7 @@ impl Store {
                 "truncate_session_tail: session={sid} 有 {want_drop} 个尾块但无 tail 身份"
             ),
         })?;
-        let dropped = self.rel.prune_branch(tail, want_drop)?;
+        let dropped = self.core.kv_blocks.prune_branch(tail, want_drop)?;
         if dropped == 0 {
             return Ok(0);
         }
@@ -1057,7 +1021,7 @@ impl Store {
         Ok(dropped)
     }
 
-    /// **消费本 turn 的 Grant 增长会话块表**（sessions + rel 同屋借用）。
+    /// **消费本 turn 的 Grant 增长会话块表**（sessions + core 同屋借用）。
     /// 返回增长后的块表长度。
     pub fn ensure_for_len(
         &mut self,
@@ -1066,19 +1030,14 @@ impl Store {
         target: usize,
     ) -> Result<usize> {
         let s = self.sessions.session_mut(sid)?;
-        self.rel.ensure_for_len(grant, &mut s.block_table, target)?;
+        self.core.ensure_for_len(grant, &mut s.block_table, target)?;
         Ok(s.block_table.len())
-    }
-
-    /// **MTP 腿增长**（sessions + MTP 同屋借用）。
-    pub fn ensure_mtp_for_len(&mut self, sid: u64, cover: usize) -> Result<Vec<u32>> {
-        self.sessions.ensure_mtp_for_len(sid, cover)
     }
 
     /// **MoE 专家账初始化**（boot；engine 建完 bank 后如实上报）。
     ///
     /// `geom` = 层数/每层 E/显存槽 K/单专家字节；`placement[l]` = 该层槽 i 上的专家。
-    /// 之后换页由 `plan_step`/`commit_step` 走同一本账（见 [`crate::moe`]）。
+    /// 账本供 MoE 审计对账使用。
     pub fn moe_init(
         &mut self,
         geom: crate::moe::MoeGeom,
@@ -1149,60 +1108,7 @@ impl Store {
             .unwrap_or_default()
     }
 
-    /// 当前 MoE 账快照（None = 本档没有 paged 专家）。
-    pub fn moe_census(&self) -> Option<crate::moe::MoeCensus> {
-        self.moe.as_ref().map(|m| m.census())
-    }
-
-    /// **下一步换页计划**（纯描述；engine 搬完后 `moe_commit`）。
-    pub fn moe_plan_step(
-        &mut self,
-        routes: &[(usize, u32)],
-    ) -> Result<Option<crate::moe::MoePlan>> {
-        let Some(m) = self.moe.as_mut() else {
-            return Ok(None);
-        };
-        Ok(Some(m.plan_step(routes)?))
-    }
-
-    /// 交回实际搬运结果。
-    pub fn moe_commit(
-        &mut self,
-        plan: &crate::moe::MoePlan,
-        done: &[crate::moe::MoeDone],
-    ) -> Result<usize> {
-        let Some(m) = self.moe.as_mut() else {
-            return Err(ModelError::EngineInvariant {
-                what: "MoE 账: 本档没有 paged 专家却收到 commit".into(),
-            });
-        };
-        Ok(m.commit_step(plan, done)?)
-    }
-
-    /// **池不够时放掉空闲会话的草稿链**（纯派生资产；target 链/会话身份不动）。
-    ///
-    /// 返回释放页数。`busy` = 不能回收的会话（活跃 turn / 排队 / 请求者自己）。
-    pub fn mtp_release_idle(
-        &mut self,
-        need_free: usize,
-        busy: &std::collections::HashSet<u64>,
-    ) -> Result<usize> {
-        self.sessions.mtp_release_idle(need_free, busy)
-    }
-
-    /// MTP 腿空闲页（诊断/测试）。
-    pub fn mtp_free_slots(&self) -> usize {
-        self.sessions.mtp_free_slots()
-    }
-
-    /// **替换 MTP 块表**（ring 映射 / 线性档重建的唯一入口）。
-    ///
-    /// 先归还旧表并把旧表放回会话（失败路径不丢账），再写新表。
-    pub fn commit_mtp_table(&mut self, sid: u64, table: Vec<u32>) -> Result<()> {
-        self.sessions.commit_mtp_table(sid, table)
-    }
-
-    /// boot 构造(target 链门面 + MTP 链账房;几何随池)。前缀缓存
+    /// boot 构造（target 块账域 + MTP 块账房；几何随池）。前缀缓存
     /// 只挂 target 链(容量 = 池半);MTP 链无前缀缓存,非 mtp 模式
     /// 0 块 —— 误用 = 结构化报错(池耗尽语义)。
     ///
@@ -1225,10 +1131,10 @@ impl Store {
         } else {
             crate::CachePolicy::Off
         };
-        let mut rel = Rel::open_world(
+        let mut core = StoreCore::open_world(
             inputs,
             policy,
-            LegConfig {
+            KvBlockConfig {
                 slots: plan.nb,
                 block_tokens: plan.page,
                 block_bytes: plan.block_bytes,
@@ -1240,9 +1146,9 @@ impl Store {
             ledger,
             plan.world.max(1),
         )?;
-        rel.attach_pool(target_layout)?;
+        core.kv_blocks.attach_pool(target_layout)?;
         let mtp_ring = plan.mtp_ring;
-        let mut leg_mtp = BlockLeg::open(LegConfig {
+        let mut mtp_blocks = KvBlockStore::open(KvBlockConfig {
             slots: if plan.mtp && !mtp_ring { plan.nb } else { 0 },
             block_tokens: plan.page,
             block_bytes: if plan.mtp && !mtp_ring {
@@ -1257,12 +1163,13 @@ impl Store {
         })?;
         if !mtp_ring {
             if let Some(l) = mtp_layout {
-                leg_mtp.attach_pool(l)?;
+                mtp_blocks.attach_pool(l)?;
             }
         }
         Ok(Self {
-            sessions: SessionStore::new(MtpStore::new(leg_mtp, mtp_ring), plan.mtp_reuse),
-            rel,
+            sessions: SessionStore::new(mtp_blocks, mtp_ring, plan.mtp_reuse),
+            core,
+            paged: plan.paged,
             prefix_reuse: plan.prefix_cache,
             stage_block_bytes: plan.stage_block_bytes,
             moe: None,
@@ -1270,7 +1177,7 @@ impl Store {
         })
     }
 
-    // （块腿的复合口做成**自由函数**:借用只落在 `&mut KvStore` 那一个字段上
+    // （KV 块账房的复合口做成**自由函数**:借用只落在 `&mut KvStore` 那一个字段上
     //   —— 调用点多处仍持 `&mut AgentSession`(会话表另行借出),方法口会整借
     //   bank 而冲突;自由函数与"字段不相交"的借用形状对齐。）
 
@@ -1295,7 +1202,7 @@ impl Store {
 
     /// 会话关闭后的快照归属释放（幂等；无快照 = 0）。
     fn detach_session_snaps(&mut self, id: u64) {
-        let detached = self.rel.detach_session_snaps(id);
+        let detached = self.core.snapshot.state.detach_session(id);
         if detached > 0 {
             owl_shared::metrics::with_metrics_store(|m| {
                 m.counter_add("snap.session.detached", detached as u64, file!(), line!());
@@ -1317,7 +1224,7 @@ impl Store {
         // **两条链都尝试**：target 失败不许截断 MTP 归还；失败时把未动的表
         // 放回会话，保证下次 close/burn 还能重试（release_table 已做全量校验，
         // 失败时表内容不变）。
-        let target = self.rel.release_table(&mut table).map_err(ModelError::from);
+        let target = self.core.kv_blocks.release_table(&mut table).map_err(ModelError::from);
         if target.is_err() {
             if let Some(s) = self.sessions.get_mut(id) {
                 s.block_table = table;
@@ -1340,16 +1247,16 @@ impl Store {
 
     /// **段边界池账同步**（S3b §23.2；2026-11-15 自 engine 下沉）。
     ///
-    /// 真源 = 块腿报告的设备驻留字节 + 活跃 turn 的块表（按槽号去重）。
+    /// 真源 = KV 块账房报告的设备驻留字节 + 活跃 turn 的块表（按槽号去重）。
     /// 恒等式：`reserved(唯一活跃实占) + session_held + cache = 池实占`。
     /// 共享前缀出现在多个 turn 的块表里时，保留面只计一次。
     ///
     /// `active` = `(turn, session)` 列表；store 直接读自己的会话账，不再由
     /// 引擎在外部拼 slots（session 感知落在同屋）。
     pub fn sync_pool_account(&mut self, active: &[(u64, u64)]) -> Result<()> {
-        let block_bytes = self.rel.slot_bytes();
-        let occupied = self.rel.occupied_bytes();
-        let movable = self.rel.movable_bytes();
+        let block_bytes = self.core.kv_blocks.slot_bytes();
+        let occupied = self.core.kv_blocks.occupied_bytes();
+        let movable = self.core.kv_blocks.movable_bytes();
 
         // **先全量预检，再写账**：缺会话/缺 turn/槽宽漂移必须在任何
         // `set_*` 之前拒绝，否则前面的 turn 已改、后面的没改，准入账半态。
@@ -1358,7 +1265,7 @@ impl Store {
                 what: "sync_pool_account: block_bytes = 0".into(),
             });
         }
-        let known_width = self.rel.admission().slot_bytes();
+        let known_width = self.core.gate.admission.slot_bytes();
         if known_width != 0 && known_width != block_bytes {
             return Err(ModelError::EngineInvariant {
                 what: format!("sync_pool_account: 槽宽漂移 {known_width} ≠ {block_bytes}"),
@@ -1372,7 +1279,7 @@ impl Store {
                 .ok_or_else(|| ModelError::EngineInvariant {
                     what: format!("sync_pool_account: 活跃 turn {turn} 的会话 {session} 不在账"),
                 })?;
-            if !self.rel.admission().has_active(*turn) {
+            if !self.core.gate.admission.has_active(*turn) {
                 return Err(ModelError::EngineInvariant {
                     what: format!("sync_pool_account: 活跃 turn {turn} 不在准入账"),
                 });
@@ -1387,12 +1294,13 @@ impl Store {
         }
 
         for (turn, slots) in &per_turn {
-            self.rel
-                .admission_mut()
+            self.core
+                .gate
+                .admission
                 .set_active_slots(*turn, slots.iter().copied(), block_bytes)?;
         }
-        self.rel.admission_mut().set_cache_bytes(movable);
-        let held = self.rel.admission().reserved_bytes();
+        self.core.gate.admission.set_cache_bytes(movable);
+        let held = self.core.gate.admission.reserved_bytes();
         let accounted = movable.saturating_add(held);
         if accounted > occupied {
             return Err(ModelError::EngineInvariant {
@@ -1401,8 +1309,9 @@ impl Store {
                 ),
             });
         }
-        self.rel
-            .admission_mut()
+        self.core
+            .gate
+            .admission
             .set_session_held(occupied - accounted);
         Ok(())
     }
@@ -1436,7 +1345,7 @@ impl Store {
                 mtp_table = std::mem::take(&mut s.mtp_block_table);
             }
         }
-        if let Err(e) = self.rel.release_table(&mut table) {
+        if let Err(e) = self.core.kv_blocks.release_table(&mut table) {
             // 失败时把未动的表放回会话（下次 close/burn 还能重试）—— 与
             // `release_session_chains` 同律，且**不许**顺手丢掉已经摘下的 MTP 表。
             if let Some(s) = self.sessions.get_mut(session_id) {
@@ -1462,7 +1371,7 @@ impl Store {
     // 常驻成本 = 元数据 + 可驱逐资产，上限由池 + host/disk 预算 + 淘汰机制给；
     // 硬约束只有"同时推进" = `store.gdn.gdn_slots`）。原 `enforce_session_cap` 删除。
 
-    /// MTP 链归还:线性档走块腿;ring 档只清表(页池固定,不归槽)。
+    /// MTP 链归还:线性档走KV 块账房;ring 档只清表(页池固定,不归槽)。
     fn release_mtp_table(&mut self, table: &mut Vec<u32>) -> Result<()> {
         self.sessions.mtp_release_table(table)?;
         Ok(())
@@ -1470,7 +1379,7 @@ impl Store {
 
     /// **会话重建前置**（`plan_fresh` / 位置压实共用）：双链归还 + 账本
     /// rebase。复合操作必须与 bank 同屋 —— engine 不再自己拆 `sessions`
-    /// 与 `leg_mtp` 后逐项归还（拆开就是单边泄漏的入口）。
+    /// 与 `mtp_blocks` 后逐项归还（拆开就是单边泄漏的入口）。
     ///
     /// 归还失败时 `release_session_chains` 会把未归还的表放回会话，
     /// 本函数不 rebase、原样上抛；下一次 close/重建仍可重试。
@@ -1479,7 +1388,7 @@ impl Store {
         let old = self.sessions.take(id)?;
         self.sessions.put(old.rebase())?;
         // 旧链快照降为无主（内容不在这里物理删）。
-        let detached = self.rel.detach_session_snaps(id);
+        let detached = self.core.snapshot.state.detach_session(id);
         if detached > 0 {
             owl_shared::log_debug!(
                 "snap",
@@ -1487,6 +1396,81 @@ impl Store {
             );
         }
         Ok(())
+    }
+}
+
+impl Store {
+    /// **boot 从盘上 ChainIndex 重建会话账**（三层缓存 C 的关键）。
+    ///
+    /// 盘上没有 session_id；这里用 `tail ChainHash` 派生稳定内部 id，
+    /// 把 `tokens / block_hashes / prompt_boundary / last_use` 放回
+    /// `SessionTable`，并给内容树登记 owner。之后请求进来
+    /// `match_idle_session` 就能命中“磁盘上的 C”，admission 才能把它算成
+    /// 可复用前缀，而不是 cold。
+    ///
+    /// `stamps` 与 `indices` 一一对应（index mtime，越大越新），用于 LRU。
+    pub fn restore_disk_sessions(
+        &mut self,
+        indices: &[crate::disk_index::ChainIndex],
+        stamps: &[u64],
+    ) -> crate::StoreResult<(usize, usize)> {
+        if indices.len() != stamps.len() {
+            return Err(crate::StoreError::Invariant(format!(
+                "boot 会话重建:索引 {} 条 ≠ stamp {} 条",
+                indices.len(),
+                stamps.len()
+            )));
+        }
+        let page = self.core.kv_blocks.block_tokens().max(1);
+        let mut restored = 0usize;
+        let mut skipped = 0usize;
+        let mut seen: std::collections::HashSet<crate::ChainHash> =
+            std::collections::HashSet::new();
+        for (idx, stamp) in indices.iter().zip(stamps) {
+            if idx.block_tokens != page || idx.tokens.len() < page {
+                skipped += 1;
+                continue;
+            }
+            let mut parent = crate::ChainHash::new(0);
+            let mut keys = Vec::with_capacity(idx.blocks());
+            let mut ok = 0usize;
+            for (bi, block) in idx.tokens.chunks(page).enumerate() {
+                let tag = idx.tags.get(bi).copied().unwrap_or(0);
+                parent = crate::hash_block(parent, block, tag);
+                // 内容树 adopt 后的连续前缀；遇到洞即停（盘上截断语义）。
+                if self.core.carrier_of(parent).is_err() {
+                    break;
+                }
+                keys.push(parent);
+                ok += 1;
+            }
+            if ok == 0 {
+                skipped += 1;
+                continue;
+            }
+            let tail = keys[ok - 1];
+            if !seen.insert(tail) {
+                skipped += 1;
+                continue;
+            }
+            let id = tail.raw().max(1);
+            if self.sessions.get(id).is_some() {
+                skipped += 1;
+                continue;
+            }
+            let mut s = crate::AgentSession::new(id, 0);
+            s.tokens = idx.tokens[..ok * page].to_vec();
+            s.block_hashes = keys.clone();
+            s.chain.seed(ok, tail);
+            s.prompt_boundary = s.tokens.len();
+            s.last_use = *stamp;
+            self.sessions
+                .put(s)
+                .map_err(|e| crate::StoreError::Invariant(format!("boot 会话重建: {e}")))?;
+            self.core.kv_blocks.set_owner(id, &keys);
+            restored += 1;
+        }
+        Ok((restored, skipped))
     }
 }
 

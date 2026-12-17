@@ -290,7 +290,7 @@ snap_session_cap   = 30    # 每会话总张数护栏（既有键，保留）
 删除：
 
 ```text
-snap_ratio          固定比例配额（本次已删，含 Rel 字段 / 盘配额闸门 / boot_trim ②b）
+snap_ratio          固定比例配额（本次已删，含 StoreCore 字段 / 盘配额闸门 / boot_trim ②b）
 snap_host_prewarm   宿主预落页（上一轮已删）
 snap_gap_doubling   向根翻倍（v1.1 取消：均匀）
 snap_min_per_tree   每树保底（暂缓：需要全局分配器，见 §九）
@@ -352,7 +352,7 @@ G9 间距均匀   同一链上相邻网格点间距严格等于 `snap_density_pa
 迁移（① ② 已落地，2026-12-03）：
 
 ```text
-✅ 1. 删 snap_ratio（Rel.snap_ratio / snap_disk_quota_bytes / 盘配额闸门 / boot_trim ②b）
+✅ 1. 删 snap_ratio（StoreCore.snap_ratio / snap_disk_quota_bytes / 盘配额闸门 / boot_trim ②b）
 ✅ 2. 新增 `snap_density_pages` / `snap_pin_fork`；`SnapRole::Fork`（淘汰序最后）
 ✅ 3. 规划器 = store `snap_plan::plan`（纯函数）：锚点 + 绝对网格 + 均匀选点
 ✅ 4. prefill 拍摄节奏改由计划点驱动（密度开启时不再按 `anchor_every` 额外拍）

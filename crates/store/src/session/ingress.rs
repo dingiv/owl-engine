@@ -1,0 +1,467 @@
+//! **请求进入（submit）前缀复用规划**：store 的唯一产地。
+//!
+//! engine 只提交本轮请求事实（prompt / 位置 / 图像段 / 删除事实 / 会话忙闲），
+//! store 从自己的会话账与内容树算出：
+//! - `session_prefix`：本会话 token 账与 prompt 的公共前缀；
+//! - `cached`：准入预算用的可复用 token 数（内容树命中 / 删除轮下界 / 会话自身链）；
+//! - `resident_cached`：其中**设备已驻留**的 token 数（Host/Disk 命中仍要占槽）。
+//!
+//! 规则全部在这里；engine 不再直接调 `match_prefix_tagged` / `reuse_face` /
+//! `session_prefix_hit`，也不自行拼多路估值。
+
+use super::super::*;
+use super::{block_tags_pos, ImgSpan, Pos3};
+
+/// 删除轮的请求事实（engine 的删除识别产物；store 不依赖 engine 的删除计划类型）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RequestDeletionFact {
+    /// 第一段删除起点（padded 坐标；页对齐才算可估）。
+    pub first_a: Option<usize>,
+    /// 本轮删除的总 token 数（所有段 `[a,b)` 长度之和）。
+    pub total_tokens: usize,
+}
+
+/// 请求进入前缀复用的事实输入（engine 只报事实，不决定估值口径）。
+#[derive(Clone, Debug)]
+pub struct RequestPrefixFacts<'a> {
+    /// 页宽（token/块）。
+    pub page: usize,
+    /// 是否开启前缀缓存（配置事实）。
+    pub prefix_cache: bool,
+    /// 已解析的会话 id（None = 无会话）。
+    pub session: Option<u64>,
+    /// 本轮 prompt token。
+    pub prompt_ids: &'a [u32],
+    /// 本轮 prompt 的图像段账。
+    pub img_spans: &'a [ImgSpan],
+    /// 本轮 prompt 的逐 token 位置账。
+    pub positions: &'a [Pos3],
+    /// 是否 leave-gap（位置洞轮）。
+    pub positions_gap: bool,
+    /// 本轮删除事实（None = 非删图轮）。
+    pub deletion: Option<RequestDeletionFact>,
+    /// 本会话是否已有活跃/排队 turn（未来态，命中估计不可作预算依据）。
+    pub session_busy: bool,
+}
+
+/// 请求进入前缀复用规划结果。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RequestPrefixPlan {
+    /// 本会话 token 账与 prompt 的公共前缀 token 数。
+    pub session_prefix: usize,
+    /// 准入预算用的可复用 token 数。
+    pub cached: usize,
+    /// 其中设备已驻留的 token 数。
+    pub resident_cached: usize,
+    /// 内容树命中（提交面）。
+    pub store_cached: usize,
+    /// 内容树命中中设备已驻留的部分。
+    pub store_cached_dev: usize,
+    /// 删除轮下界。
+    pub deletion_cached: usize,
+    /// 删除/位置洞轮的会话自身链下界。
+    pub session_local_cached: usize,
+}
+
+impl Store {
+    /// **请求进入前缀复用钩子**（唯一产地）：engine 只提交事实，store 算估值。
+    pub fn plan_request_prefix(
+        &mut self,
+        facts: &RequestPrefixFacts<'_>,
+    ) -> std::result::Result<RequestPrefixPlan, owl_iface::contract::ModelError> {
+        let page = facts.page.max(1);
+        let prompt_len = facts.prompt_ids.len();
+        let session_prefix = facts
+            .session
+            .and_then(|id| self.sessions.get(id))
+            .map(|s| {
+                s.tokens
+                    .iter()
+                    .zip(facts.prompt_ids.iter())
+                    .take_while(|(a, b)| a == b)
+                    .count()
+            })
+            .unwrap_or(0);
+
+        // ① 内容树命中（普通轮）：设备驻留量由 store 的 reuse_face 裁剪。
+        let (store_cached, store_cached_dev) = if facts.prefix_cache
+            && self.paged
+            && facts.deletion.is_none()
+            && !facts.positions_gap
+            && session_prefix > 0
+        {
+            let tags = block_tags_pos(prompt_len, page, facts.img_spans, facts.positions);
+            let (hit, recall) = self.core.match_prefix_tagged(facts.prompt_ids, &tags)?;
+            let (m, dev) = self.core.reuse_face(&hit, &recall, prompt_len, page);
+            let cap = session_prefix.min(prompt_len);
+            (
+                m.saturating_mul(page).min(cap),
+                dev.saturating_mul(page).min(cap),
+            )
+        } else {
+            (0, 0)
+        };
+
+        // ② 删除轮下界：第一段删除之前的旧前缀（逐 token 相同）在内容树里
+        //    的设备驻留块数，加上删除点之后的幸存段估算。
+        let deletion_cached = match facts.deletion.and_then(|d| d.first_a) {
+            Some(a) if a > 0 && a % page == 0 => {
+                let old_len = facts
+                    .session
+                    .and_then(|id| self.sessions.get(id))
+                    .map(|s| s.tokens.len())
+                    .unwrap_or(0);
+                let prefix_tags = facts
+                    .session
+                    .and_then(|id| self.sessions.get(id))
+                    .filter(|s| {
+                        a <= s.tokens.len()
+                            && a <= prompt_len
+                            && s.tokens[..a] == facts.prompt_ids[..a]
+                    })
+                    .map(|s| {
+                        (
+                            s.tokens[..a].to_vec(),
+                            block_tags_pos(a, page, &s.img_spans, &s.positions),
+                        )
+                    });
+                match prefix_tags {
+                    Some((prefix, tags)) => {
+                        let (hit, _) = self.core.match_prefix_tagged(&prefix, &tags)?;
+                        let resident = hit
+                            .slots
+                            .iter()
+                            .take(hit.matched_blocks)
+                            .filter(|slot| slot.is_some())
+                            .count();
+                        let deleted = facts
+                            .deletion
+                            .map(|d| d.total_tokens)
+                            .unwrap_or(0);
+                        let surviving = old_len.saturating_sub(deleted).min(prompt_len);
+                        resident.saturating_mul(page).min(a).max(surviving)
+                    }
+                    None => 0,
+                }
+            }
+            _ => 0,
+        };
+
+        // ③ 删除/位置洞轮的会话自身链下界（同会话 block_hashes + 载体）。
+        let session_local_cached = if !facts.session_busy
+            && facts.prefix_cache
+            && self.paged
+            && session_prefix > 0
+            && (facts.positions_gap || facts.deletion.is_some())
+        {
+            match facts.session {
+                Some(sid) => {
+                    let tags = block_tags_pos(prompt_len, page, facts.img_spans, facts.positions);
+                    let session_tags = self
+                        .sessions
+                        .get(sid)
+                        .map(|s| {
+                            block_tags_pos(s.tokens.len(), page, &s.img_spans, &s.positions)
+                        })
+                        .unwrap_or_default();
+                    let local = self.session_prefix_hit(
+                        sid,
+                        facts.prompt_ids,
+                        &tags,
+                        &session_tags,
+                        facts.positions,
+                        facts.positions_gap,
+                        page,
+                        0,
+                    )?;
+                    let (m, _dev) =
+                        self.core
+                            .reuse_face(&local.hit, &local.recall, prompt_len, page);
+                    m.saturating_mul(page).min(session_prefix)
+                }
+                None => 0,
+            }
+        } else {
+            0
+        };
+
+        let cached = if facts.session_busy {
+            0
+        } else {
+            store_cached
+                .max(deletion_cached)
+                .max(session_local_cached)
+                .min(prompt_len)
+        };
+        let resident_cached =
+            if facts.session_busy || facts.deletion.is_some() || facts.positions_gap {
+                0
+            } else {
+                store_cached_dev.min(prompt_len)
+            };
+        Ok(RequestPrefixPlan {
+            session_prefix,
+            cached,
+            resident_cached,
+            store_cached,
+            store_cached_dev,
+            deletion_cached,
+            session_local_cached,
+        })
+    }
+}
+
+/// 无键请求的会话身份解析结果（store 唯一产地）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IdleSessionLookup {
+    /// 命中的空闲会话（含命中方式）。
+    pub hit: Option<IdleSessionHit>,
+    /// 最长公共前缀候选，但其历史不是本 prompt 的逐 token 前缀（guard 失配）。
+    pub guard_failed: Option<(u64, usize)>,
+    /// 空闲会话数（诊断日志用）。
+    pub idle_sessions: usize,
+}
+
+/// 命中的空闲会话。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IdleSessionHit {
+    /// 会话 id。
+    pub session: u64,
+    /// 公共前缀 token 数。
+    pub matched: usize,
+    /// true = 文本投影命中（图像内容变化时的身份兜底）。
+    pub via_text_only: bool,
+}
+
+impl Store {
+    /// **无键请求会话身份钩子**：先按完整 prompt 找空闲会话并做历史守卫
+    /// （`guard`：候选历史必须是本 prompt 的逐 token 前缀），失败再按
+    /// engine 提供的文本投影兜底。engine 只报 prompt/投影/忙闲事实。
+    pub fn resolve_idle_session(
+        &self,
+        prompt: &[u32],
+        page: usize,
+        busy: &std::collections::HashSet<u64>,
+        projected_text: Option<&[u32]>,
+    ) -> IdleSessionLookup {
+        let idle_sessions = self
+            .sessions
+            .iter()
+            .filter(|s| !busy.contains(&s.id))
+            .count();
+        let mut guard_failed = None;
+        if let Some((id, matched)) = self.sessions.match_prefix(prompt, page, busy) {
+            let hist_ok = self
+                .sessions
+                .get(id)
+                .map(|s| s.guard(prompt))
+                .unwrap_or(false);
+            if hist_ok {
+                return IdleSessionLookup {
+                    hit: Some(IdleSessionHit {
+                        session: id,
+                        matched,
+                        via_text_only: false,
+                    }),
+                    guard_failed: None,
+                    idle_sessions,
+                };
+            }
+            guard_failed = Some((id, matched));
+        }
+        let hit = projected_text
+            .filter(|p| !p.is_empty())
+            .and_then(|projected| {
+                self.sessions
+                    .match_prefix_text_only(projected, page, busy)
+                    .map(|(id, matched)| IdleSessionHit {
+                        session: id,
+                        matched,
+                        via_text_only: true,
+                    })
+            });
+        IdleSessionLookup {
+            hit,
+            guard_failed,
+            idle_sessions,
+        }
+    }
+}
+
+impl Store {
+    /// **排队 turn 的命中刷新钩子**：与提交面同源，但按 scheduler 口径：
+    /// - 删图轮不刷新（返回 `None`，由 start 路径单独决策）；
+    /// - 位置洞轮用同会话 `block_hashes` 的设备载体数作下界（不走内容树）；
+    /// - 普通轮按内容树命中 + `reuse_face` 裁剪。
+    pub fn plan_queued_prefix(
+        &mut self,
+        facts: &RequestPrefixFacts<'_>,
+    ) -> std::result::Result<Option<RequestPrefixPlan>, owl_iface::contract::ModelError> {
+        if !facts.prefix_cache || !self.paged || facts.deletion.is_some() {
+            return Ok(None);
+        }
+        let page = facts.page.max(1);
+        let prompt_len = facts.prompt_ids.len();
+        let session_prefix = facts
+            .session
+            .and_then(|id| self.sessions.get(id))
+            .map(|s| {
+                s.tokens
+                    .iter()
+                    .zip(facts.prompt_ids.iter())
+                    .take_while(|(a, b)| a == b)
+                    .count()
+            })
+            .unwrap_or(0);
+        if facts.positions_gap {
+            let (blocks, resident_blocks) = facts
+                .session
+                .and_then(|id| self.sessions.get(id))
+                .map(|s| {
+                    let blocks = s.block_hashes.len().min(session_prefix / page);
+                    let resident = s.block_hashes[..blocks]
+                        .iter()
+                        .filter(|h| {
+                            matches!(
+                                self.core.carrier_of(**h),
+                                Ok(crate::Carrier::Device(_))
+                            )
+                        })
+                        .count();
+                    (blocks, resident)
+                })
+                .unwrap_or((0, 0));
+            return Ok(Some(RequestPrefixPlan {
+                session_prefix,
+                cached: blocks.saturating_mul(page),
+                resident_cached: resident_blocks.saturating_mul(page),
+                store_cached: 0,
+                store_cached_dev: 0,
+                deletion_cached: 0,
+                session_local_cached: 0,
+            }));
+        }
+        if prompt_len == 0 {
+            return Ok(Some(RequestPrefixPlan {
+                session_prefix,
+                ..RequestPrefixPlan::default()
+            }));
+        }
+        let tags = block_tags_pos(prompt_len, page, facts.img_spans, facts.positions);
+        let (hit, recall) = self.core.match_prefix_tagged(facts.prompt_ids, &tags)?;
+        let (m, dev) = self.core.reuse_face(&hit, &recall, prompt_len, page);
+        let cached = m.saturating_mul(page).min(prompt_len);
+        let resident_cached = dev.saturating_mul(page).min(prompt_len);
+        Ok(Some(RequestPrefixPlan {
+            session_prefix,
+            cached,
+            resident_cached,
+            store_cached: cached,
+            store_cached_dev: resident_cached,
+            deletion_cached: 0,
+            session_local_cached: 0,
+        }))
+    }
+}
+
+/// 请求准入钩子输入（engine 只报请求/生命周期事实）。
+pub struct AdmissionRequest<'a> {
+    /// 待准入 turn id。
+    pub turn: u64,
+    /// 本 turn 显存地板。
+    pub floor: crate::TurnFloor,
+    /// 本 turn 上下文 token 数。
+    pub ctx_tokens: usize,
+    /// 准入面预留槽数。
+    pub reserved_slots: usize,
+    /// 分配面可消费槽数。
+    pub alloc_slots: usize,
+    /// 页宽（token/块）。
+    pub page: usize,
+    /// 前缀缓存开关。
+    pub prefix_cache: bool,
+    /// 活跃 turn 快照布局事实。
+    pub active: &'a [ProtectTurnFact],
+    /// 排队 turn 快照布局事实。
+    pub queued: &'a [ProtectTurnFact],
+    /// 当前排队 turn 的前缀/图像事实。
+    pub queued_prompt: Option<ProtectPromptFact<'a>>,
+}
+
+/// 请求准入钩子结果：store 算出的计划 + 同一份保护面。
+pub struct AdmissionDecision {
+    /// 准入 dry-run 计划。
+    pub plan: crate::AdmissionPlan,
+    /// 本次计划使用的保护面（engine 执行 `EvictThen` 时必须原样复用）。
+    pub protect: crate::Protected,
+}
+
+impl Store {
+    /// **请求准入钩子**：保护面与准入 dry-run 同源一次算完；engine 只消费
+    /// 计划与保护面，不再自己拼保护名单或直接调 `core.plan_admission`。
+    pub fn plan_admission_for_request(
+        &mut self,
+        req: AdmissionRequest<'_>,
+    ) -> std::result::Result<AdmissionDecision, owl_iface::contract::ModelError> {
+        let protect = self.protect_admission(
+            req.page,
+            req.prefix_cache,
+            req.active,
+            req.queued,
+            req.queued_prompt,
+        )?;
+        let plan = self.core.plan_admission(
+            req.turn,
+            req.floor,
+            req.ctx_tokens,
+            req.reserved_slots,
+            req.alloc_slots,
+            &protect,
+        )?;
+        Ok(AdmissionDecision { plan, protect })
+    }
+}
+
+impl Store {
+    /// **turn 前缀复用候选钩子**：engine 只给 prompt/位置/图像事实；
+    /// store 自己算 tags/session_tags 并调用 `session_prefix_hit`。
+    pub fn turn_prefix_candidate(
+        &mut self,
+        session: u64,
+        turn_id: u64,
+        prompt_ids: &[u32],
+        img_spans: &[ImgSpan],
+        positions: &[Pos3],
+        positions_gap: bool,
+        page: usize,
+    ) -> std::result::Result<crate::SessionPrefixHit, owl_iface::contract::ModelError> {
+        let page = page.max(1);
+        let tags = block_tags_pos(prompt_ids.len(), page, img_spans, positions);
+        let session_tags = if self
+            .sessions
+            .get(session)
+            .is_some_and(|s| s.local_chain)
+            || positions_gap
+        {
+            let s = self
+                .sessions
+                .get(session)
+                .ok_or_else(|| owl_iface::contract::ModelError::EngineInvariant {
+                    what: format!("turn_prefix_candidate: 会话 {session} 不在账"),
+                })?;
+            block_tags_pos(s.tokens.len(), page, &s.img_spans, &s.positions)
+        } else {
+            Vec::new()
+        };
+        self.session_prefix_hit(
+            session,
+            prompt_ids,
+            &tags,
+            &session_tags,
+            positions,
+            positions_gap,
+            page,
+            turn_id,
+        )
+    }
+}

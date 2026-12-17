@@ -1,7 +1,7 @@
 //! 客户端会话账（`AgentSession`）。
 //!
 //! 从 `session.rs` 拆出：会话 token/位置/图像/快照布局是**账本数据**，
-//! 与 Store 的生命周期门面分开维护；公开路径仍为
+//! 与 Store 的生命周期组合分开维护；公开路径仍为
 //! `owl_store::session::{AgentSession, ImgSpan, Pos3}`。
 
 use owl_iface::contract::ModelError;
@@ -45,13 +45,6 @@ pub struct ImgSpan {
 }
 
 impl ImgSpan {
-    /// padded 序列里的两个 pad 块(`(lo, hi)` 半开区间)。
-    pub fn pad_ranges(&self) -> [(usize, usize); 2] {
-        [
-            (self.start - self.pad_before, self.start),
-            (self.end - self.pad_after, self.end),
-        ]
-    }
 }
 
 /// **位置三元组**(与 `MropeCfg` 的 `[T,H,W]` 同序;i32 足够覆盖 262k)。

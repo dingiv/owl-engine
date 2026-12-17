@@ -1,7 +1,6 @@
 //! 会话账子结构（`SessionStore`）。
 //!
-//! 所有权：`SessionTable` + `MtpStore` 都在这里。`Store` 只做组合与跨腿
-//! 复合操作；engine 不能拿到 `&mut SessionStore`，只能走 `Store` 语义口。
+//! 所有权：`SessionTable` + MTP 草稿链块账房（`KvBlockStore` + ring 开关）都在这里。
 
 use super::*;
 
@@ -15,7 +14,10 @@ struct MtpChainEntry {
 /// 会话账 + MTP 草稿链的从属账房。
 pub struct SessionStore {
     table: SessionTable,
-    mtp: MtpStore,
+    /// MTP 草稿链的独立块账房；ring 档 slots=0，只维护映射表。
+    mtp_blocks: KvBlockStore,
+    /// true = 物理环（表由 ring 映射维护，不向块账房领页/归还页）。
+    mtp_ring: bool,
     /// **草稿链的内容寻址复用**（2026-12-11）：最近一条"已写到某个页边界"的
     /// 草稿链页表，键 = 该边界的**页尾 ChainHash**（与 target 前缀缓存同一套
     /// 内容身份）。
@@ -40,10 +42,11 @@ pub struct SessionStore {
 
 impl SessionStore {
     /// 装配（`Store::new` 调用一次）。
-    pub(crate) fn new(mtp: MtpStore, mtp_reuse: bool) -> Self {
+    pub(crate) fn new(mtp_blocks: KvBlockStore, mtp_ring: bool, mtp_reuse: bool) -> Self {
         Self {
             table: SessionTable::new(),
-            mtp,
+            mtp_blocks,
+            mtp_ring,
             mtp_reuse,
             mtp_chain: None,
         }
@@ -134,6 +137,11 @@ impl SessionStore {
         self.table.persistent_snap_at(id)
     }
 
+    /// 指定会话最后一个可复用快照边界（过期锚点；取 msg_snap/Tail 更新者）。
+    pub fn latest_reusable_snap_at(&self, id: u64) -> Option<(usize, crate::SnapKey)> {
+        self.session(id).ok()?.latest_reusable_snap_at()
+    }
+
     /// 会话前缀匹配（只读）。
     pub fn match_prefix(
         &self,
@@ -159,18 +167,18 @@ impl SessionStore {
         self.table.assets()
     }
 
-    /// MTP 增长（会话表 + MTP 腿同屋借用）。
+    /// MTP 增长（会话表 + MTP 块账房同屋借用）。
     ///
     /// 增长成功即把"当前已写满的页边界"登记进内容寻址复用面（键 = 该边界
     /// 的页尾 hash）。`Exhausted` 时**先丢缓存条目再重试一次**：缓存里那条
     /// 是上一次链的引用，它在池里挡着就永远长不出来（自愈，不需要外部
     /// 知道"什么时候该丢"）。
-    pub(crate) fn ensure_mtp_for_len(&mut self, sid: u64, cover: usize) -> Result<Vec<u32>> {
+    pub fn ensure_mtp_for_len(&mut self, sid: u64, cover: usize) -> Result<Vec<u32>> {
         let mut dropped = false;
         loop {
             let r = {
                 let s = self.table.session_mut(sid)?;
-                self.mtp.ensure_for_len(&mut s.mtp_block_table, cover)
+                self.mtp_blocks.ensure_for_len(&mut s.mtp_block_table, cover)
             };
             match r {
                 Ok(()) => break,
@@ -250,8 +258,8 @@ impl SessionStore {
         };
         // 归多余页的引用（`[m..]` 这份缓存自己不会再用了）。
         for &p in &entry.pages[m..] {
-            if self.mtp.page_alive(p) {
-                self.mtp.decref_page(p)?;
+            if self.mtp_blocks.slot_refs(p) > 0 {
+                self.mtp_blocks.decref(p)?;
             }
         }
         Ok(Some(entry.pages[..m].to_vec()))
@@ -259,7 +267,7 @@ impl SessionStore {
 
     /// 一页加引用（同会话续写：旧表还在自己手里）。
     pub(crate) fn mtp_incref_page(&mut self, slot: u32) -> crate::StoreResult<()> {
-        self.mtp.incref_page(slot)
+        self.mtp_blocks.incref(slot)
     }
 
     /// 丢弃内容寻址条目并归还它持有的引用。
@@ -268,8 +276,8 @@ impl SessionStore {
             return Ok(());
         };
         for p in entry.pages {
-            if self.mtp.page_alive(p) {
-                self.mtp.decref_page(p)?;
+            if self.mtp_blocks.slot_refs(p) > 0 {
+                self.mtp_blocks.decref(p)?;
             }
         }
         Ok(())
@@ -278,7 +286,7 @@ impl SessionStore {
     /// 批量加引用（登记面）。
     fn mtp_incref_pages(&mut self, pages: &[u32]) -> crate::StoreResult<()> {
         for &p in pages {
-            self.mtp.incref_page(p)?;
+            self.mtp_blocks.incref(p)?;
         }
         Ok(())
     }
@@ -288,7 +296,7 @@ impl SessionStore {
     /// 草稿链是**纯派生资产**（同 token 前缀 ⇒ 同链），放掉只是下次重建；
     /// target 链/会话身份一根不动。按 `last_use` 升序（LRU）挑，跳过忙会话
     /// 与请求者自己。返回释放的页数。
-    pub(crate) fn mtp_release_idle(
+    pub fn mtp_release_idle(
         &mut self,
         need_free: usize,
         busy: &std::collections::HashSet<u64>,
@@ -313,7 +321,7 @@ impl SessionStore {
                 std::mem::take(&mut s.mtp_block_table)
             };
             let n = table.len();
-            self.mtp.release_table(&mut table)?;
+            self.mtp_release_table(&mut table)?;
             // 链没了 ⇒ "继承页数"事实也归零（否则 extend 会以为还借着一份）。
             if let Ok(s) = self.table.session_mut(id) {
                 s.mtp_inherited_pages = 0;
@@ -331,12 +339,12 @@ impl SessionStore {
     }
 
     /// 替换 MTP 表（先还旧表，失败恢复旧表）。
-    pub(crate) fn commit_mtp_table(&mut self, sid: u64, table: Vec<u32>) -> Result<()> {
+    pub fn commit_mtp_table(&mut self, sid: u64, table: Vec<u32>) -> Result<()> {
         let mut old = {
             let s = self.table.session_mut(sid)?;
             std::mem::take(&mut s.mtp_block_table)
         };
-        if let Err(e) = self.mtp.release_table(&mut old) {
+        if let Err(e) = self.mtp_release_table(&mut old) {
             if let Some(s) = self.table.get_mut(sid) {
                 s.mtp_block_table = old;
             }
@@ -346,13 +354,17 @@ impl SessionStore {
         Ok(())
     }
 
-    /// MTP 归还。
+    /// MTP 归还：ring 档只清表；线性档归还块账房页。
     pub(crate) fn mtp_release_table(&mut self, table: &mut Vec<u32>) -> crate::StoreResult<()> {
-        self.mtp.release_table(table)
+        if self.mtp_ring {
+            table.clear();
+            return Ok(());
+        }
+        self.mtp_blocks.release_table(table)
     }
 
     /// MTP 空闲页（测试/诊断）。
     pub fn mtp_free_slots(&self) -> usize {
-        self.mtp.free_slots()
+        self.mtp_blocks.report().slots_free
     }
 }

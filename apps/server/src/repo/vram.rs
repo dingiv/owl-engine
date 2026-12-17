@@ -1,7 +1,7 @@
 //! **互斥 VRAM 账**(2026-11-15,P0)。
 //!
 //! 旧 `/debug/vram` 同时展示了四套口径(plan / pools / tiers / events /
-//! nvidia-smi),其中 `tiers.Pool` 已包含腿自报的 `KvBlock`/`Snap`,
+//! nvidia-smi),其中 `tiers.Pool` 已包含各账域自报的 `KvBlock`/`Snap`,
 //! `vram_reserve` 只是 free 内的预算阈值 —— 直接相加会重复。
 //! 本模块把同一时刻的快照收敛成**逐 rank、互斥、可闭合**的一组桶:
 //!
@@ -371,7 +371,7 @@ pub fn build_parts(
 
 /// `/debug/vram` 的 `tiers` 投影:
 /// - `cells` = 事件/语义互斥账，GPU 和 = `gpu_used`;
-/// - `views` = 腿自报的逻辑视图(KvBlock/Snap 等在 Pool 预留块内部)，
+/// - `views` = 各账域自报的逻辑视图(KvBlock/Snap 等在 Pool 预留块内部)，
 ///   **不可与 cells 相加**；同 key 的 cells 已在 store 报告中扣除。
 pub fn tiers_json(report: &StoreReport) -> Value {
     let cells: Vec<Value> = report
@@ -423,7 +423,7 @@ pub fn tiers_json(report: &StoreReport) -> Value {
         "views": views,
         "views_additive": false,
         "gpu_used_matches_cells": report.tiers.gpu_used as u64 == cell_gpu,
-        "note": "cells = 事件/语义互斥账;views = 腿自报逻辑视图(在 Pool 内),不可相加;vram_reserve 不在 cells",
+        "note": "cells = 事件/语义互斥账;views = 各账域自报逻辑视图(在 Pool 内),不可相加;vram_reserve 不在 cells",
     })
 }
 

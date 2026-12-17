@@ -1,7 +1,7 @@
 //! 准入 / Grant / 预算子结构（`AdmissionStore`）。
 //!
 //! 所有权：准入策略、活跃 turn 账、ReservationLedger、预算、驱逐策略和
-//! 整枝塌缩开关。`Rel` 只做跨腿编排与容量计划所需的几何查询。
+//! 整枝塌缩开关。`StoreCore` 只做跨账域编排与容量计划所需的几何查询。
 
 use crate::budget::{Admission, VramBudget};
 use crate::error::{StoreError, StoreResult};
@@ -116,4 +116,29 @@ impl AdmissionStore {
     pub fn evictable_bytes(&self) -> usize {
         self.admission.cache_bytes() + self.admission.elastic_bytes()
     }
+    /// 换驱逐策略（策略对象可换，判据不散）。
+    pub fn set_evict_policy(&mut self, p: Box<dyn EvictPolicy>) {
+        self.evict = p;
+    }
+
+    /// 驱逐策略名。
+    pub fn evict_policy_name(&self) -> &'static str {
+        self.evict.name()
+    }
+
+    /// 召回信号转发。
+    pub fn note_recall(&self, selected: &[crate::id::ChainHash]) -> StoreResult<()> {
+        self.evict.note_recall(selected)
+    }
+
+    /// 临时工作区票。
+    pub fn reserve_temp(&mut self, turn: u64, slots: usize, bytes: usize) -> StoreResult<Grant> {
+        self.reserve_direct(turn, ReservationKind::Temp, slots, bytes, slots, bytes)
+    }
+
+    /// 整枝塌缩开关。
+    pub fn set_bulk_drop_when_tier_full(&mut self, on: bool) {
+        self.bulk_drop_when_tier_full = on;
+    }
+
 }

@@ -10,7 +10,7 @@
 >
 > 结论先行：store 的 A 轴（容量/三层）与 B 轴（选择层）已经各自落地，
 > 3-hook 也已收口；但**显存调度还没有一个单一事实源**。当前是
-> “两套预算算式 + 两套准入账 + 状态腿一条旁路”的拼装形态。
+> “两套预算算式 + 两套准入账 + 状态快照域一条旁路”的拼装形态。
 > 下一步不应继续加特性，而应先把这三处收成一个闭环：
 > **MemoryPlan（boot）→ Reservation（runtime）→ Reconciliation（report）**。
 
@@ -32,16 +32,16 @@ boot
        └─ into_running
           ├─ assemble_budget(weights=live_loaded−live_at_new,
           │                  runtime_floor=live_now−live_loaded−pools)
-          ├─ Rel::open(BudgetInputs, KV leg, ledger)
+          ├─ StoreCore::open(BudgetInputs, KV kv_blocks, ledger)
           └─ GraphFleet::assemble
 runtime
   pump
     ├─ step_need (Admit/Grow 槽位)
     ├─ admission_gate
-    │  └─ sync_pool_account → Rel::check(floor, ctx)
+    │  └─ sync_pool_account → StoreCore::check(floor, ctx)
     ├─ StoreHook::Acquire(Capacity)
     │  └─ pool_housekeeping
-    │     └─ Rel::plan_need → plan_capacity(两腿候选)
+    │     └─ StoreCore::plan_need → plan_capacity(两域候选)
     │        → apply_verdict(swap/drop) → Applied
     ├─ schedule
     │  └─ ensure_for_len（纯分配；不足 = Exhausted）
@@ -119,7 +119,7 @@ runtime_floor ≡ 0
 
 ```text
 crates/engine/src/running.rs:1367-1427
-  order = Rel::snap_victim_order(&[])
+  order = StoreCore::snap_victim_order(&[])
   pick = pool.snap_pick_slot(key, order)
   Victim ⇒ snap_offload(victim, slot)   // 只搬 host
        失败 ⇒ drop_snap_host + state.drop_snap + snap.drop
@@ -214,10 +214,10 @@ Release(grant)
 - `crates/store/src/budget.rs::Admission`：按 floor/cache/session_held/elastic。
 
 `scheduler::store_facts()` 读 `turns.admission.reserved_pages()`；
-`admission_gate()` 调 `sync_pool_account()` 更新 `rel.admission` 后调 `Rel::check`。
+`admission_gate()` 调 `sync_pool_account()` 更新 `core.admission` 后调 `StoreCore::check`。
 两者是不同账本，没有交叉校验：
 
-- `Rel::Admission` 的 floor 来自 `sync_pool_account`；
+- `StoreCore::Admission` 的 floor 来自 `sync_pool_account`；
 - `sched_policy` 的 reserved 来自 `note_started`；
 - 两者可以在共享前缀、拒绝、队列、turn_end 顺序上漂。
 
@@ -281,9 +281,9 @@ crates/engine/src/running.rs:1695-1723
 每次 `Acquire::Capacity`/`Admit` 读一次 `mem_get_info`（或缓存的低频采样），
 `free − reserve` 低于阈值时只触发 `trim/drain` 或拒新，不假装是池槽不足。
 
-### P1-5 状态腿 row 的 owner 仍是 `System`
+### P1-5 状态快照域 row 的 owner 仍是 `System`
 
-`Rel::leg_accounting()`：
+`StoreCore::kv_block_accounting()`：
 
 ```text
 GDN rows = Owner::System
@@ -295,18 +295,18 @@ snapshots = Owner::Cache
 `DeviceHandle` 的 Turn owner，不看 GDN row。
 
 建议：`StateStore::borrow_row/return_row` 接收 `Owner`（或 turn id），
-报告用 `Turn(t)`；`Rel::open` 的 row 预算与 active reservations 同源。
+报告用 `Turn(t)`；`StoreCore::open` 的 row 预算与 active reservations 同源。
 
 ### P2-1 `store.report()` 的 host/disk 总账是“行求和”，不是账本总数
 
 ```text
-crates/store/src/rel.rs:1133-1171
+crates/store/src/store_core.rs:1133-1171
   tiers = ledger.tiers().report()
-  tiers.rows += leg_accounting().rows
+  tiers.rows += kv_block_accounting().rows
   host_used = Σ rows[Host]
 ```
 
-这修了“腿自报没进总账”的旧问题，但也意味着：
+这修了“账房自报没进总账”的旧问题，但也意味着：
 
 - 如果 `TierLedger` 和腿报告对同一字节各有一行，`host_used` 会双计；
 - 当前 KV/快照宿主不在 `TierLedger`（只在腿里），Index 在 ledger 里，
@@ -314,7 +314,7 @@ crates/store/src/rel.rs:1133-1171
 - `EventBook` 与腿报告的交叉校验没有强制断言。
 
 建议：报告面加 `reconciliation` 段，逐层比较
-`ledger` / `leg` / `state` / `event`，不一致 = 响亮 WARN，不给“看起来平”的数字。
+`ledger` / `kv_blocks` / `state` / `event`，不一致 = 响亮 WARN，不给“看起来平”的数字。
 
 ### P2-2 `pool_cap` 的固定面仍是硬编码常数
 
@@ -399,7 +399,7 @@ pub struct MemComponent {
 5. 断言：`Σfixed + pool_bytes + reserve ≤ card_free`；
 6. `BudgetInputs` 变成 `MemoryPlan::to_budget_inputs()` 的**投影**，
    不再由 `assemble_budget` 用残差反推；
-7. `StatePool::alloc` 与 `Rel::open` 都消费同一个 `MemoryPlan`；
+7. `StatePool::alloc` 与 `StoreCore::open` 都消费同一个 `MemoryPlan`；
    `runtime_floor` 由 `fixed` 中显式项求和，而不是 `live_now − live_loaded − pools`。
 
 验收：
@@ -454,7 +454,7 @@ pub enum ReservationKind {
 - 第三个同尺寸 turn 的准入仍按唯一工作集计算，不因共享前缀误拒；
 - `ensure_for_len` 无 grant ⇒ 编译期/结构化错误。
 
-### 2.3 State leg：走同一张票
+### 2.3 State kv_blocks：走同一张票
 
 把 `StateAcquire::Slot` 改成：
 
@@ -524,8 +524,8 @@ Driver:
 1. `Σ plan.fixed + plan.pool + reserve ≤ card_free_at_boot`
 2. `Σ reservations + pool.free == pool.total`
 3. `reserved + cache + session_held == occupied`
-4. `leg.host + state.host + index.host == store.host_used`
-5. `event.open_total` 与 leg/state 生命周期面一致（允许 known class 映射）
+4. `kv_blocks.host + state.host + index.host == store.host_used`
+5. `event.open_total` 与 kv_blocks/state 生命周期面一致（允许 known class 映射）
 
 ---
 

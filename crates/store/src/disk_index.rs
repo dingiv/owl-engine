@@ -25,7 +25,7 @@
 //!
 //! - **写**:engine 在 turn 收口(`register_chain` 处)按整链写一份(`<tail>.idx`);
 //! - **读**:boot 扫目录 → [`ChainIndex::decode`] → 逐块校验"内容在盘上" →
-//!   截断到**连续前缀** → `Rel::adopt_disk_chains` 重建树(`slot = None`)。
+//!   截断到**连续前缀** → `StoreCore::adopt_disk_chains` 重建树(`slot = None`)。
 //!
 //! 编码/解码是纯数据变换(store);文件读写归 engine(§21)。
 
@@ -37,7 +37,7 @@ pub const INDEX_MAGIC: [u8; 8] = *b"OWLIDX02";
 /// 一条链的索引(重建树所需的最小信息)。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChainIndex {
-    /// 每块 token 数(页宽;与腿几何一致才可用)。
+    /// 每块 token 数(页宽;与块账房几何一致才可用)。
     pub block_tokens: usize,
     /// 整链 token 序列(从根开始;尾部不满一块的部分**不重建**)。
     pub tokens: Vec<u32>,

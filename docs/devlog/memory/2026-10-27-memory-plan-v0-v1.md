@@ -7,7 +7,7 @@
 ## 0. 结论
 
 本轮把 review 的 **P0-1（runtime_floor 恒 0 / 两套预算）**、
-**P0-3（共享前缀双计）**、**P0-2（状态腿绕过三层策略）**、
+**P0-3（共享前缀双计）**、**P0-2（状态快照域绕过三层策略）**、
 **P0-4（Grant/Reservation）** 落成代码：
 
 ```text
@@ -65,7 +65,7 @@ live_now − live_loaded − pools_total
 
 这条残差式在生产路径恒为 0，是 P0-1 的根因。
 
-`Rel::attach_memory_plan()` 会把 plan 投影与 `Rel::open` 的预算入参逐字比较；
+`StoreCore::attach_memory_plan()` 会把 plan 投影与 `StoreCore::open` 的预算入参逐字比较；
 不一致 = `StoreError::Invariant`，不静默采信任何一方。
 
 真机 3080 TP2 boot 证据（本地日志）：
@@ -106,7 +106,7 @@ reserved = |∪ slots| × slot_bytes
 
 门：`budget::tests::shared_prefix_is_counted_once`。
 
-## 4. P0-2：状态腿磁盘可达
+## 4. P0-2：状态快照域磁盘可达
 
 `store_state_slot()` 删除“只搬 host、失败即 drop”的独立旁路，改为：
 
@@ -149,7 +149,7 @@ schedule().await
     → StoreHook::capacity_reserve(...)
     → store Reserves grant
   start_one(turn, grant)
-    → Rel::ensure_for_len(grant, table, target)
+    → StoreCore::ensure_for_len(grant, table, target)
   ActiveTurn.grant
   complete/abandon/Release
     → release_turn_grants(turn)
@@ -161,8 +161,8 @@ schedule().await
 门：
 
 - `store::reservations::tests::*`（额度、回滚、超卖双面、幂等）；
-- `store::rel::tests::ensure_for_len_consumes_grant_and_release_returns_it`
-- `store::rel::tests::ensure_for_len_refunds_grant_on_pool_exhaustion`
+- `store::store_core::tests::ensure_for_len_consumes_grant_and_release_returns_it`
+- `store::store_core::tests::ensure_for_len_refunds_grant_on_pool_exhaustion`
 - `engine::tests::store_admission_gate::admission_issues_and_releases_grant`
 
 ## 4.2 P1-2：活跃快照保护面
@@ -237,11 +237,11 @@ free <  low  ⇒ 目标 = high − free（cap 见调用点）
 - **`runtime.idle_compact` 缺省 false**：空转只做池缓存回收，不再每 16 拍
   固定预搬；显式 true 才按同一套低/高水位 compact（上限 16 槽）。
 - **HostPressure**：宿主 KV/快照腿低于**独立低水位**（
-  `host_pressure_low_pct=12`，按该腿总槽）且对应盘腿有位时，先发
+  `host_pressure_low_pct=12`，按该账域总槽）且对应盘腿有位时，先发
   `Maintain::HostPressure { kv_slots, snap_slots }`；目标补到**独立高水位**
   `host_pressure_high_pct=25`（不是只补回 low），形成滞回。
   单次目标 = `high − free`；`plan_capacity` 只出 `Sink::Disk`，跳过 GPU→Host。
-- **每请求分腿配额**（2026-10-27 裁决）：
+- **每请求分域配额**（2026-10-27 裁决）：
   `host_pressure_request_slots=16`（KV 宿主块/请求）+
   `host_pressure_request_snaps=1`（快照/请求）。
   8 并发最坏 = `8×16` KV 槽 + `8×1` 快照；不做 turn 累计账/全局窗口。
@@ -249,7 +249,7 @@ free <  low  ⇒ 目标 = high − free（cap 见调用点）
   长链超过目标时只搬前缀（盘上仍是连续可重建前缀），不再整链越过 high。
 - 空转 compact 的 HostPressure 有 `host_pressure_interval_ms=1000` 最小间隔；
   `PoolExhausted` 的应急收缩不节流（并会把节流时间戳刷新）。
-- `Need` 增加 `host_kv_slots` / `host_snap_slots`（HostPressure 分腿），
+- `Need` 增加 `host_kv_slots` / `host_snap_slots`（HostPressure 分域），
   `Need::host(kv, snap)` 是唯一构造；普通 `Need::kv` 两字段为 0。
 - `/debug/vram` 的压力日志带 `pool/host/disk/driver` 一行诊断。
 
@@ -259,13 +259,13 @@ free <  low  ⇒ 目标 = high − free（cap 见调用点）
 - `running::pressure_tests::small_pool_and_bad_percentages_are_clamped`
 - `running::pressure_tests::driver_headroom_is_part_of_the_signal`
 - `running::pressure_tests::host_pressure_uses_independent_low_watermark_and_disk_room`
-  （low 触发 / high 目标 / 每腿独立）
+  （low 触发 / high 目标 / 每个账域独立）
 - `running::pressure_tests::request_quota_clamps_kv_and_snapshot_independently`
 - `housekeeping::tests::host_pressure_interval_gates_idle_compaction`
-- `store::rel::tests::host_pressure_skips_gpu_to_host_and_emits_disk_only`
-- `store::rel::tests::host_pressure_spills_only_the_prefix_needed_to_meet_quota`
-- `store::rel::tests::host_pressure_limits_snapshot_tickets_independently`
-- `store::rel::tests::host_pressure_keeps_kv_and_snapshot_goals_independent`
+- `store::store_core::tests::host_pressure_skips_gpu_to_host_and_emits_disk_only`
+- `store::store_core::tests::host_pressure_spills_only_the_prefix_needed_to_meet_quota`
+- `store::store_core::tests::host_pressure_limits_snapshot_tickets_independently`
+- `store::store_core::tests::host_pressure_keeps_kv_and_snapshot_goals_independent`
 - `config::auto_pool_tests::idle_and_pressure_defaults_are_conservative`
 
 ## 4.4 P2-2：GraphSlab 捕获后实测回填
@@ -309,7 +309,7 @@ graph_slab_bytes = max(rank0.graphs.slab_bytes(), rank1.graphs.slab_bytes())
 - `return_row(...)`：还行时清归属（重复归还仍拒）；
 - `row_owner` / `row_owners()`：报告面读取。
 
-`Rel::leg_accounting()` 不再把行统一记 `System`，而是按 `row_owners` 分组：
+`StoreCore::kv_block_accounting()` 不再把行统一记 `System`，而是按 `row_owners` 分组：
 
 ```text
 Turn(t) + AssetKind::Row + n × row_bytes
@@ -321,7 +321,7 @@ Turn(t) + AssetKind::Row + n × row_bytes
 门：
 
 - `engine::tests::gdn_row_is_owned_by_the_active_turn`
-- `store::rel::tests::report_surfaces_both_legs_and_faces`（行 owner 断言）
+- `store::store_core::tests::report_surfaces_both_domains_and_faces`（行 owner 断言）
 
 ## 4.6 Load / Row / Snap / Temp Grant
 
@@ -338,7 +338,7 @@ Turn(t) + AssetKind::Row + n × row_bytes
 关键纪律：
 
 ```text
-Rel::reserved_slots() = reserved_slots_of(ActiveFloor)
+StoreCore::reserved_slots() = reserved_slots_of(ActiveFloor)
 ```
 
 Row/Snap/Load/Temp **不污染** `sched_policy::StoreFacts.reserved_pages`。
@@ -348,7 +348,7 @@ faces.grants` 输出。
 门：
 
 - `store::reservations::tests::kinds_are_accounted_separately`
-- `store::rel::tests::grant_ledger_keeps_kinds_separate`
+- `store::store_core::tests::grant_ledger_keeps_kinds_separate`
 - `engine::tests::gdn_row_is_owned_by_the_active_turn`（Row Grant 同报）
 
 ## 5. 观测面
@@ -409,7 +409,7 @@ cargo check -p server                          PASS
 crates/store/src/plan.rs            新增 MemoryPlan
 crates/store/src/lib.rs             导出
 crates/store/src/budget.rs          BudgetInputs 投影来源;共享块并集
-crates/store/src/rel.rs             attach_memory_plan / StoreReport.plan
+crates/store/src/store_core.rs             attach_memory_plan / StoreReport.plan
 crates/engine/src/engine.rs         build_memory_plan;assemble_budget 投影
 crates/engine/src/mem/state.rs          memory_components / 分项快照访问器
 crates/engine/src/running.rs        snap_guard / PressureSignals / PressurePolicy / state slot
@@ -418,6 +418,6 @@ crates/engine/src/serve/turn.rs           ActiveTurn.last_snap
 crates/engine/src/sched/scheduler.rs      turn 起初始化 last_snap
 crates/shared/src/config/mod.rs     runtime.idle_compact / pressure_low_pct / pressure_high_pct
 profiles/full.toml                  三个新键的缺省与注释
-crates/engine/src/tests.rs          状态腿 disk spill 门
+crates/engine/src/tests.rs          状态快照域 disk spill 门
 apps/server/src/debug.rs            /debug/vram.plan
 ```

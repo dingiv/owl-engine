@@ -1050,7 +1050,7 @@ pub struct StoreGdnCfg {
     /// **每会话持久快照上限**（Tail + History；0 = 不限 = 旧行为）。
     ///
     /// **不是 LRU 的重复**：全局 LRU 只排序“谁先被逐”，一条活跃长会话仍可
-    /// 吃满 `snap_device_slots` 设备槽与整条宿主腿；本键是单会话资产护栏。只数
+    /// 吃满 `snap_device_slots` 设备槽与整条宿主层；本键是单会话资产护栏。只数
     /// **非 Transient** 条目（设备 + 宿主 + 盘都算）；`Transient` 是
     /// decode/spec rollback 的页边界快照，设备槽内自限、逐出零成本，不计入。
     /// 超限时先删 History，History 空后才动 Tail。
@@ -1101,7 +1101,7 @@ impl Default for StoreGdnCfg {
 
 /// **存储面**（`[store]`；2026-11-16 由 `[store]` 改名并嵌套 kv/gdn 子域）。
 ///
-/// 分层：`[store]` 顶层放**宿主/磁盘腿与显存治理**（用户裁决：host/disk 平铺），
+/// 分层：`[store]` 顶层放**宿主/磁盘层与显存治理**（用户裁决：host/disk 平铺），
 /// `[store.kv]` 放主 KV 池 dtype，`[store.gdn]` 放 GDN 行几何 + 状态快照策略。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -1110,15 +1110,15 @@ pub struct StoreCfg {
     pub prefix_cache: bool,
     /// **宿主总池**(MiB;0 = 关层)。KV 块与 GDN 快照**共享**这一层。
     ///
-    /// 2026-11-18 用户裁决：不再用 `snap_host_mb` 预切状态腿分片 ——
-    /// 总池按实际需求由两腿竞争，store 的 `plan_*` / `Rel` 统一出序。
+    /// 2026-11-18 用户裁决：不再用 `snap_host_mb` 预切状态快照域分片 ——
+    /// 总池按实际需求由两个账域竞争，store 的 `plan_*` / `StoreCore` 统一出序。
     pub ram_pool_size: usize,
     /// **磁盘总池**(MiB;0 = 关层;S6)。KV 与快照共享这一层，宿主装不下时的
     /// 第二落点(内容不丢)。
     ///
     /// 目录由 `disk_pool_dir` 指定;进程重启后**扫目录回填账**(内容惰性读回)。
     pub disk_pool_size: usize,
-    /// **磁盘内容目录**(空 = 关层;两腿子目录 `kv/` 与 `snap/` 自动分)。
+    /// **磁盘内容目录**(空 = 关层;两个账域子目录 `kv/` 与 `snap/` 自动分)。
     ///
     /// 目录必须**独占**(同一目录给两个引擎用会互相扫到对方的块);
     /// 不存在时 boot 自动创建。
@@ -1350,7 +1350,7 @@ fn default_adapt_swaps_total() -> usize {
     96
 }
 
-/// `[store.moe] cpu_math`：CPU 腿的数值路径。
+/// `[store.moe] cpu_math`：CPU 账域的数值路径。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MoeCpuMath {
@@ -5807,7 +5807,7 @@ mod pipeline_cfg_tests {
         c.vision.enabled = false;
 
         c.store.ram_pool_size = 64;
-        assert!(c.validate().is_err(), "宿主腿必须拒");
+        assert!(c.validate().is_err(), "宿主层必须拒");
         c.store.ram_pool_size = 0;
 
         c.store.disk_pool_size = 64;

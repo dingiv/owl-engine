@@ -1,7 +1,7 @@
 //! 盘层子结构（`DiskStore`）。
 //!
 //! 所有权：KV 盘层 + 快照盘层。两者共享同一份磁盘预算，但各自的
-//! `DiskTier` 账独立；`Rel` 只做跨腿编排。
+//! `DiskTier` 账独立；`StoreCore` 只做跨账域编排。
 
 use super::DiskAttach;
 use crate::disk::{AdoptReport, DiskEvictPlanOf, DiskTier, FillPlanOf, SpillPlanOf};
@@ -9,7 +9,7 @@ use crate::error::{StoreError, StoreResult};
 use crate::id::{ChainHash, SnapKey};
 use crate::shared_budget::SharedTierBudget;
 
-/// KV / 快照两腿的盘层账房。
+/// KV / 快照两个账域的盘层账房。
 pub struct DiskStore {
     /// KV 盘层（`None` = 未接线）。
     pub(crate) kv: Option<DiskTier<ChainHash>>,
@@ -17,13 +17,13 @@ pub struct DiskStore {
     pub(crate) snap: Option<DiskTier<SnapKey>>,
     /// **已出账、待 engine 删除**的盘文件（store 不做 I/O；engine 安全点取走）。
     ///
-    /// 入队时机 = `Rel::settle_disk_orphans`（树条目已离树、盘上还有副本）
+    /// 入队时机 = `StoreCore::settle_disk_orphans`（树条目已离树、盘上还有副本）
     /// 与盘层逐出。出队 = engine 的 `PendingUnlinks::enqueue`。
     unlinks: Vec<std::path::PathBuf>,
 }
 
 impl DiskStore {
-    /// 空账（盘层由 `Rel::attach_disk` 注入）。
+    /// 空账（盘层由 `StoreCore::attach_disk` 注入）。
     pub(crate) fn new() -> Self {
         Self {
             kv: None,
@@ -39,7 +39,8 @@ impl DiskStore {
     }
 
     /// 取走待删文件（engine 转交给 `PendingUnlinks`）。
-    pub(crate) fn take_unlinks(&mut self) -> Vec<std::path::PathBuf> {
+    /// 取走待删盘文件。
+    pub fn take_unlinks(&mut self) -> Vec<std::path::PathBuf> {
         std::mem::take(&mut self.unlinks)
     }
 
@@ -183,15 +184,23 @@ impl DiskStore {
     pub fn snap_disk_plan_fill(&self, key: SnapKey) -> StoreResult<FillPlanOf<SnapKey>> {
         self.snap
             .as_ref()
-            .ok_or_else(|| StoreError::Invariant("状态腿盘层未接线".into()))?
+            .ok_or_else(|| StoreError::Invariant("状态快照域盘层未接线".into()))?
             .plan_fill(key)
+    }
+
+    /// 快照溢写记账。
+    pub fn snap_disk_commit_spill(&mut self, plan: &SpillPlanOf<SnapKey>) -> StoreResult<()> {
+        self.snap
+            .as_mut()
+            .ok_or_else(|| StoreError::Invariant("状态快照域盘层未接线".into()))?
+            .commit_spill(plan)
     }
 
     /// 快照盘读记账。
     pub fn snap_disk_commit_fill(&mut self, key: SnapKey) -> StoreResult<()> {
         self.snap
             .as_mut()
-            .ok_or_else(|| StoreError::Invariant("状态腿盘层未接线".into()))?
+            .ok_or_else(|| StoreError::Invariant("状态快照域盘层未接线".into()))?
             .commit_fill(key)
     }
 
@@ -211,7 +220,7 @@ impl DiskStore {
     pub fn snap_disk_touch(&mut self, key: SnapKey) -> StoreResult<()> {
         self.snap
             .as_mut()
-            .ok_or_else(|| StoreError::Invariant("状态腿盘层未接线".into()))?
+            .ok_or_else(|| StoreError::Invariant("状态快照域盘层未接线".into()))?
             .touch(key)
     }
 
@@ -256,7 +265,7 @@ impl DiskStore {
         self.kv.as_ref().map(|d| d.used_bytes()).unwrap_or(0)
     }
 
-    /// 接线两腿盘层（共享总预算；目录已由调用方算好）。
+    /// 接线两个账域盘层（共享总预算；目录已由调用方算好）。
     pub(crate) fn attach(
         &mut self,
         total_bytes: usize,

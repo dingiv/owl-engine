@@ -11,18 +11,7 @@ pub struct Ingress {
     pub(crate) turns: TurnLedger,
 }
 
-#[allow(dead_code)] // 字段私有化迁移期的受控访问器（下一步由 exec/sched 消费）
 impl Ingress {
-    /// crate 内受控读（外部只用本户公开方法）。
-    pub(crate) fn turns(&self) -> &TurnLedger {
-        &self.turns
-    }
-
-    /// crate 内受控写。
-    pub(crate) fn turns_mut(&mut self) -> &mut TurnLedger {
-        &mut self.turns
-    }
-
     pub(crate) fn new() -> Self {
         Self {
             turns: TurnLedger::new(),
@@ -346,7 +335,7 @@ impl Ingress {
         }
         memory
             .bank
-            .sessions_iter()
+            .iter_sessions()
             .filter(|s| !busy.contains(&s.id) && !s.tokens.is_empty())
             .filter_map(|s| memory.bank.session_persistent_snap_at(s.id).map(|(_, k)| k))
             .take(cap)
@@ -356,7 +345,12 @@ impl Ingress {
 
 impl Ingress {
     /// 收集 turn 账的**事实**（布局键/锚点）；不枚举保护 block。
-    fn protect_turn_facts(&self) -> (Vec<owl_store::ProtectTurnFact>, Vec<owl_store::ProtectTurnFact>) {
+    fn protect_turn_facts(
+        &self,
+    ) -> (
+        Vec<owl_store::ProtectTurnFact>,
+        Vec<owl_store::ProtectTurnFact>,
+    ) {
         let active = self
             .turns
             .active
@@ -382,50 +376,29 @@ impl Ingress {
         (active, queued)
     }
 
-    /// 组装 `ProtectInput` 的事实部分；保护名单本身由 store 算。
-    fn protect_input<'a>(
-        &'a self,
-        page: usize,
-        prefix_cache: bool,
-        turn: Option<u64>,
-        tags: Option<&'a [owl_store::BlockTag]>,
-        need_why: Option<owl_store::NeedWhy>,
-    ) -> owl_store::ProtectInput<'a> {
-        let (active, queued) = self.protect_turn_facts();
-        let mut input = owl_store::ProtectInput {
-            page,
-            prefix_cache,
-            active,
-            queued,
-            queued_prompt: None,
-            extra_chains: Vec::new(),
-            extra_snaps: Vec::new(),
-            latest_snaps: false,
-            idle_snap_capacity: 0,
-            need_why,
-        };
-        if prefix_cache && page > 0 {
-            if let (Some(turn), Some(tags)) = (turn, tags) {
-                if let Some(t) = self.turns.queue.iter().find(|t| t.id == turn) {
-                    if !t.prompt_ids.is_empty() {
-                        let deletion_first_a =
-                            t.deletion.as_ref().and_then(|d| d.first()).map(|f| f.a);
-                        input.queued_prompt = Some(owl_store::ProtectPromptFact {
-                            session: t.session_id,
-                            prompt_ids: &t.prompt_ids,
-                            tags,
-                            positions_gap: t.positions_gap,
-                            deletion_first_a,
-                        });
-                    }
-                }
-            }
+    /// 当前排队 turn 的前缀匹配事实（只报原始 prompt/位置/图像账；
+    /// 块指纹与保护名单由 store 算）。
+    pub(crate) fn queued_prompt_fact(&self, turn: u64) -> Option<owl_store::ProtectPromptFact<'_>> {
+        let t = self.turns.queue.iter().find(|t| t.id == turn)?;
+        if t.prompt_ids.is_empty() {
+            return None;
         }
-        input
+        Some(owl_store::ProtectPromptFact {
+            session: t.session_id,
+            prompt_ids: &t.prompt_ids,
+            img_spans: &t.img_spans,
+            positions: &t.positions,
+            positions_gap: t.positions_gap,
+            deletion_first_a: t.deletion.as_ref().and_then(|d| d.first()).map(|f| f.a),
+        })
     }
 
     /// **准入/保洁的请求作用域保护面**：engine 只报事实，保护 block/snapshot
-    /// 名单由 store 的 `plan_protect` 决定。
+    /// 名单由 store 的准入保护钩子决定。
+    ///
+    /// 生产路径已改走 `Store::plan_admission_for_request`（保护面 + 准入
+    /// dry-run 同源一次算完）；本方法保留给引擎内测试直接验证保护面。
+    #[cfg(test)]
     pub(crate) fn admission_protect(
         &self,
         bank: &mut owl_store::Store,
@@ -433,26 +406,9 @@ impl Ingress {
         prefix_cache: bool,
         turn: u64,
     ) -> Result<owl_store::Protected> {
-        let tags = if prefix_cache && page > 0 {
-            self.turns
-                .queue
-                .iter()
-                .find(|t| t.id == turn)
-                .filter(|t| !t.prompt_ids.is_empty())
-                .map(|t| {
-                    crate::img_evict::block_tags_pos(
-                        t.prompt_ids.len(),
-                        page,
-                        &t.img_spans,
-                        &t.positions,
-                    )
-                })
-        } else {
-            None
-        };
-        let tag_slice = tags.as_deref();
-        let input = self.protect_input(page, prefix_cache, Some(turn), tag_slice, None);
-        Ok(bank.plan_protect(&input)?)
+        let (active, queued) = self.protect_turn_facts();
+        let queued_prompt = self.queued_prompt_fact(turn);
+        Ok(bank.protect_admission(page, prefix_cache, &active, &queued, queued_prompt)?)
     }
 
     /// **保洁面保护**（pool_housekeeping）：store 算保护名单，并自行追加
@@ -467,30 +423,18 @@ impl Ingress {
         extra_snaps: &[owl_store::SnapKey],
         snap_capacity: usize,
     ) -> Result<owl_store::Protected> {
-        let use_prefix = need_why != owl_store::NeedWhy::Idle;
-        let tags = if use_prefix && prefix_cache && page > 0 {
-            turn.and_then(|id| self.turns.queue.iter().find(|t| t.id == id))
-                .filter(|t| !t.prompt_ids.is_empty())
-                .map(|t| {
-                    crate::img_evict::block_tags_pos(
-                        t.prompt_ids.len(),
-                        page,
-                        &t.img_spans,
-                        &t.positions,
-                    )
-                })
-        } else {
-            None
-        };
-        let tag_slice = tags.as_deref();
-        let input = self.protect_input(
+        let (active, queued) = self.protect_turn_facts();
+        let queued_prompt = turn.and_then(|id| self.queued_prompt_fact(id));
+        Ok(bank.protect_housekeeping(
             page,
             prefix_cache,
-            if use_prefix { turn } else { None },
-            tag_slice,
-            Some(need_why),
-        );
-        Ok(bank.plan_housekeeping_protect(input, extra_snaps, snap_capacity)?)
+            &active,
+            &queued,
+            queued_prompt,
+            need_why,
+            extra_snaps,
+            snap_capacity,
+        )?)
     }
 
     /// **只保护当前 busy 会话事实 + 显式额外链/快照**（turn 启动/回灌面）。
@@ -501,25 +445,16 @@ impl Ingress {
         extra_snaps: &[owl_store::SnapKey],
     ) -> Result<owl_store::Protected> {
         let (active, queued) = self.protect_turn_facts();
-        let input = owl_store::ProtectInput {
-            page: 0,
-            prefix_cache: false,
-            active,
-            queued,
-            queued_prompt: None,
-            extra_chains: extra_chains.to_vec(),
-            extra_snaps: extra_snaps.to_vec(),
-            latest_snaps: false,
-            idle_snap_capacity: 0,
-            need_why: None,
-        };
-        Ok(bank.plan_protect(&input)?)
+        Ok(bank.protect_busy(&active, &queued, extra_chains, extra_snaps)?)
     }
 
     /// 给 store 提供 turn 事实（用于 `protected_snaps_for_drop`）。
     pub(crate) fn protect_turn_facts_for_store(
         &self,
-    ) -> (Vec<owl_store::ProtectTurnFact>, Vec<owl_store::ProtectTurnFact>) {
+    ) -> (
+        Vec<owl_store::ProtectTurnFact>,
+        Vec<owl_store::ProtectTurnFact>,
+    ) {
         self.protect_turn_facts()
     }
 }
@@ -607,7 +542,7 @@ impl Ingress {
     pub(crate) fn decide_slots(
         &mut self,
         limits: &crate::sched_policy::Limits,
-        store: &crate::sched_policy::StoreFacts,
+        store: &owl_store::StoreFacts,
         head: &crate::sched_policy::TurnFacts,
         now_ms: u64,
     ) -> crate::sched_policy::Verdict {
@@ -746,7 +681,7 @@ impl Ingress {
     pub(crate) fn admission_capacity(
         &self,
         limits: &crate::sched_policy::Limits,
-        store: &crate::sched_policy::StoreFacts,
+        store: &owl_store::StoreFacts,
         facts: &crate::sched_policy::TurnFacts,
     ) -> crate::sched_policy::Capacity {
         self.turns.admission.capacity(limits, store, &[], facts)

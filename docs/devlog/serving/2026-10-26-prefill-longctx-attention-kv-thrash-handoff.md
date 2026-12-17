@@ -205,8 +205,8 @@ if self.turns.active.is_empty() {
     if let Some(t) = self.turns.queue.front() {
         let (sid, plen) = (t.session_id, t.prompt_ids.len());
         let dev = {
-            let (hit, recall) = self.bank.rel.match_prefix(&t.prompt_ids)?;
-            Self::reuse_face(&self.bank.rel, &hit, &recall, plen, page).1
+            let (hit, recall) = self.bank.core.match_prefix(&t.prompt_ids)?;
+            Self::reuse_face(&self.bank.core, &hit, &recall, plen, page).1
         };
         let have = session.block_table.len();
         return Need::kv(slots_for(plen) - dev - have, NeedWhy::Admit);

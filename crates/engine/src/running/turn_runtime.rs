@@ -673,24 +673,24 @@ impl<D: owl_iface::contract::DeviceClient> crate::running::Engine<D> {
         for (layer, l) in rt.layers.iter().enumerate() {
             let stat = &l.state.stat;
             // 事件环里 kind 的字面值 → 审计账的种类；未知值保留原字（账里计异常）。
-            let evict_ring: Vec<owl_store::moe_audit::MoeMove> = stat
+            let evict_ring: Vec<owl_store::MoeMove> = stat
                 .evict_records()
                 .into_iter()
-                .map(|r| owl_store::moe_audit::MoeMove {
+                .map(|r| owl_store::MoeMove {
                     step: r.step,
                     in_expert: r.in_expert,
                     out_expert: r.out_expert,
                     out_lastuse: r.out_lastuse,
                     kind: match r.kind {
-                        MoeEvictKind::FreeSlot => owl_store::moe_audit::MoeMoveKind::FreeSlot,
-                        MoeEvictKind::Lru => owl_store::moe_audit::MoeMoveKind::Lru,
-                        MoeEvictKind::Wave => owl_store::moe_audit::MoeMoveKind::Wave,
-                        MoeEvictKind::Unknown(w) => owl_store::moe_audit::MoeMoveKind::Unknown(w),
+                        MoeEvictKind::FreeSlot => owl_store::MoeMoveKind::FreeSlot,
+                        MoeEvictKind::Lru => owl_store::MoeMoveKind::Lru,
+                        MoeEvictKind::Wave => owl_store::MoeMoveKind::Wave,
+                        MoeEvictKind::Unknown(w) => owl_store::MoeMoveKind::Unknown(w),
                     },
                 })
                 .collect();
             self.memory.bank.moe_audit_record(
-                owl_store::moe_audit::MoeAuditSample {
+                owl_store::MoeAuditSample {
                     turn,
                     step: 0,
                     layer,

@@ -22,20 +22,20 @@ pub enum QueuePolicy {
 /// 软保护权重：只影响排序，不在候选生成处硬过滤。
 pub const PROTECT_WEIGHT: u16 = 800;
 
-/// 驱逐候选(两腿共用;`protect_weight` 是软权重，不再硬过滤)。
+/// 驱逐候选(两个账域共用;`protect_weight` 是软权重，不再硬过滤)。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EvictCandidate {
-    /// 腿:attention 块链 或 GDN 快照。
-    pub leg: Leg,
+    /// 资源域：attention 块链 或 GDN 快照。
+    pub domain: ResourceDomain,
     /// 所在层(驱逐是"下沉"或"释放";GPU → host → 盘)。
     pub tier: Tier,
     /// 字节数。
     pub bytes: usize,
     /// 最近使用序号(策略输入;越小越老)。
     pub last_use: u64,
-    /// 块链身份(KV 腿;**内容身份,不是物理槽号** —— 见 `id.rs` 身份律)。
+    /// 块链身份(KV 块账房;**内容身份,不是物理槽号** —— 见 `id.rs` 身份律)。
     pub chain: Option<ChainHash>,
-    /// 快照键(状态腿)。
+    /// 快照键(状态快照域)。
     pub snap: Option<SnapKey>,
     /// **会话归属**(0 = 无归属;2026-10-19 会话感知淘汰)。
     ///
@@ -60,9 +60,9 @@ pub struct EvictCandidate {
 /// 所以不能用 0 当"无主")。
 pub const NO_SESSION: u64 = u64::MAX;
 
-/// 两条腿(独立管理 —— 裁决②;候选合并由关系层做)。
+/// 两个账域(独立管理 —— 裁决②;候选合并由StoreCore 组合核心做)。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Leg {
+pub enum ResourceDomain {
     /// attention 块链。
     Kv,
     /// GDN 状态快照。
@@ -97,7 +97,7 @@ impl EvictPolicy for LruPolicy {
     fn order(&self, candidates: &mut [EvictCandidate]) -> StoreResult<()> {
         // 软保护是第一键：普通缓存先走，高保护权重排后面；
         // 同权重内仍是 LRU。
-        candidates.sort_by_key(|c| (c.protect_weight, c.last_use, c.leg, c.tier));
+        candidates.sort_by_key(|c| (c.protect_weight, c.last_use, c.domain, c.tier));
         Ok(())
     }
 
@@ -136,7 +136,7 @@ impl EvictPolicyKind {
 ///   ⇒ 本策略决定的是"谁的设备副本先让位",不是"谁的死活";
 /// - **懒衰减**:不逐步扫全表,而按 `KS_last·λ^(now−t_last)` 惰性折算 ⇒ 每操作 O(1),
 ///   排序时按需折算(精确等价于逐步衰减,只差浮点结合序);
-/// - 退化:`chain = None` 的候选(状态腿快照)按 `last_use` 排 —— 本策略只管 KV 腿。
+/// - 退化:`chain = None` 的候选(状态快照域快照)按 `last_use` 排 —— 本策略只管 KV 块账房。
 #[derive(Debug)]
 pub struct LrfuPolicy {
     /// 衰减因子 λ ∈ (0,1);越大越看**累积频率**,越小越看**近期**。
@@ -239,7 +239,7 @@ impl EvictPolicy for LrfuPolicy {
             a.protect_weight
                 .cmp(&b.protect_weight)
                 .then(ka.partial_cmp(&kb).unwrap_or(std::cmp::Ordering::Equal))
-                .then((a.last_use, a.leg, a.tier).cmp(&(b.last_use, b.leg, b.tier)))
+                .then((a.last_use, a.domain, a.tier).cmp(&(b.last_use, b.domain, b.tier)))
         });
         let sorted: Vec<EvictCandidate> = idx.iter().map(|&i| candidates[i].clone()).collect();
         candidates.clone_from_slice(&sorted);
@@ -275,9 +275,9 @@ impl AdmissionPolicy {
 mod tests {
     use super::*;
 
-    fn c(last_use: u64, bytes: usize, leg: Leg) -> EvictCandidate {
+    fn c(last_use: u64, bytes: usize, domain: ResourceDomain) -> EvictCandidate {
         EvictCandidate {
-            leg,
+            domain,
             tier: Tier::Gpu,
             bytes,
             last_use,
@@ -292,7 +292,7 @@ mod tests {
     #[test]
     fn lru_orders_oldest_first() {
         let p = LruPolicy;
-        let mut v = vec![c(30, 1, Leg::Kv), c(10, 1, Leg::State), c(20, 1, Leg::Kv)];
+        let mut v = vec![c(30, 1, ResourceDomain::Kv), c(10, 1, ResourceDomain::State), c(20, 1, ResourceDomain::Kv)];
         p.order(&mut v).expect("出序");
         assert_eq!(
             v.iter().map(|x| x.last_use).collect::<Vec<_>>(),
@@ -303,7 +303,7 @@ mod tests {
 
     fn cand(chain: u64, last_use: u64) -> EvictCandidate {
         EvictCandidate {
-            leg: Leg::Kv,
+            domain: ResourceDomain::Kv,
             tier: Tier::Gpu,
             bytes: 1024,
             last_use,
@@ -369,13 +369,13 @@ mod tests {
         );
     }
 
-    /// 状态腿候选(无 chain)退化按 `last_use`;λ 越界取缺省且不 panic;
-    /// `Rel` 门面能装配/转发。
+    /// 状态快照域候选(无 chain)退化按 `last_use`;λ 越界取缺省且不 panic;
+    /// `StoreCore` 组合核心能直接装配/驱动。
     #[test]
-    fn policy_fallbacks_and_rel_facade() {
+    fn policy_fallbacks_and_store_core_api() {
         let p = LrfuPolicy::new(1.5); // 越界 ⇒ 缺省 0.9
         assert_eq!(p.name(), "lrfu(attention)");
-        let mut v = vec![c(9, 1, Leg::State), c(2, 1, Leg::State)];
+        let mut v = vec![c(9, 1, ResourceDomain::State), c(2, 1, ResourceDomain::State)];
         p.order(&mut v).expect("出序");
         assert_eq!(v[0].last_use, 2, "无 chain ⇒ 按 last_use(与 LRU 同兜底)");
         // 缺省面:LRU 不覆写 `note_recall`(编译期证明旧策略行为逐字不变)

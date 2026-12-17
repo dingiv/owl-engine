@@ -18,7 +18,7 @@
 //! - `Maintain::{Idle,Pressure,HostPressure}`：空转、池压力与宿主压力整理；
 //! - **Phase 2**：`ensure_for_len` 改为纯分配；生成相位的 `Acquire(Grow)`
 //!   按 `step_need::generation_target` 覆盖 verify + 轮末 propose
-//!   （DFlash2 `pos+2d+2` / MTP `pos+2d`）。MTP 腿 cache=Off/无宿主，
+//!   （DFlash2 `pos+2d+2` / MTP `pos+2d`）。MTP 块账房 cache=Off/无宿主，
 //!   本来就不产生同步驱逐。
 //! - **Phase 4**：`FixedAfter` 补 spec/replay 快照；删除 pump N6，
 //!   `Maintain::Pressure` 只在 `PoolExhausted` 后按池自由槽收缩；
@@ -33,7 +33,7 @@
 //! （`Admit` / `Grow`），不另设一个可能和 `Need` 漂移的冗余枚举。
 //!
 //! **P0-4（2026-11-18 收口）**：Grant 不再由 `Capacity` 钩子发放；
-//! 准入走 `Rel::plan_admission → commit_admission`，增长复用 `ActiveTurn.grant`。
+//! 准入走 `StoreCore::plan_admission → commit_admission`，增长复用 `ActiveTurn.grant`。
 //! `Capacity` 只做保洁/腾位，不碰票。
 
 use owl_store::{Applied, ChainHash, Need, Protected, SnapKey};
@@ -48,7 +48,6 @@ pub(crate) enum StoreHook {
     /// 后场：空转/压力下的分层维护，给的是目标量而不是缺口。
     Maintain(Maintain),
     /// **会话召回唯一入口**：同一 session 的 KV 链 + GDN 快照一起回灌。
-    #[allow(dead_code)] // 生产调用点迁移中；先钉死唯一入口
     Recall(RecallRequest),
 }
 
@@ -63,18 +62,19 @@ pub(crate) enum Acquire {
         /// 与准入 dry-run 同一份保护面（`None` = 执行臂按队列头重算）。
         protect: Option<Protected>,
     },
-    /// 状态腿：选槽或就位。
+    /// 状态快照域：选槽或就位。
     State(StateAcquire),
 }
 
-/// 状态腿前场请求。
+/// 状态快照域前场请求。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StateAcquire {
     /// 为一次拍摄/回灌选设备槽（必要时下沉/丢弃最冷快照）。
-    #[allow(dead_code)] // 预留：快照准入的统一选槽入口
     Slot {
         /// 快照内容身份。
         key: SnapKey,
+        /// 是否允许替换当前 turn 的旧 last_snap（仅 capture 路径为 true）。
+        allow_supersede: bool,
     },
 }
 
@@ -130,14 +130,14 @@ pub(crate) enum ReleaseKind {
 /// 后场维护钩子。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Maintain {
-    /// 空转整理（冷面下沉/清池）；状态腿目标由钩子按宿主余位补。
+    /// 空转整理（冷面下沉/清池）；状态快照域目标由钩子按宿主余位补。
     Idle(usize),
     /// 紧急池压力（`PoolExhausted` 后的收缩）；`slots` 是目标腾出量，
-    /// `snap_bytes` 显式给出（0 = 不动状态腿）。
+    /// `snap_bytes` 显式给出（0 = 不动状态快照域）。
     Pressure {
         /// 目标腾出的 KV 槽数（不是缺口）。
         slots: usize,
-        /// 目标腾出的状态腿设备字节。
+        /// 目标腾出的状态快照域设备字节。
         snap_bytes: usize,
     },
     /// **宿主压力**：只把宿主冷面挪到磁盘；不产生 GPU→Host 票。
@@ -176,7 +176,6 @@ impl StoreHook {
         })
     }
 
-    #[allow(dead_code)] // 生产调用点迁移中
     pub(crate) fn recall_session(
         session: u64,
         turn: u64,
@@ -191,9 +190,11 @@ impl StoreHook {
         })
     }
 
-    #[allow(dead_code)] // 与 StateAcquire::Slot 配套的预留入口
-    pub(crate) fn state_slot(key: SnapKey) -> Self {
-        Self::Acquire(Acquire::State(StateAcquire::Slot { key }))
+    pub(crate) fn state_slot(key: SnapKey, allow_supersede: bool) -> Self {
+        Self::Acquire(Acquire::State(StateAcquire::Slot {
+            key,
+            allow_supersede,
+        }))
     }
 
     pub(crate) fn turn_end(turn: u64, session: u64, gdn_slot: usize) -> Self {
@@ -278,7 +279,10 @@ mod label_tests {
             "acquire.grow"
         );
         let key = SnapKey::at_boundary(ChainHash::new(0xA1));
-        assert_eq!(StoreHook::state_slot(key).label(), "acquire.state.slot");
+        assert_eq!(
+            StoreHook::state_slot(key, true).label(),
+            "acquire.state.slot"
+        );
         assert_eq!(
             StoreHook::recall_session(1, 2, None, vec![]).label(),
             "session.recall"

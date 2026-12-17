@@ -5,7 +5,7 @@
 //! paged/x/dims)。职责 = 分配([`StatePool::alloc`])+ 叶子句柄发放
 //! (kv_caches/gdn_caches/bt_leaf)+ 状态治理(reset_gdn/capture_snap/
 //! restore_snap/write_bt)。块账房(host 侧记账)不在此 —— 那是
-//! `owl_store` 的块腿(槽池 + 内容身份前缀树);本池只管设备缓冲与池内快照 LRU。
+//! `owl_store` 的KV 块账房(槽池 + 内容身份前缀树);本池只管设备缓冲与池内快照 LRU。
 //!
 //! 布局策略表驱动(REQ-HW-01):KV 布局由 `kv_paged_policy(dtype)` 分发
 //! —— Some = paged classic(kc [nb,Hkv,hd/x,page,x] / vc [nb,Hkv,hd,page];
@@ -41,7 +41,7 @@ pub(crate) type BlockN = (Bytes, usize); // (块句柄, 元素数;重置分块�
 /// 池静态预分配,驱逐 = 换 key 覆盖写(零 alloc/free 往返)。
 /// **快照池(S2 三层化;§25.2)**:矩阵化 —— 每 (层,quad) **一条**缓冲,
 /// 长 = `snap_device_slots × 行宽` ⇒ 一条快照 = 一个"槽"(片 = 逐 (层,quad) 的行宽,
-/// 与 KV 腿的 `PoolLayout` 同构 ⇒ 直接套 store 的 swap 机制)。
+/// 与 KV 块账房的 `PoolLayout` 同构 ⇒ 直接套 store 的 swap 机制)。
 ///
 /// **账的真源在 store 的 `StateStore`**(key → 层/字节/新鲜度);本池只做
 /// 设备物理与**槽位索引**(槽 → key)。所以 `last_use` 仍在本池(设备槽的
@@ -473,15 +473,17 @@ impl QsaBank {
             .iter()
             .zip(&self.carry)
             .zip(&self.carry_len)
-            .map(|((c, k), n)| owl_models::layers::qwen4::qsa::QsaLayerCache {
-                compressed: block_leaf_dt(
-                    &c.0,
-                    vec![nb_kv, p.states_per_block, 1, p.idx_dim],
-                    p.dtype,
-                ),
-                carry: block_leaf_dt(&k.0, vec![p.max_seqs, 3, p.idx_dim], p.dtype),
-                carry_len: block_leaf_dt(&n.0, vec![p.max_seqs], Dtype::U32),
-            })
+            .map(
+                |((c, k), n)| owl_models::layers::qwen4::qsa::QsaLayerCache {
+                    compressed: block_leaf_dt(
+                        &c.0,
+                        vec![nb_kv, p.states_per_block, 1, p.idx_dim],
+                        p.dtype,
+                    ),
+                    carry: block_leaf_dt(&k.0, vec![p.max_seqs, 3, p.idx_dim], p.dtype),
+                    carry_len: block_leaf_dt(&n.0, vec![p.max_seqs], Dtype::U32),
+                },
+            )
             .collect()
     }
 
@@ -510,10 +512,7 @@ impl QsaBank {
     ///
     /// 语义上"新序列 = 空历史"⇔ 压缩状态应为零（与 boot 初值一致）；
     /// 前缀命中扇区不需要它（那一路走快照恢复 + carry 清零）。
-    pub(crate) async fn zero_qsa_compressed<D: DeviceClient>(
-        &self,
-        face: &mut D,
-    ) -> Result<()> {
+    pub(crate) async fn zero_qsa_compressed<D: DeviceClient>(&self, face: &mut D) -> Result<()> {
         for (l, (b, _elems)) in self.compressed.iter().enumerate() {
             face.memset_zero(b, b.len * b.dtype.size_bytes())
                 .await
@@ -854,11 +853,11 @@ impl StatePool {
         }
         // `carry_len`：每 seq 一个 U32
         for (l, n) in q.carry_len_bufs().iter().enumerate() {
-            face.memset_zero_at(&n.0, seq * 4, 4)
-                .await
-                .map_err(|e| ModelError::EngineInvariant {
+            face.memset_zero_at(&n.0, seq * 4, 4).await.map_err(|e| {
+                ModelError::EngineInvariant {
                     what: format!("QSA carry reset: 层 {l} carry_len 清零失败: {e}"),
-                })?;
+                }
+            })?;
         }
         Ok(())
     }
@@ -897,9 +896,7 @@ impl StatePool {
         plan: QsaCachePlan,
     ) -> Result<()> {
         if self.qsa_mtp.is_some() {
-            return Err(ModelError::Msg(
-                "QSA(mtp): 已 attach 过（幂等拒）".into(),
-            ));
+            return Err(ModelError::Msg("QSA(mtp): 已 attach 过（幂等拒）".into()));
         }
         if plan.n_layers != 1 {
             return Err(ModelError::Msg(format!(
@@ -941,9 +938,7 @@ impl StatePool {
     /// **草稿层的 QSA cache 叶子**（`ForwardCtx.qsa_cache` 的唯一来源）。
     pub(crate) fn qsa_mtp_cache(&self) -> Option<owl_models::layers::qwen4::qsa::QsaLayerCache> {
         let bank = self.qsa_mtp.as_ref()?;
-        bank.layer_caches(self.draft.mtp_pages)
-            .into_iter()
-            .next()
+        bank.layer_caches(self.draft.mtp_pages).into_iter().next()
     }
 
     /// 草稿层的 QSA 步表几何（`compress`/`ring` 取草稿自己的 indexer 事实）。
@@ -964,7 +959,9 @@ impl StatePool {
     }
 
     /// **QSA 每步 metadata 的几何**（`None` = 无 QSA）。
-    pub(crate) fn qsa_page_cfg(&self) -> Option<owl_models::layers::qwen4::qsa::paged::QsaPagedCfg> {
+    pub(crate) fn qsa_page_cfg(
+        &self,
+    ) -> Option<owl_models::layers::qwen4::qsa::paged::QsaPagedCfg> {
         self.qsa
             .as_ref()
             .map(|q| owl_models::layers::qwen4::qsa::paged::QsaPagedCfg {
@@ -1142,7 +1139,7 @@ pub(crate) struct PoolGeom {
     pub(crate) dims: ModelDims,
     /// paged 池几何(页;legacy 模式 page = 容量,nb = 1)
     pub(crate) page: usize,
-    /// **管理面**页数(store 块腿/会话块表/FI 页链槽只认这些)
+    /// **管理面**页数(store KV 块账房/会话块表/FI 页链槽只认这些)
     pub(crate) nb: usize,
     /// **物理**页数(历史字段;prefill 桶退役后恒 = `nb`)
     pub(crate) nb_kv: usize,
@@ -1736,7 +1733,7 @@ impl StatePool {
         })
     }
 
-    /// MTP 池的每页字节(= 那条腿的 `block_bytes`;未开 = 0)。
+    /// MTP 池的每页字节(= 那条账域的 `block_bytes`;未开 = 0)。
     pub(crate) fn mtp_block_bytes(&self) -> usize {
         self.draft
             .mtp_kvs
@@ -1947,7 +1944,11 @@ impl StatePool {
         plan: &PoolPlan,
         prefill_chunk: usize,
     ) -> Result<usize> {
-        Ok(AllocCtx::build(dims, layer_types, layer_windows, plan, prefill_chunk)?.geom.nb)
+        Ok(
+            AllocCtx::build(dims, layer_types, layer_windows, plan, prefill_chunk)?
+                .geom
+                .nb,
+        )
     }
 
     /// **按外界给的 `nb` 分配**（流水线：两段都按 `min(nb_i)` 分配）。
@@ -2630,7 +2631,7 @@ impl StatePool {
     /// **槽位选择**(纯;S2 §25.2):同 key 已在设备 ⇒ 原地;否则空槽;
     /// 否则按**store 给的出序**取第一个仍在槽上的快照(§30.6-②)。
     ///
-    /// `order` = [`owl_store::Rel::snap_victim_order`] 的结果(该走的先后;
+    /// `order` = [`owl_store::StoreCore::snap_victim_order`] 的结果(该走的先后;
     /// 事实档 + `EvictPolicy`,与容量调度**同一份判据**)。本函数只做
     /// **key→槽的物理映射**——判据不再在池里(旧实现自带 `rank + LRU` = 第二套规范)。
     ///
@@ -2674,17 +2675,19 @@ impl StatePool {
         // PLE conv 状态与 GDN 同槽同源 ⇒ 同一条快照里必须一起搬
         // （缺它 = 前缀复用的输出不逐位，见 `PleStateBank.snaps` 注）。
         if let Some(ple) = &self.ple {
-            pieces.extend(ple.snap_pieces().into_iter().map(|(b, rb)| {
-                owl_store::PieceSpec {
-                    buf: b.0.clone(),
-                    stride_bytes: rb,
-                }
-            }));
+            pieces.extend(
+                ple.snap_pieces()
+                    .into_iter()
+                    .map(|(b, rb)| owl_store::PieceSpec {
+                        buf: b.0.clone(),
+                        stride_bytes: rb,
+                    }),
+            );
         }
         pieces
     }
 
-    /// **状态腿设备布局**(boot 注册给 store;§25.2):快照 = 一种"块"
+    /// **状态快照域设备布局**(boot 注册给 store;§25.2):快照 = 一种"块"
     /// (槽 × 片),片 = 每 (层,quad) 一行宽。
     pub(crate) fn snap_pool_layout(&self, epoch: u64) -> owl_store::PoolLayout {
         owl_store::PoolLayout {
@@ -3386,8 +3389,7 @@ impl<'a> AllocCtx<'a> {
         // 「最大 ctx ≈ 118770」，而 chunk=2048 时 65536 直接被
         // `auto_pool_tokens` 拒启，真实上限 37763）。两套口径并列显示，
         // 规划时以 `servable` 为准。
-        let transient_tok_rep = ((plan.prefill_transient_mb.max(1) << 20)
-            as usize)
+        let transient_tok_rep = ((plan.prefill_transient_mb.max(1) << 20) as usize)
             .saturating_div(per_tok.total().max(1))
             .max(1);
         let ctx_servable = ctx_max.map(|c| c.saturating_sub(transient_tok_rep));
@@ -3691,8 +3693,7 @@ impl KvBank {
             })
             .collect();
         let kvs = Self::alloc_pages(face, ctx, &layer_pages).await?;
-        let (bt, bt_swa, bt_view, gdn_tables, fi_tables) =
-            Self::alloc_tables(face, ctx).await?;
+        let (bt, bt_swa, bt_view, gdn_tables, fi_tables) = Self::alloc_tables(face, ctx).await?;
         let (attn_v2, verify_attn_v2, batch_attn_v2, batch_verify_attn_v2, bt_batch) =
             Self::alloc_scratch(face, ctx).await?;
         let prefill_split = Self::alloc_prefill_split(face, ctx).await?;
@@ -3812,8 +3813,10 @@ impl KvBank {
             let bytes = owl_models::kernel::gdn_table_bytes(nt_cap);
             Some(GdnTableBlocks {
                 table: [
-                    face.alloc(Dtype::F32, bytes.div_ceil(4), "gdn.table.a").await?,
-                    face.alloc(Dtype::F32, bytes.div_ceil(4), "gdn.table.b").await?,
+                    face.alloc(Dtype::F32, bytes.div_ceil(4), "gdn.table.a")
+                        .await?,
+                    face.alloc(Dtype::F32, bytes.div_ceil(4), "gdn.table.b")
+                        .await?,
                 ],
                 nt_cap,
             })
@@ -4887,7 +4890,9 @@ mod ple_state_tests {
         };
         let mut face = owl_cpu::CpuFace::new();
         // `snap_slots = 2` ⇒ 每层再一条 `2 × 8 × 9` 的快照缓冲（快照片）
-        let bank = PleStateBank::alloc(&mut face, plan, 2).await.expect("alloc");
+        let bank = PleStateBank::alloc(&mut face, plan, 2)
+            .await
+            .expect("alloc");
         // 1 层 × 3 槽 × 8 ch × 9 历史 × 4B = 864B
         assert_eq!(bank.bytes(), 1 * 3 * 8 * 9 * 4);
         let leaves = bank.leaves();

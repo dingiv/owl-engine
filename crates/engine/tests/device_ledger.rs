@@ -5,7 +5,7 @@
 //! 2. **池骨架**进账且类 = `Pool`(boot 相位);
 //! 3. **图窗**内自产块进账且类 = `Graph`(捕获相位;块随图存活);
 //! 4. `hook_fail` 全程 0(钩子不许有"没入账"的事件);
-//! 5. 账本是**同一本**(引擎持有 → `Rel` 拿到 → store 报告里能看到同一批字节)。
+//! 5. 账本是**同一本**(引擎持有 → `StoreCore` 拿到 → store 报告里能看到同一批字节)。
 //!
 //! 跑法(默认 skip;0.8B 装载需数十秒):
 //! ```bash
@@ -118,10 +118,10 @@ async fn ledger_captures_load_pool_and_graph_phases() {
     // 该门现在由类型面保证:store/AllocLedger 已无任何 pool_* 接口。
 }
 
-/// **账本预算交叉校验**:`Rel::open` 必须拒"账本与分解不符"(boot 算式漂了 = 响亮拒)
+/// **账本预算交叉校验**:`StoreCore::open` 必须拒"账本与分解不符"(boot 算式漂了 = 响亮拒)
 #[test]
 fn ledger_budget_mismatch_is_rejected() {
-    // store 侧已有单测覆盖(rel.rs `open_rejects_unmeasured_budget_and_geometry`);
+    // store 侧已有单测覆盖(store_core.rs `open_rejects_unmeasured_budget_and_geometry`);
     // 这里只钉住引擎侧**同一个算式**(tier_budget_of)是唯一产地。
     let a = owl_store::tier_budget_of(512, 0);
     assert_eq!(

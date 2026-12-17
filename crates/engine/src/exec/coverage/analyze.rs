@@ -241,7 +241,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             );
             cands.push(parent);
         }
-        let Some(index) = self.memory.bank.index() else {
+        let Some(index) = self.memory.bank.index_ref() else {
             return Err(ModelError::Msg(
                 "覆盖率探针:索引账不在场(index_probe 未开?两枚旋钮需同开)".into(),
             ));

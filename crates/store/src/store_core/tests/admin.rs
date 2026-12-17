@@ -14,18 +14,18 @@ fn admission_counts_full_grant_of_existing_turns() {
     i.host_bytes = 0;
     let mut cfg = kv_cfg(16, 16);
     cfg.host_bytes = 0;
-    let mut r = Rel::open(
+    let mut r = StoreCore::open(
         i,
         AdmissionPolicy::new(2, QueuePolicy::Reject),
         cfg,
         cell_for(&i),
     )
     .expect("装配");
-    r.leg
-        .attach_pool(crate::leg::PoolLayout {
-            class: crate::leg::BlockClass::KvPage,
+    r.kv_blocks
+        .attach_pool(crate::kv_block_store::PoolLayout {
+            class: crate::kv_block_store::BlockClass::KvPage,
             epoch: 0,
-            pieces: vec![crate::leg::PieceSpec {
+            pieces: vec![crate::kv_block_store::PieceSpec {
                 buf: owl_iface::contract::Bytes::new(0, 1, owl_iface::contract::Dtype::F32, 1),
                 stride_bytes: BLOCK_BYTES,
             }],
@@ -38,7 +38,7 @@ fn admission_counts_full_grant_of_existing_turns() {
     assert!(p1.is_admit(), "第一路应可准入:{:?}", p1.verdict);
     r.commit_admission(1, p1.floor_bytes(), p1.reserved_slots, p1.alloc_slots)
         .expect("commit 第一路");
-    assert_eq!(r.reserved_slots(), 6, "ActiveFloor 票面 = 完整预算");
+    assert_eq!(r.gate.reserved_slots(), 6, "ActiveFloor 票面 = 完整预算");
     assert_eq!(
         r.gate.admission.reserved_bytes(),
         p1.floor_bytes(),
@@ -62,7 +62,7 @@ fn admission_counts_full_grant_of_existing_turns() {
 /// plan 只描述，engine 执行后把实际值交给 commit，没有 open/abort 三态。
 #[test]
 fn admission_plan_is_dry_run_then_commit_changes_state() {
-    let mut r = rel(1);
+    let mut r = core(1);
     let plan = r
         .plan_admission(7, TurnFloor::Strict, 1024, 32, 32, &Protected::default())
         .expect("计划");
@@ -71,8 +71,8 @@ fn admission_plan_is_dry_run_then_commit_changes_state() {
 
     // dry-run：三本账一字未动。
     assert_eq!(r.gate.admission.active_turns(), 0);
-    assert_eq!(r.reserved_slots(), 0);
-    assert_eq!(r.in_flight_turns(), 0);
+    assert_eq!(r.gate.reserved_slots(), 0);
+    assert_eq!(r.gate.in_flight_turns(), 0);
     assert_eq!(r.snapshot.state.rows_free(), r.snapshot.state.rows_total());
 
     let c = r
@@ -85,10 +85,10 @@ fn admission_plan_is_dry_run_then_commit_changes_state() {
         plan.floor_bytes(),
         "floor_bytes 必须立刻进入准入账（否则同拍 plan 会重复放人）"
     );
-    assert_eq!(r.reserved_slots(), 32, "ActiveFloor Grant 已落账");
-    assert_eq!(r.in_flight_turns(), 1);
+    assert_eq!(r.gate.reserved_slots(), 32, "ActiveFloor Grant 已落账");
+    assert_eq!(r.gate.in_flight_turns(), 1);
     assert_eq!(
-        r.row_owner(c.gdn_row),
+        r.snapshot.state.row_owner(c.gdn_row),
         Some(crate::tier::Owner::Turn(7)),
         "GDN 行归属 turn"
     );
@@ -103,27 +103,27 @@ fn admission_plan_is_dry_run_then_commit_changes_state() {
         1,
         "已在册的 turn 不许被误回滚"
     );
-    assert_eq!(r.row_owner(c.gdn_row), Some(crate::tier::Owner::Turn(7)));
+    assert_eq!(r.snapshot.state.row_owner(c.gdn_row), Some(crate::tier::Owner::Turn(7)));
 
     let rep = r.finish_turn(7).expect("finish");
     assert!(rep.admission, "准入账归还");
     assert_eq!(rep.grants, 2, "ActiveFloor + Row 两张票");
     assert_eq!(rep.row, Some(c.gdn_row), "GDN 行归还");
     assert_eq!(r.gate.admission.active_turns(), 0);
-    assert_eq!(r.reserved_slots(), 0);
-    assert_eq!(r.in_flight_turns(), 0);
+    assert_eq!(r.gate.reserved_slots(), 0);
+    assert_eq!(r.gate.in_flight_turns(), 0);
     assert_eq!(r.snapshot.state.rows_free(), r.snapshot.state.rows_total());
 }
 
 /// 非 `Admit` 的 plan 只是描述：拒绝/排队/先腾位都不改账。
 ///
-/// 这里必须走真实 `Rel::plan_admission`，不能手工构造 `AdmissionPlan`：
+/// 这里必须走真实 `StoreCore::plan_admission`，不能手工构造 `AdmissionPlan`：
 /// - 第一条 = 地板很小但完整预算放不下（非超卖），旧 `decide_slots`
 ///   路径会漏掉；
 /// - 第二条 = 超卖工作集放得下、但 ctx 溢出宿主/磁盘放不下。
 #[test]
 fn plan_admission_reports_non_admit_without_touching_store() {
-    let r = rel(1);
+    let r = core(1);
 
     let full = r
         .plan_admission(
@@ -168,7 +168,7 @@ fn plan_admission_reports_non_admit_without_touching_store() {
     );
 
     assert_eq!(r.gate.admission.active_turns(), 0);
-    assert_eq!(r.reserved_slots(), 0);
+    assert_eq!(r.gate.reserved_slots(), 0);
     assert_eq!(r.snapshot.state.rows_free(), r.snapshot.state.rows_total());
 }
 
@@ -182,18 +182,18 @@ fn plan_admission_reports_non_admit_without_touching_store() {
 fn evict_then_is_rejected_when_all_candidates_are_protected() {
     let mut i = inputs();
     i.kv_face_bytes = 8 * BLOCK_BYTES;
-    let mut r = Rel::open(
+    let mut r = StoreCore::open(
         i,
         AdmissionPolicy::new(1, QueuePolicy::Reject),
         kv_cfg(16, 32),
         cell_for(&i),
     )
     .expect("装配");
-    r.leg
-        .attach_pool(crate::leg::PoolLayout {
-            class: crate::leg::BlockClass::KvPage,
+    r.kv_blocks
+        .attach_pool(crate::kv_block_store::PoolLayout {
+            class: crate::kv_block_store::BlockClass::KvPage,
             epoch: 0,
-            pieces: vec![crate::leg::PieceSpec {
+            pieces: vec![crate::kv_block_store::PieceSpec {
                 buf: owl_iface::contract::Bytes::new(0, 1, owl_iface::contract::Dtype::F32, 1),
                 stride_bytes: BLOCK_BYTES,
             }],
@@ -203,10 +203,10 @@ fn evict_then_is_rejected_when_all_candidates_are_protected() {
     // 8 块纯缓存（refs=1），正好是 face 的全部；全部被 protect。
     let tokens: Vec<u32> = (0..256).collect();
     let mut table = Vec::new();
-    r.ensure_for_len_unreserved(&mut table, 256).expect("块表");
-    r.register_chain(&tokens, &table).expect("登记");
-    r.release_table(&mut table).expect("归还");
-    let tail = r.leg.tail_hash(&tokens, 8).expect("链尾");
+    r.kv_blocks.ensure_for_len(&mut table, 256).expect("块表");
+    r.kv_blocks.register_chain(&tokens, &table).expect("登记");
+    r.kv_blocks.release_table(&mut table).expect("归还");
+    let tail = r.kv_blocks.tail_hash(&tokens, 8).expect("链尾");
     r.gate.admission.set_cache_bytes(8 * BLOCK_BYTES);
 
     let plan = r
@@ -238,18 +238,18 @@ fn all_protected_without_host_is_rejected() {
     i.kv_face_bytes = 8 * BLOCK_BYTES;
     let mut cfg = kv_cfg(16, 8);
     cfg.host_bytes = 0;
-    let mut r = Rel::open(
+    let mut r = StoreCore::open(
         i,
         AdmissionPolicy::new(1, QueuePolicy::Reject),
         cfg,
         cell_for(&i),
     )
     .expect("装配");
-    r.leg
-        .attach_pool(crate::leg::PoolLayout {
-            class: crate::leg::BlockClass::KvPage,
+    r.kv_blocks
+        .attach_pool(crate::kv_block_store::PoolLayout {
+            class: crate::kv_block_store::BlockClass::KvPage,
             epoch: 0,
-            pieces: vec![crate::leg::PieceSpec {
+            pieces: vec![crate::kv_block_store::PieceSpec {
                 buf: owl_iface::contract::Bytes::new(0, 1, owl_iface::contract::Dtype::F32, 1),
                 stride_bytes: BLOCK_BYTES,
             }],
@@ -258,10 +258,10 @@ fn all_protected_without_host_is_rejected() {
 
     let tokens: Vec<u32> = (0..256).collect();
     let mut table = Vec::new();
-    r.ensure_for_len_unreserved(&mut table, 256).expect("块表");
-    r.register_chain(&tokens, &table).expect("登记");
-    r.release_table(&mut table).expect("归还");
-    let tail = r.leg.tail_hash(&tokens, 8).expect("链尾");
+    r.kv_blocks.ensure_for_len(&mut table, 256).expect("块表");
+    r.kv_blocks.register_chain(&tokens, &table).expect("登记");
+    r.kv_blocks.release_table(&mut table).expect("归还");
+    let tail = r.kv_blocks.tail_hash(&tokens, 8).expect("链尾");
     r.gate.admission.set_cache_bytes(8 * BLOCK_BYTES);
 
     let plan = r
@@ -291,7 +291,7 @@ fn all_protected_without_host_is_rejected() {
 /// 准入与行仍挂着 ⇒ 后续请求永久撞"活跃 turn 天花板(1/1)"。
 #[test]
 fn finish_turn_releases_admission_grants_and_row() {
-    let mut r = rel(1);
+    let mut r = core(1);
     r.gate.admission.admit(7, 0, 0).expect("准入登记");
     let g = r
         .reserve_capacity(7, 4, 8, crate::reservations::ReservationKind::ActiveFloor)
@@ -318,7 +318,7 @@ fn finish_turn_releases_admission_grants_and_row() {
 /// **孤儿收口**：准入账里有、但不在活跃集里的 turn 由围栏一次清掉。
 #[test]
 fn finish_orphan_turns_closes_entries_outside_live_set() {
-    let mut r = rel(2);
+    let mut r = core(2);
     r.gate.admission.admit(1, 0, 0).expect("t1");
     r.gate.admission.admit(2, 0, 0).expect("t2");
     let row = r
@@ -339,11 +339,11 @@ fn finish_orphan_turns_closes_entries_outside_live_set() {
 /// **P0-4**：`ensure_for_len` 必须吃 grant；无票/不足 = 结构化预算错。
 #[test]
 fn ensure_for_len_consumes_grant_and_release_returns_it() {
-    let mut r = rel(1);
+    let mut r = core(1);
     let g = r
         .reserve_capacity(1, 2, 2, crate::reservations::ReservationKind::ActiveFloor)
         .expect("grant");
-    assert_eq!(r.reserved_slots(), 2);
+    assert_eq!(r.gate.reserved_slots(), 2);
     let mut table = Vec::new();
     r.ensure_for_len(g.id, &mut table, 64).expect("2 页");
     assert_eq!(table.len(), 2);
@@ -353,9 +353,9 @@ fn ensure_for_len_consumes_grant_and_release_returns_it() {
         .expect_err("第 3 页无额度");
     assert!(matches!(err, StoreError::Budget(_)));
     assert_eq!(table.len(), 2, "失败不得部分增长");
-    assert_eq!(r.release_turn_grants(1).len(), 1);
-    assert_eq!(r.reserved_slots(), 0);
-    assert!(r.release_turn_grants(1).is_empty(), "重复归还幂等");
+    assert_eq!(r.gate.release_turn_grants(1).len(), 1);
+    assert_eq!(r.gate.reserved_slots(), 0);
+    assert!(r.gate.release_turn_grants(1).is_empty(), "重复归还幂等");
     let err = r
         .ensure_for_len(g.id, &mut Vec::new(), 64)
         .expect_err("已归还的 grant 不能再消费");
@@ -368,7 +368,7 @@ fn ensure_for_len_consumes_grant_and_release_returns_it() {
 /// 分配失败要把已消费的额度退回（grant 不能半截扣账）。
 #[test]
 fn ensure_for_len_refunds_grant_on_pool_exhaustion() {
-    let mut r = rel(1);
+    let mut r = core(1);
     let g = r
         .reserve_capacity(
             1,
@@ -395,7 +395,7 @@ fn open_rejects_unmeasured_budget_and_geometry() {
     // 动态池档(无池面兜底):卡级缺项 = 拒
     let mut i = inputs();
     i.weights_bytes = 0;
-    assert!(Rel::open(
+    assert!(StoreCore::open(
         i,
         AdmissionPolicy::new(1, QueuePolicy::Reject),
         kv_cfg(8, 8),
@@ -403,27 +403,27 @@ fn open_rejects_unmeasured_budget_and_geometry() {
     )
     .is_err());
     // 几何非法 = 拒
-    assert!(Rel::open(
+    assert!(StoreCore::open(
         inputs(),
         AdmissionPolicy::new(1, QueuePolicy::Reject),
         kv_cfg(0, 8),
         cell_for(&inputs())
     )
     .is_err());
-    // 每 token 字节与腿几何矛盾 = 拒(同一件事只能有一个入口)
+    // 每 token 字节与块账房几何矛盾 = 拒(同一件事只能有一个入口)
     let mut i2 = inputs();
     i2.kv_bytes_per_token = 4096;
-    assert!(Rel::open(
+    assert!(StoreCore::open(
         i2,
         AdmissionPolicy::new(1, QueuePolicy::Reject),
         kv_cfg(8, 8),
         cell_for(&i2)
     )
     .is_err());
-    // 页宽与腿几何矛盾 = 拒(A7:地板按页算、链增长也按页 ⇒ 同一把尺)
+    // 页宽与块账房几何矛盾 = 拒(A7:地板按页算、链增长也按页 ⇒ 同一把尺)
     let mut i3 = inputs();
     i3.page_tokens = 16;
-    assert!(Rel::open(
+    assert!(StoreCore::open(
         i3,
         AdmissionPolicy::new(1, QueuePolicy::Reject),
         kv_cfg(8, 8),
@@ -436,7 +436,7 @@ fn open_rejects_unmeasured_budget_and_geometry() {
         disk_bytes: 0,
     });
     assert!(
-        Rel::open(
+        StoreCore::open(
             inputs(),
             AdmissionPolicy::new(1, QueuePolicy::Reject),
             kv_cfg(8, 8),
@@ -448,13 +448,13 @@ fn open_rejects_unmeasured_budget_and_geometry() {
 }
 
 #[test]
-fn recall_semantics_are_the_relation_layer_business() {
-    let mut r = rel(2);
+fn recall_semantics_are_the_store_core_business() {
+    let mut r = core(2);
     let tokens = toks(64);
     let mut table = Vec::new();
-    r.ensure_for_len_unreserved(&mut table, 64).expect("块表");
-    r.register_chain(&tokens, &table).expect("登记");
-    let tail = r.leg.tail_hash(&tokens, 2).expect("尾身份");
+    r.kv_blocks.ensure_for_len(&mut table, 64).expect("块表");
+    r.kv_blocks.register_chain(&tokens, &table).expect("登记");
+    let tail = r.kv_blocks.tail_hash(&tokens, 2).expect("尾身份");
     let id = PrefixId::new(tail);
 
     let h = r.probe(id).expect("probe");
@@ -467,7 +467,7 @@ fn recall_semantics_are_the_relation_layer_business() {
         RecallMode::Miss
     );
 
-    // 状态腿到位 ⇒ Exact
+    // 状态快照域到位 ⇒ Exact
     let row = r
         .snapshot
         .state
@@ -480,14 +480,14 @@ fn recall_semantics_are_the_relation_layer_business() {
     assert_eq!(r.probe(id).expect("probe").mode(), RecallMode::Exact);
 }
 
-/// **host 总账必须含腿自报的 Host KvBlock**(2026-10-23)。
+/// **host 总账必须含账房自报的 Host KvBlock**(2026-10-23)。
 ///
-/// 原 `report()` 只取 ledger 的 `host_used`(Index 行),腿的 Host KvBlock
+/// 原 `report()` 只取 ledger 的 `host_used`(Index 行),账域的 Host KvBlock
 /// 只进 rows/owners ⇒ 260k kvmem 档报 204MiB,实际约 5GiB。
 /// **Grant 分用途账**：Row/Load/Snap/Temp 不污染 KV `reserved_slots`。
 #[test]
 fn grant_ledger_keeps_kinds_separate() {
-    let mut r = rel(2);
+    let mut r = core(2);
     let floor = r
         .reserve_capacity(1, 2, 2, crate::reservations::ReservationKind::ActiveFloor)
         .expect("floor");
@@ -498,9 +498,9 @@ fn grant_ledger_keeps_kinds_separate() {
     r.reserve_row(1).expect("row");
     r.reserve_load(1, 3).expect("load");
     r.reserve_snap(1).expect("snap");
-    r.reserve_temp(1, 2, 2 << 20).expect("temp");
+    r.gate.reserve_temp(1, 2, 2 << 20).expect("temp");
 
-    assert_eq!(r.reserved_slots(), 2, "KV 准入只读 ActiveFloor");
+    assert_eq!(r.gate.reserved_slots(), 2, "KV 准入只读 ActiveFloor");
     let report = r.report().expect("报告");
     let kinds: Vec<_> = report.grants.iter().map(|g| g.kind).collect();
     assert!(kinds.contains(&"active_floor"), "{report:?}");
@@ -508,6 +508,6 @@ fn grant_ledger_keeps_kinds_separate() {
     assert!(kinds.contains(&"load"), "{report:?}");
     assert!(kinds.contains(&"snap"), "{report:?}");
     assert!(kinds.contains(&"temp"), "{report:?}");
-    r.release_turn_grants(1);
-    assert_eq!(r.reserved_slots(), 0);
+    r.gate.release_turn_grants(1);
+    assert_eq!(r.gate.reserved_slots(), 0);
 }

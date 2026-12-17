@@ -69,8 +69,8 @@ $EDITOR ~/my-27b.toml          # 改 model.path / server.bind / [parallel] 卡�
 - `[store].ram_pool_size` / `[store].disk_pool_size` 是**整层总预算**；
   KV 块与 GDN 快照**共享**同一本账。
 - `snap_host_mb` / `snap_disk_mb` 已删除（旧键被 `deny_unknown_fields` 拒启）。
-- 两腿仍各有驻留表/键空间；`plan_capacity` / `Rel` 按实际需求分配余量，
-  一侧需要空间时可逐另一侧最冷条目（跨腿让位）。
+- 两域仍各有驻留表/键空间；`plan_capacity` / `StoreCore` 按实际需求分配余量，
+  一侧需要空间时可逐另一侧最冷条目（跨域让位）。
 - 配置只给总池；不要再按“KV 一份 + 快照一份”心算。
 
 ### 1.1.2 TTFT 超期动作（2026-11-18 裁决）
@@ -156,8 +156,8 @@ reuse       = "off"               # off | session | global;不写 = goal 决定
 | `graphs=auto` | FI 单图 decode + `fi_plan="baked"`（2026-10-27 单键化；原 bake/restore 两布尔）+ 窗刷表（prefill 桶已退役） |
 | `graphs=off` | `no_graph=true`,FI 臂全关 |
 | `reuse=off` | 前缀缓存/快照全关(单会话最大上下文) |
-| `reuse=session` | 1 条快照 + 1G 状态腿 |
-| `reuse=global` | 4 条快照 + 4G KV 宿主腿 + 3G 状态腿 |
+| `reuse=session` | 1 条快照 + 1G 状态快照域 |
+| `reuse=global` | 4 条快照 + 4G KV 宿主腿 + 3G 状态快照域 |
 
 **graphs=auto 的降级条件**(降级会写进 `--check` 的 WARN):
 f16 池(没有 FP8 读核)、`kvmem=overcommit`(选择层视图与 FI 图不共戴)、

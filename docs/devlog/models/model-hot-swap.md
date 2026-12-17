@@ -589,13 +589,13 @@ dump 流程：
 当前 store 磁盘层支持 `plan_offload` / `commit_spill` / `adopt_disk`，但没有“把当前所有
 durable 链一次性落盘”的 hibernate 入口。P1 需要：
 
-1. `Rel::hibernate()`：
+1. `StoreCore::hibernate()`：
    - 遍历活跃链，按链尾→链头顺序 spill（复用 §14.6 链级卸载律）；
    - durable GDN 快照逐条 offload；
    - 写 chain index / snap index；
    - `fsync`；
    - 返回 `(chains, kv_bytes, snaps, snap_bytes, skipped_transient)`。
-2. `Rel::resume()`：
+2. `StoreCore::resume()`：
    - boot 时用 `adopt_disk` / `adopt_disk_chains` 回填；
    - 校验模型 fingerprint / 几何 / dtype；不匹配 = 隔离并清空，不静默使用。
 3. `SessionBank` 元数据：
@@ -765,7 +765,7 @@ KV 休眠：~4–7G/模型（可选）
 
 ### P3：KV / GDN / 前缀链休眠
 
-- `Rel::hibernate/resume`；
+- `StoreCore::hibernate/resume`；
 - 每模型 `state_dir`；
 - session manifest；
 - 262k-vlm 的 KV 休眠开关与预算；
@@ -833,7 +833,7 @@ KV 休眠：~4–7G/模型（可选）
 | `crates/models/src/formats/load.rs` | `LoadOpts: Copy` | 引入 `Arc<WeightCache>`（改 Clone） |
 | `crates/engine/src/running.rs` | `RunningEngine` 无热卸载 | 由 worker 进程退出承担；P5 才做进程内 |
 | `crates/engine/src/parallel/tp.rs` | `shutdown_tp` / `retire_rank` | 进程退出路径复用；不要绕开 |
-| `crates/store/src/rel.rs` | disk tier / adopt | `hibernate/resume`；每模型目录 |
+| `crates/store/src/store_core.rs` | disk tier / adopt | `hibernate/resume`；每模型目录 |
 | `crates/engine/src/engine.rs` | `disk_pool_dir` 单目录 | 按模型 state_dir 覆盖 |
 | `crates/engine/src/serve/session.rs` | 内存 session bank | P1 session manifest |
 | `crates/backends/cuda/src/gpu_client.rs` | `spawn_with` GPU server 线程 | worker 生命周期由进程边界收口 |
@@ -865,7 +865,7 @@ apps/server/src/supervisor.rs::main()
           abort remainder
       old.hibernate()
         WeightCache::dump(manifest, face)
-        Rel::hibernate()          # P1
+        StoreCore::hibernate()          # P1
       old.stop()                  # SIGTERM -> wait -> SIGKILL
       new.start()
         worker boots

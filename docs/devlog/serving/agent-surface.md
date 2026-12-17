@@ -28,7 +28,7 @@
 > `[store.gdn] snap_host_prewarm` 在 boot/idle 预落页宿主快照落脚块。
 > 撤除原因：它从共享宿主池里常驻扣走 `n × 152 MiB`（8 档 = 1.2 GiB），
 > 而真正导致"宿主永远满"的是**计划面不认空转缓冲**——该口径已在
-> `Rel::host_spare_bytes` 统一（预算余量 + 两腿空转）。现在快照下沉按需
+> `StoreCore::host_spare_bytes` 统一（预算余量 + 两域空转）。现在快照下沉按需
 > 分配宿主大块，首轮付一次落页成本，之后缓冲留在空转表里自然复用。
 > 历史卷：`2026-11-25-ttft-host-prewarm.md`（作废，留档）。
 >
@@ -1159,7 +1159,7 @@ decoding。该子项目的原型设计、阶段与工时见
 |---|---|
 | `pool.prefix_cache` | **paged 池下不开 = 同会话也不复用**(内容寻址是唯一路径;旧"直接复用会话块链"已退役) |
 | `snap_max` | 每条快照 152 MiB(27B);**=1 时解码期每页拍一次 ⇒ 把 prefill 期的检查点顶掉** ⇒ 实测 跨会话 T5 `cached=1536`(8 槽)vs `0`(1 槽) |
-| `pool.snap_host_mb` | 状态腿宿主:快照可下沉(不顶掉);`0` = 沉不下就丢 |
+| `pool.snap_host_mb` | 状态快照域宿主:快照可下沉(不顶掉);`0` = 沉不下就丢 |
 | `cache_cap` | `nb/2 + host_slots`(硬编码)—— 长 prompt 链 > 半池时,缓存只留一部分,**复用面受它约束**(13k/16.9k 池实测只复用到 1.5k) |
 
 ### (4) 已修/已落:**容量定档**(store 自持策略)+ **末段页对齐**
@@ -1174,8 +1174,8 @@ decoding。该子项目的原型设计、阶段与工时见
   旧 `nb/2` 的算式从 engine(`session.rs`)移入 store;engine 只传**政策输入**
   (2026-10-22 起 `prefix_cache_share` 已退役:缓存可占整池,新请求逐出到 host/disk)。
 - flavor 三层账(`spec-dflash`/`awq27b`):`prefix_cache=true` ·
-  `ram_pool_size=4096`(KV 腿宿主:缓存**下沉**而非丢弃) ·
-  `snap_max=4` · `snap_host_mb=3072`(状态腿宿主:旧快照下沉 ⇒ `reuse_face`
+  `ram_pool_size=4096`(KV 块账房宿主:缓存**下沉**而非丢弃) ·
+  `snap_max=4` · `snap_host_mb=3072`(状态快照域宿主:旧快照下沉 ⇒ `reuse_face`
   能回查到更早的边界)。
 - **末段页对齐**(`Scheduler::prefill_step_chunk` 加 `page` 参数 + 新旋钮
   `[pool] prefill_align_tail`,缺省 true):块边界快照只在**页对齐**处拍 ⇒
@@ -1310,7 +1310,7 @@ prompt ⇒ 链游标已推进 ⇒ `start >= full_blocks` 早退(实测:第 1 轮
 
 ### (9) ✅ 已结(2026-10-19):快照下沉的"冷写缺页税"(§9.1(6)b 立案)
 
-**现象(立案数字)**:8417 tok 冷 prompt ⇒ 16 个 prefill chunk 边界 ⇒ 12 次状态腿快照
+**现象(立案数字)**:8417 tok 冷 prompt ⇒ 16 个 prefill chunk 边界 ⇒ 12 次状态快照域快照
 下沉(每次 159 MiB=1.91 GB)⇒ `prefill.bnd` avg **71.6ms**(p99 212ms)≈ 该请求
 **TTFT 16%**。连发实测:第 3 发宿主梯满 ⇒ 0 次下沉 ⇒ `prefill.bnd` **1.0ms/边界**
 ⇒ 边际成本 ≈ **107 ms/条**(0.75 s/GB,1.6 GB/s 级)。
@@ -1344,7 +1344,7 @@ prompt ⇒ 链游标已推进 ⇒ `start >= full_blocks` 早退(实测:第 1 轮
 | 第 1/2 发墙钟 | 8.65 / 8.33 s | **7.89 / 7.67 s(−8.8% / −7.9%)** |
 | 单次下沉边际成本 | 107 ms | **38.8 ms**(2.8×) |
 
-**验收**:store 81+3+3 ✅ · e2e `gpu_08b_offload_probe` / `gpu_08b_state_leg_probe` ✅ ·
+**验收**:store 81+3+3 ✅ · e2e `gpu_08b_offload_probe` / `gpu_08b_state_snapshot_probe` ✅ ·
 G4 探针 160/187 + 1728/1732(sha 与基线逐字同)✅ · lag 4/4 ✅ · wire 全过 ✅。
 **未做(可选)**:①启动期预热宿主梯(19 槽 × 12 ms ≈ 0.23 s 启动税换请求内 −12 ms/槽)。
 ②逐项拆解**已做**,见 (10.2) —— 38.8 ms ≈ DMA 12.6 + 宿主拷贝 ~17(THP)+ 链路 ~9;
@@ -1381,14 +1381,14 @@ DMA 已到 PCIe 上限,要再降只剩"宿主内容 pin"(被形态律 1 否)。
 修:把送帧段提到终态清理**之前**;终态清理变兵底且**叫名日记**(不再静默)。
 验:1-token EOS 形态三连会话 —— 修前会话 2/3 `cached=0`,修后 **9120** ✓。
 
-**bug②:宿主梯从不驱逐**(`crates/store/src/rel.rs::plan_snap_offload`)。
+**bug②:宿主梯从不驱逐**(`crates/store/src/store_core.rs::plan_snap_offload`)。
 旧行为:宿主满 ⇒ `acquire()` 直接 `Exhausted` ⇒ 引擎回落"丢**新**快照"
 ⇒ 开机做过几轮会话后,3 GB 宿主梯被旧链边界**永久占满** ⇒ 14k prompt 的 28 个边界里
 **18 个被丢**。
 修:**满 ⇒ 先用同一份快照出序 `order_snap_victims` 逐 `Tier::Host` 条目**
 (先 `SnapRole` 的 `Transient → History → Tail`，同角色再交给 `EvictPolicy`;逐出量经 `snap_host_evicted_bytes`
 差分上报 + `store.snap.host_evict_bytes` 指标——store 零日志依赖)。store 门
-`snap_leg.rs::③` 从"满即拒"改写为"满⇒逐最冷腾位"(含零副作用/un 断言);
+`snap_kv_block_store.rs::③` 从"满即拒"改写为"满⇒逐最冷腾位"(含零副作用/un 断言);
 2026-11-13 补门 `host_eviction_respects_snap_role_before_lru`，防宿主淘汰
 绕过 `History/Tail` 角色（v4 改名）。
 

@@ -189,7 +189,7 @@ async fn cold_cache_is_offloaded_before_the_new_turn_is_admitted() {
         return;
     }
     let mut running = boot().await;
-    let g = running.memory.leg_stats();
+    let g = running.memory.kv_block_stats();
     eprintln!(
         "[gate] 池: {} 槽 × {} B(page {} tok) · 宿主预算 {}B",
         g.slots_total, g.block_bytes, g.block_tokens, g.host_budget_bytes
@@ -198,7 +198,7 @@ async fn cold_cache_is_offloaded_before_the_new_turn_is_admitted() {
     // 轮 1:把池吃满(prompt 单 chunk;靠 ignore_eos 跑满生成长度)——
     // 临时会话 ⇒ 终了后整条链变**可动缓存**
     let (ev1, n1) = run_turn(&mut running, None, 0, WORDS, 224).await;
-    let r1 = running.memory.leg_stats();
+    let r1 = running.memory.kv_block_stats();
     eprintln!(
         "[gate] 轮 1: prompt={n1} tok · 设备 {}/{} 槽 · 可动 {}B ⇒ {ev1:?}",
         (r1.slots_total - r1.slots_free),
@@ -218,7 +218,7 @@ async fn cold_cache_is_offloaded_before_the_new_turn_is_admitted() {
 
     // 轮 2(不同前缀 ⇒ 不复用)⇒ 池不够但**可动面够** ⇒ 应先腾后进
     let (ev2, n2) = run_turn(&mut running, None, 100, WORDS, 200).await;
-    let r2 = running.memory.leg_stats();
+    let r2 = running.memory.kv_block_stats();
     eprintln!(
         "[gate] 轮 2: prompt={n2} tok · 换出 {}(+{}) 条 · 回灌 {} · 同步驱逐 canary {} · 宿主 {}/{} 槽",
         r2.ops.offloads,
@@ -300,7 +300,7 @@ async fn admission_issues_and_releases_grant() {
 /// 拒/排队的**机制**仍在(store 侧单测:`budget::tests::pool_face_is_the_admission_wall`
 /// / `committed_is_exactly_pool_occupancy` / `concurrency_ceiling_is_hard`),可达条件是
 /// "池里确有不可动面" —— 本刀之后该条件只可能来自**多活跃 turn**(M2 批调度)或
-/// 未来新腿,引擎侧单活跃态构造不出来(诚实记录,不造人工场景)。
+/// 未来新增账域,引擎侧单活跃态构造不出来(诚实记录,不造人工场景)。
 #[tokio::test(flavor = "current_thread")]
 async fn idle_sessions_hold_nothing_so_the_wall_becomes_evictable() {
     if skip() {
@@ -321,41 +321,41 @@ async fn idle_sessions_hold_nothing_so_the_wall_becomes_evictable() {
             "会话 {sid} 应完成:{ev:?}"
         );
     }
-    let leg = running.memory.leg_stats();
+    let stats = running.memory.kv_block_stats();
     let rep = running.memory.store_report().expect("报告");
     eprintln!(
         "[gate] 十会话后: 设备 {}B / 可动 {}B · 保留 {}B · 会话持有 {}B · 缓存 {}B",
-        leg.gpu_bytes,
-        leg.movable_bytes,
+        stats.gpu_bytes,
+        stats.movable_bytes,
         rep.reserved_bytes,
         rep.session_held_bytes,
         rep.cache_bytes
     );
     // 池要**接近满**(八段历史 ⇒ 六~八槽;首块含同一份 chat 模板 ⇒ 内容寻址下
     // 部分会话共享首块,槽数略少于会话数是**正确行为**)
-    let used = leg.slots_total - leg.slots_free;
+    let used = stats.slots_total - stats.slots_free;
     // **新口径（2026-11-27）**：准入会先把冷会话的可动块下沉宿主，而不是
     // 等池满；因此十个 idle 会话跑完后池里只留少量热块。这里验的是
     // “没有不可动面”，不是“占满池”。
-    assert!(used <= leg.slots_total, "used 不得超过池容量");
+    assert!(used <= stats.slots_total, "used 不得超过池容量");
     assert_eq!(
         rep.session_held_bytes, 0,
         "S2:idle 会话不再钉住设备面(会话持有面 = 0)"
     );
     assert_eq!(
-        leg.movable_bytes, leg.gpu_bytes,
+        stats.movable_bytes, stats.gpu_bytes,
         "S2:池里的历史全进**可动面**(refs = 1 的纯缓存)"
     );
 
     // 第九个会话:同一场景,现在是"先腾后进"而不是拒
-    let off_before = leg.ops.offloads;
+    let off_before = stats.ops.offloads;
     let (ev, n) = run_turn(&mut running, Some(11), 2400, WORDS, 200).await;
-    let leg2 = running.memory.leg_stats();
+    let stats2 = running.memory.kv_block_stats();
     eprintln!(
         "[gate] 第十一会话: prompt={n} tok · 换出 {}(+{}) · 同步驱逐 canary {} ⇒ {ev:?}",
-        leg2.ops.offloads,
-        leg2.ops.offloads - off_before,
-        leg2.ops.ensure_evicted
+        stats2.ops.offloads,
+        stats2.ops.offloads - off_before,
+        stats2.ops.ensure_evicted
     );
     assert!(
         matches!(ev, TurnEvent::Completed { .. }),
@@ -364,7 +364,7 @@ async fn idle_sessions_hold_nothing_so_the_wall_becomes_evictable() {
     // 冷会话的历史已经在准入时下沉/回收，新 turn 不应再撞同步驱逐。
     let _ = off_before;
     assert_eq!(
-        leg2.ops.ensure_evicted, 0,
+        stats2.ops.ensure_evicted, 0,
         "应走判决腾位;同步驱逐 canary 必须为 0"
     );
     assert_eq!(

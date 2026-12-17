@@ -65,7 +65,7 @@ prompt 里加 `Run tag: {nonce(pid)}`（注释写明"否则内容寻址会与旧
 
 | 层 | 改动 |
 |---|---|
-| `owl-store` | `hash_block/content_fingerprint/tail_hash/ChainCursor::advance` 收 `tag/tags`；`KvStore`/`Leg`/`Rel` 每个入口加 `*_tagged` 变体（旧签名为薄包装，测试面零改动） |
+| `owl-store` | `hash_block/content_fingerprint/tail_hash/ChainCursor::advance` 收 `tag/tags`；`KvStore`/`ResourceDomain`/`StoreCore` 每个入口加 `*_tagged` 变体（旧签名为薄包装，测试面零改动） |
 | `owl-engine` | `ImgSpan::img_tag` + `block_tags()`；`turn_block_tags(sid, page)` 单一入口 |
 | 调用点 | 调度命中面 ×2、leave-gap 新链游标、turn 收口登记、轮内增量登记、快照游标、覆盖率候选、盘索引/checkpoint（指纹**随令牌**带过空转拍，会话出表后仍可算） |
 

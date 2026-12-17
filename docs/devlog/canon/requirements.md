@@ -112,7 +112,7 @@ RTX 30 系(Ampere sm_86:3080/3090)一等公民;RTX 40 系(Ada sm_89)编入
 ### 6.3 设计指导 REQ-DESIGN(P0,工作方法论)
 1. **优先 copy 社区最佳实践**:先搜先抄后改;vLLM/sglang 的 kernel 与
    调度语义、avesed 的 W4A8 路径、avesed flashampere 的 Ampere attention
-   分腿,都是直接抄的对象
+   分域,都是直接抄的对象
 2. **Port 优先于重写**:工作区引擎矩阵(mistral.rs/llama.cpp/vLLM fork/
    exllamav3)的已验证逻辑,写 Rust 移植;移植时保留出处注释
    (`// ported from vllm csrc/... @rev`)

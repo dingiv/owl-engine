@@ -34,7 +34,7 @@ pub struct BudgetInputs {
     /// 每 token KV 字节(27B:`k` = 32KiB fp8 / 64KiB f16)。
     pub kv_bytes_per_token: usize,
     /// **页宽(token/页)**。与 `kv_bytes_per_token` 合起来定义页字节
-    /// = `page_tokens × kv_bytes_per_token`(`Rel::open` 与 KV 腿几何交叉校验)。
+    /// = `page_tokens × kv_bytes_per_token`(`StoreCore::open` 与 KV 块账房几何交叉校验)。
     ///
     /// 为什么进预算入参(A7 收口,2026-10-19):准入地板与池下限算式必须是
     /// **同一把尺** —— 块表/池容量都按页粒度走(`div_ceil(seq/page)`),

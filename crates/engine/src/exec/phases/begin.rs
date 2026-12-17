@@ -32,7 +32,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                     "restore key={:?} tier={:?} owner={:?} reset_gdn={}",
                     k,
                     self.memory.state_locate(k),
-                    self.memory.bank.snap_session_info(k),
+                    self.memory.bank.snap_session(k),
                     b.reset_gdn
                 ),
                 None => owl_shared::log_info!(

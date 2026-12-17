@@ -165,8 +165,8 @@ owl 的现状：
 
 ### 2.1 store 其实没有想象中那么硬
 
-`KvStore` / `Rel` / `BlockLeg` 的 `block_tokens` 已经是参数：
-`SessionBank` 从 `pool.geom.page` 传，`Rel` 校验
+`KvStore` / `StoreCore` / `KvBlockStore` 的 `block_tokens` 已经是参数：
+`SessionBank` 从 `pool.geom.page` 传，`StoreCore` 校验
 `block_tokens == inputs.page_tokens`，`KvStore::new` 也收 `block_tokens`。
 真正写死 32 的只有：
 
@@ -285,7 +285,7 @@ KVarN k4v4 每 rank 8,768 B/token，k4v2 6,720 B/token。粗算：
 | `shared/config` | `KvLayout`/preset、page 由 quant 定、拒启门（image_evict/select/K rope shift/spec） | 中 |
 | `models/env` | `KvQuant::Kvarn{...}` 或独立 `KvStorage`；`KvEnv` 选择子；`kv_paged_policy` 改 quant 感知 | 中 |
 | `engine/state` | 单 record 分配；`KvBlocksKind`；tail pool；`block_bytes/k_block_bytes`；`pool_layout` 单 piece/层 | **大** |
-| `engine/session` | page128 块腿；tail/sink 生命周期；snap 门控 | 中 |
+| `engine/session` | page128 KV 块账房；tail/sink 生命周期；snap 门控 | 中 |
 | `engine/scheduler` | `ctx_max` page、prefill 对齐、前缀/flush 边界、materialize chunk 与 Marlin 512 的冲突 | 中 |
 | `engine/exec` | flush 编排、graph 外的 block→slot 表、spec 关闭门 | 中 |
 | `models/layers/attention` | KVarN 分支（先于 `kv_paged_policy(F16)`）、WHT、tail write、decode/FA2 路径 | **大** |

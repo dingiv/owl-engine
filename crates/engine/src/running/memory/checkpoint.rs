@@ -220,7 +220,7 @@ impl Memory {
             if freed >= need_bytes {
                 break;
             }
-            if protect_chain.contains(&key) || protect_sessions.contains(&self.bank.session_of(key))
+            if protect_chain.contains(&key) || protect_sessions.contains(&self.bank.block_session(key))
             {
                 continue;
             }
@@ -254,7 +254,7 @@ impl Memory {
                 }
                 let sid = self
                     .bank
-                    .snap_session_info(key)
+                    .snap_session(key)
                     .map(|(session, _)| session)
                     .unwrap_or(0);
                 if protect_sessions.contains(&sid) || protect_snaps.contains(&key) {
@@ -291,8 +291,8 @@ impl Memory {
             .iter()
             .filter(|h| {
                 let key = owl_store::SnapKey::at_boundary(**h);
-                self.bank.snap_durability(key) == Some(owl_store::state::SnapDurability::Durable)
-                    && self.bank.state_locate(key) != Some(owl_store::Tier::Disk)
+                self.bank.snap_durability(key) == Some(owl_store::SnapDurability::Durable)
+                    && self.bank.snap_locate(key) != Some(owl_store::Tier::Disk)
             })
             .count();
         n.saturating_mul(self.bank.snap_file_bytes())
@@ -338,11 +338,11 @@ impl Memory {
         if !self.bank.disk_enabled() {
             return Ok(());
         }
-        let ledger0 = self.kv_ledger_brief();
+        let ledger0 = self.bank.kv_ledger_brief();
         owl_shared::log_debug!(
             "kv-move",
             "shutdown-flush begin sessions={} disk_kv={} disk_snap={} | {}",
-            self.bank.sessions_iter().count(),
+            self.bank.session_count(),
             self.bank.disk_used_bytes(),
             self.bank.snap_disk_used_bytes(),
             ledger0
@@ -379,7 +379,7 @@ impl Memory {
             .collect();
         items.extend(
             self.bank
-                .sessions_iter()
+                .iter_sessions()
                 .filter(|s| !s.tokens.is_empty() && !active_ids.contains(&s.id))
                 .map(|s| {
                     // 每个会话用自己的最后一个持久快照，而不是“最新会话”的。
@@ -420,12 +420,12 @@ impl Memory {
         let mut first_err: Option<ModelError> = None;
         let n = items.len();
         for (sid, tokens, tags, _) in items {
-            // 设备有 GDN 快照但快照盘腿没接线：KV 单独落盘不可复用
+            // 设备有 GDN 快照但快照盘层没接线：KV 单独落盘不可复用
             // （`reuse_face` 要求尾边界有状态快照），不制造假持久化。
             if snap_gate && !self.bank.snap_disk_enabled() {
                 owl_shared::log_warn!(
                     "store",
-                    "优雅关停跳过 session={sid:#x}: 设备有 GDN 快照但快照盘腿未接线（KV 不能单独持久化）"
+                    "优雅关停跳过 session={sid:#x}: 设备有 GDN 快照但快照盘层未接线（KV 不能单独持久化）"
                 );
                 continue;
             }
@@ -496,7 +496,7 @@ impl Memory {
                     .find(|(_, h)| {
                         self.bank
                             .snap_durability(owl_store::SnapKey::at_boundary(**h))
-                            == Some(owl_store::state::SnapDurability::Durable)
+                            == Some(owl_store::SnapDurability::Durable)
                     })
                     .map(|(i, _)| i + 1)
                     .unwrap_or(0);
@@ -639,7 +639,7 @@ impl Memory {
             self.bank.disk_used_bytes(),
             self.bank.snap_disk_used_bytes(),
             ledger0,
-            self.kv_ledger_brief()
+            self.bank.kv_ledger_brief()
         );
         match first_err {
             Some(e) => Err(e),
@@ -662,7 +662,7 @@ impl Memory {
         prefix: &[owl_store::ChainHash],
         protect_sessions: &[u64],
     ) -> Result<bool> {
-        use owl_store::state::SnapDurability;
+        use owl_store::SnapDurability;
         use owl_store::Tier;
         if !self.bank.snap_disk_enabled() {
             return Ok(false);
@@ -673,12 +673,12 @@ impl Memory {
             if self.bank.snap_durability(key) != Some(SnapDurability::Durable) {
                 continue;
             }
-            let moved = match self.bank.state_locate(key) {
+            let moved = match self.bank.snap_locate(key) {
                 Some(Tier::Disk) => true, // 已在盘(=可当复用点)
                 Some(Tier::Host) => {
-                    let rel = &mut self.bank;
+                    let bank = &mut self.bank;
                     crate::mem::disk_runtime::spill_snap(
-                        rel,
+                        bank,
                         self.host.disk_mut(),
                         key,
                         protect_sessions,
@@ -694,9 +694,9 @@ impl Memory {
                     if let Some(pr) = device.peer.as_mut() {
                         pr.pool.snap_clear_slot(slot);
                     }
-                    let rel = &mut self.bank;
+                    let bank = &mut self.bank;
                     crate::mem::disk_runtime::spill_snap(
-                        rel,
+                        bank,
                         self.host.disk_mut(),
                         key,
                         protect_sessions,

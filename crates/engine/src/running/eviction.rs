@@ -55,7 +55,7 @@ impl<D: DeviceClient> Engine<D> {
                 signals.summary()
             );
         }
-        let (slots, snap_bytes, host_kv, host_snap) = self.memory.pressure_need(&signals);
+        let (slots, snap_bytes, host_kv, host_snap) = self.memory.bank.pressure_need(&signals);
         if host_kv > 0 || host_snap > 0 {
             // **先腾宿主**：宿主腿满时若先压池，轮一会把设备块继续往宿主塞。
             owl_shared::log_warn!(

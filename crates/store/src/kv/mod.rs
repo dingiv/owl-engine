@@ -1,4 +1,4 @@
-//! attention 块腿(`KvStore`)—— **槽池 + 内容身份前缀树**的组合(设计卷 §3.1)。
+//! attention KV 块账房(`KvStore`)—— **槽池 + 内容身份前缀树**的组合(设计卷 §3.1)。
 //!
 //! 本模块是 S3 第一刀的落点:把 engine 现行**两本账**
 //! (`blocks.rs::BlockManager` 的槽引用/自由队列 + `prefix_cache.rs` 的内容前缀树)
@@ -23,7 +23,7 @@
 //! # 宿主承载(本刀只立形态,搬运在下一刀)
 //!
 //! 树条目持 `slot: Option<u32>`:`Some` = 设备上有副本;`None` = 内容在 host 层
-//! (`Rel::offload_block` 之后)。匹配面对未绑定格返回 `slot = None`,
+//! (`StoreCore::offload_block` 之后)。匹配面对未绑定格返回 `slot = None`,
 //! 上层据此在**段边界**回灌(`arch.md` 律③)。
 
 pub mod chain;
@@ -36,14 +36,14 @@ use slot::SlotPool;
 
 use crate::error::{StoreError, StoreResult};
 use crate::id::ChainHash;
-use crate::policy::{EvictCandidate, Leg};
+use crate::policy::{EvictCandidate, ResourceDomain};
 use crate::tier::Tier;
 use tree::PrefixTree;
 
 pub use chain::{hash_block, tail_hash, BlockTag, ChainCursor};
 pub use tree::{MatchedBlock, PrefixMatch};
 
-/// 登记/驱逐的结果(上层据此维护跨腿台账 [`crate::tier::TierLedger`]）。
+/// 登记/驱逐的结果(上层据此维护跨账域台账 [`crate::tier::TierLedger`]）。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CacheUpdate {
     /// 新进缓存(设备绑定 +1)的块身份。
@@ -53,7 +53,7 @@ pub struct CacheUpdate {
     pub evicted: Vec<(ChainHash, Option<u32>)>,
     /// **重绑定后需弃置宿主副本的块**(2026-10-20):树条目在 host
     /// (`slot=None`),本次重算写回设备并重绑 ⇒ 宿主那份已成幽灵,
-    /// 上层须弃置(`Rel::register_chain*` 的 `host.evict`)。
+    /// 上层须弃置(`StoreCore::register_chain*` 的 `host.evict`)。
     pub host_drop: Vec<ChainHash>,
 }
 
@@ -64,7 +64,7 @@ impl CacheUpdate {
     }
 }
 
-/// attention 块腿统计(报告面)。
+/// attention KV 块账房统计(报告面)。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KvStats {
     /// 槽总容量。
@@ -73,9 +73,9 @@ pub struct KvStats {
     pub slots_free: usize,
     /// 缓存驻留块数(树条目)。
     pub cached_blocks: usize,
-    /// 其中 `slot = None` 的块数（`KvStore` 原生；`Rel::report` 会扣除盘上-only）。
+    /// 其中 `slot = None` 的块数（`KvStore` 原生；`StoreCore::report` 会扣除盘上-only）。
     pub host_blocks: usize,
-    /// 其中盘上驻留的块数（`Rel::report` 从 DiskTier 合并；`KvStore` 原生看不到）。
+    /// 其中盘上驻留的块数（`StoreCore::report` 从 DiskTier 合并；`KvStore` 原生看不到）。
     pub disk_blocks: usize,
     /// 缓存驻留字节(GPU 绑定块 × 单块字节)。
     pub gpu_bytes: usize,
@@ -157,7 +157,7 @@ fn hist_idx(refs: u32) -> usize {
     (refs as usize).min(8)
 }
 
-/// attention 块腿(槽池 + 前缀树)。
+/// attention KV 块账房(槽池 + 前缀树)。
 pub struct KvStore {
     /// **会话归属**(链 → session id;2026-10-19 会话感知淘汰;0/缺省 = 无归属)。
     /// 共享前缀的块归**最后登记它的会话**(最近的会话更相关)。
@@ -170,7 +170,7 @@ pub struct KvStore {
     hits: u64,
     misses: u64,
     evicted: u64,
-    /// **离树但盘上还有副本**的块（孤儿盘文件；`Rel` 在安全点取走并出账）。
+    /// **离树但盘上还有副本**的块（孤儿盘文件；`StoreCore` 在安全点取走并出账）。
     disk_orphans: Vec<ChainHash>,
 }
 
@@ -223,10 +223,6 @@ impl KvStore {
         self.pool.free()
     }
 
-    /// 缓存启用?
-    pub fn cache_enabled(&self) -> bool {
-        self.tree.enabled()
-    }
 
     /// 覆盖 `target_len` token 的块表长度。
     fn blocks_for(&self, target_len: usize) -> usize {
@@ -271,7 +267,7 @@ impl KvStore {
     /// 归还会话整条块表(逆序减引用;共享块自然只剩减引用)。
     /// 归还会话块表(逐槽 `decref`)。
     ///
-    /// **占位符跳过**(B-3e-2;2026-10-18):`slot = u32::MAX`([`crate::leg::HOST_PLACEHOLDER`])
+    /// **占位符跳过**(B-3e-2;2026-10-18):`slot = u32::MAX`([`crate::kv_block_store::HOST_PLACEHOLDER`])
     /// 表示"该块内容在宿主层、无设备槽"(部分驻留档的链洞)。
     /// 拿它去 `decref` = 触碰越界槽(实测踩:`槽 4294967295 越界`)——
     /// **没有设备槽就没有引用可还**,按定义跳过。
@@ -281,7 +277,7 @@ impl KvStore {
         let capacity = self.pool.capacity();
         let mut seen = std::collections::BTreeSet::new();
         for &slot in table.iter().rev() {
-            if crate::leg::is_host_placeholder(slot) {
+            if crate::kv_block_store::is_host_placeholder(slot) {
                 continue;
             }
             if slot as usize >= capacity {
@@ -301,7 +297,7 @@ impl KvStore {
             }
         }
         for &slot in table.iter().rev() {
-            if crate::leg::is_host_placeholder(slot) {
+            if crate::kv_block_store::is_host_placeholder(slot) {
                 continue;
             }
             self.pool.decref(slot)?;
@@ -325,18 +321,6 @@ impl KvStore {
             .ok_or_else(|| StoreError::Invariant(format!("块 {chain:?} 无设备绑定(已在 host 层)")))
     }
 
-    /// **换出前置检查**(失败快于搬运):条目在 + 设备绑定 + 引用数 = 1(缓存独占)。
-    /// 还有会话在用 = 活跃面,响亮拒(设计卷 §10.4 律⑤)。
-    pub fn ensure_offloadable(&self, chain: ChainHash) -> StoreResult<u32> {
-        let slot = self.bound_slot(chain)?;
-        let refs = self.pool.refs(slot);
-        if refs != 1 {
-            return Err(StoreError::Busy(format!(
-                "块 {chain:?}(槽 {slot})仍被 {refs} 个持有者引用,不可下沉(活跃面)"
-            )));
-        }
-        Ok(slot)
-    }
 
     /// 某槽当前引用数(驱逐前置检查用)。
     pub fn slot_refs(&self, slot: u32) -> u32 {
@@ -525,7 +509,7 @@ impl KvStore {
     /// 语义边界:
     /// - **只掉树里的绑定引用**(`slot` 有值 ⇒ `decref`);调用方须已给这些槽
     ///   加了**自己的**会话引用,否则引用归零 = 槽被回收;
-    /// - 宿主副本由 `Rel::drop_chain` 一并丢(内容已不成立);
+    /// - 宿主副本由 `StoreCore::drop_chain` 一并丢(内容已不成立);
     /// - 不碰槽内容(那是调用方的事);不在树 = `false`(幂等)。
     pub fn drop_chain(&mut self, chain: ChainHash) -> StoreResult<bool> {
         self.note_disk_orphan(chain);
@@ -637,7 +621,7 @@ impl KvStore {
     }
 
     /// **宿主层削减候选**(宿主满、内容真丢时的次序;`plan_capacity` 轮零与
-    /// `BlockLeg::host_relieve` 共用)。
+    /// `KvBlockStore::host_relieve` 共用)。
     ///
     /// 两条结构律:
     /// 1. **只从叶向内削**(与 `evict_candidates` 同源):先删链尾,父块自然成为
@@ -869,14 +853,14 @@ impl KvStore {
         Ok(batch)
     }
 
-    /// 驱逐候选(**叶 + 未被保护**;两腿候选合并由关系层做)。
+    /// 驱逐候选(**叶 + 未被保护**;两个账域候选合并由StoreCore 组合核心做)。
     pub fn evict_candidates(&self, protect: &[ChainHash]) -> Vec<EvictCandidate> {
         self.tree
             .leaves()
             .into_iter()
             .filter(|(chain, _, _)| !protect.contains(chain))
             .map(|(chain, last_use, slot)| EvictCandidate {
-                leg: Leg::Kv,
+                domain: ResourceDomain::Kv,
                 tier: if slot.is_some() {
                     Tier::Gpu
                 } else {
@@ -893,35 +877,8 @@ impl KvStore {
             .collect()
     }
 
-    /// **软保护候选**：与 [`Self::evict_candidates`] 相同，但保护块**仍入候选**，
-    /// 只带高权重；Host/Disk 可以降级它，Drop 由上层 `protected_tail_span` 兜底。
-    pub fn evict_candidates_soft(&self, protect: &[ChainHash]) -> Vec<EvictCandidate> {
-        self.tree
-            .leaves()
-            .into_iter()
-            .map(|(chain, last_use, slot)| EvictCandidate {
-                leg: Leg::Kv,
-                tier: if slot.is_some() {
-                    Tier::Gpu
-                } else {
-                    Tier::Host
-                },
-                bytes: self.block_bytes,
-                last_use,
-                protect_weight: if protect.contains(&chain) {
-                    crate::policy::PROTECT_WEIGHT
-                } else {
-                    0
-                },
-                chain: Some(chain),
-                snap: None,
-                session: self.session_of(chain),
-                depth: self.depth_of(chain),
-            })
-            .collect()
-    }
 
-    /// **标记条目在宿主层**(S6:KP 腿的盘层搬运用):摘掉设备绑定(**槽还池**),
+    /// **标记条目在宿主层**(S6:KP 账域的盘层搬运用):摘掉设备绑定(**槽还池**),
     /// 条目留在树里(`locate` 从此归 `Tier::Host`)。返回原绑定槽(若有)。
     pub fn mark_host(&mut self, chain: ChainHash) -> StoreResult<Option<u32>> {
         match self.tree.set_slot(chain, None) {
@@ -938,7 +895,7 @@ impl KvStore {
     /// **盘上孤儿**：刚刚离树、但盘上仍有副本的块身份。
     ///
     /// 树是身份索引：条目一离树，盘文件就再也匹配不到（内容不可达、却仍占
-    /// 盘预算）。`Rel` 在安全点取走这份名单，去盘层出账并把路径交给 engine
+    /// 盘预算）。`StoreCore` 在安全点取走这份名单，去盘层出账并把路径交给 engine
     /// 删除（store 不做 I/O）。
     pub fn take_disk_orphans(&mut self) -> Vec<ChainHash> {
         std::mem::take(&mut self.disk_orphans)
@@ -951,12 +908,12 @@ impl KvStore {
         }
     }
 
-    /// **盘上有该内容副本**（树上的盘层标记；由 `Rel` 在盘层 spill/evict 时维护）。
+    /// **盘上有该内容副本**（树上的盘层标记；由 `StoreCore` 在盘层 spill/evict 时维护）。
     pub fn is_disk_backed(&self, chain: ChainHash) -> bool {
         self.tree.get(chain).is_some_and(|e| e.on_disk)
     }
 
-    /// 标记/清除盘层副本（`Rel` 的盘层 commit 唯一调用点）。
+    /// 标记/清除盘层副本（`StoreCore` 的盘层 commit 唯一调用点）。
     pub fn set_disk_backed(&mut self, chain: ChainHash, on_disk: bool) {
         self.tree.set_disk(chain, on_disk);
     }
@@ -1178,7 +1135,7 @@ impl KvStore {
             hits: self.hits,
             misses: self.misses,
             evicted: self.evicted,
-            // 真源在宿主层(`KvStore` 看不到)⇒ 留 0,由 `Rel::report` 合并。
+            // 真源在宿主层(`KvStore` 看不到)⇒ 留 0,由 `StoreCore::report` 合并。
             host_duplicate_landings: 0,
             host_drop_missing: 0,
         }

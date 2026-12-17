@@ -59,9 +59,14 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                     ..StoreOutcome::default()
                 })
             }
-            Acquire::State(StateAcquire::Slot { key }) => {
-                // capture 路径：快照按统一优先级入队，不按活跃会话点名保护。
-                let slot = self.store_state_slot(key, &[], false, false).await?;
+            Acquire::State(StateAcquire::Slot {
+                key,
+                allow_supersede,
+            }) => {
+                // capture/restore 共用唯一选槽入口；保护面与优先级都在 store_state_slot。
+                let slot = self
+                    .store_state_slot(key, &[], allow_supersede, false)
+                    .await?;
                 Ok(StoreOutcome {
                     state_slot: slot,
                     ..StoreOutcome::default()
@@ -70,7 +75,7 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
         }
     }
 
-    /// **状态腿就位**（原 H7 三段直呼）：Gpu 直接命中；Host/Disk 先找槽再回灌。
+    /// **状态快照域就位**（原 H7 三段直呼）：Gpu 直接命中；Host/Disk 先找槽再回灌。
     /// 返回的槽号经 `StoreOutcome.state_slot` 交给调用方。
     async fn store_state_resident(&mut self, key: owl_store::SnapKey) -> Result<StoreOutcome> {
         let slot = match self.memory.state_locate(key) {
@@ -90,8 +95,8 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
             }
             Some(owl_store::Tier::Disk) => {
                 // **S6**:盘 → 宿主 → 设备(两跳);读回后层账回 Host,再走 Host 分支
-                let rel = &mut self.memory.bank;
-                crate::mem::disk_runtime::fill_snap(rel, key).await?;
+                let bank = &mut self.memory.bank;
+                crate::mem::disk_runtime::fill_snap(bank, key).await?;
                 let slot = self
                     .store_state_slot(key, &[key], true, true)
                     .await?
@@ -164,7 +169,7 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
         let active = self.ingress.active_turn().ok();
         let session_id = active
             .map(|a| a.session_id)
-            .unwrap_or(owl_store::policy::NO_SESSION);
+            .unwrap_or(owl_store::NO_SESSION);
         let (turn_id, active_last_snap) = active.map(|a| (a.id, a.last_snap)).unwrap_or((0, None));
         // **Snap 票**：快照设备槽也进同一本 ReservationLedger（turn 生命周期）。
         // 无活跃 turn（测试/纯 store 路径）⇒ 不发；正常 capture/restore 都有 turn。
@@ -294,7 +299,7 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                         }
                     }
                     // **P0-2**:不再走“只搬 host、失败就 drop”的旁路；
-                    // 用状态腿的同一张票（snap_bytes = 一条快照）。
+                    // 用状态快照域的同一张票（snap_bytes = 一条快照）。
                     let used0 = self.device.snap_used();
                     let snap_bytes = self.memory.snap_file_bytes();
                     if snap_bytes > 0 && allow_offload {
@@ -371,39 +376,40 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
         // (中断路径已把"已写入"写回会话账)。
         // 盘索引/空转拍仍只给 TurnEnd:中断路径要便宜。
         if release.publish && self.device.paged() {
-            self.memory.publish_turn_chain(
-                self.device,
-                self.boot,
-                release.session,
-                turn,
-                release.kind,
-            )?;
+            let page = self.device.dev.pool.geom.page.max(1);
+            match self.memory.bank.publish_session_chain(release.session, page) {
+                Ok(Some(up)) => {
+                    if self.boot.cfg.knobs.probes.debug {
+                        owl_shared::log_debug!(
+                            "dbg prefix",
+                            "register_chain({:?}): 新入={} 逐出={}",
+                            release.kind,
+                            up.inserted.len(),
+                            up.evicted.len()
+                        );
+                    }
+                }
+                Ok(None) => {
+                    owl_shared::log_warn!(
+                        "prefix",
+                        "链发布跳过：session={:#x} turn={turn} 位置账与 token 账不齐（位置签名不可信）",
+                        release.session
+                    );
+                }
+                Err(e) => return Err(e.into()),
+            }
         }
         // ── H3b：盘索引 / 空转拍（只给正常收尾）─────────────────
         if release.kind == ReleaseKind::TurnEnd {
             // **S6.1：盘上链索引**（内容可能还没溢写 ⇒ boot 按内容截断）。
             // 会话账此刻仍在（turn 终局不再抹账）。
             if self.device.paged() && self.memory.bank.disk_enabled() {
-                let toks = self
+                let (toks, tags) = self
                     .memory
                     .bank
-                    .session_opt(release.session)
-                    .map(|s| s.tokens.clone())
+                    .session_chain_for_index(release.session, self.device.page1())
                     .unwrap_or_default();
                 if !toks.is_empty() {
-                    let tags = self
-                        .memory
-                        .bank
-                        .session_opt(release.session)
-                        .map(|s| {
-                            crate::img_evict::block_tags_pos(
-                                s.tokens.len(),
-                                self.device.page1(),
-                                &s.img_spans,
-                                &s.positions,
-                            )
-                        })
-                        .unwrap_or_default();
                     crate::mem::disk_runtime::write_chain_index(
                         &mut self.memory.bank,
                         &toks,
@@ -416,19 +422,6 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                 // 真正落盘挪到空转拍。理由:一次配额写 2400 MiB 是 5 s 量级,
                 // 挂在收口上直接变成 agent 的尾延迟;而空转拍没有人在等回包。
                 // 会话 tokens 在空转拍仍可取(会话未出表),不影响链取址。
-                let tags = self
-                    .memory
-                    .bank
-                    .session_opt(release.session)
-                    .map(|s| {
-                        crate::img_evict::block_tags_pos(
-                            s.tokens.len(),
-                            self.device.page1(),
-                            &s.img_spans,
-                            &s.positions,
-                        )
-                    })
-                    .unwrap_or_default();
                 self.telemetry
                     .hk
                     .arm_kv_checkpoint(release.session, toks, tags);
@@ -449,7 +442,7 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
 
         // ── H6：表/引用归零（会话账留着；只还设备表） ----------------------
         {
-            let r = self.memory.release_turn_table(release.session);
+            let r = self.memory.bank.release_turn_table(release.session);
             match (release.kind, r) {
                 (_, Ok(())) => {}
                 // 正常收尾：表释放失败 = turn 失败（当前 complete 语义）
@@ -505,7 +498,7 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                 owl_shared::log_warn!("store", "turn {turn} 收尾:抽干 peer 解释器块池失败: {e}");
             }
         }
-        self.memory.n4_report_unreturned(turn)?;
+        self.memory.bank.report_unreturned(turn)?;
         let force = self
             .memory
             .n4_force_release(self.ingress, self.device, turn)
@@ -547,7 +540,7 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
         Ok(StoreOutcome::default())
     }
 
-    /// **后场维护**：Idle 的状态腿目标由宿主余位补；Pressure 只带显式 snap_bytes。
+    /// **后场维护**：Idle 的状态快照域目标由宿主余位补；Pressure 只带显式 snap_bytes。
     async fn store_maintain(&mut self, maintain: Maintain) -> Result<StoreOutcome> {
         // Idle 面没有客户端在等，把宿主落页成本前置到这里。
         if matches!(maintain, Maintain::Idle(_)) {
@@ -584,7 +577,7 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
         }
         let need = match maintain {
             Maintain::Idle(slots) => {
-                // 状态腿目标 = 一条快照（宿主有位才要；宿主关/满时给 0，
+                // 状态快照域目标 = 一条快照（宿主有位才要；宿主关/满时给 0，
                 // 不产生永远凑不够的 deny）。
                 //
                 // **TTFT 红线（2026-12-21）**：这条目标会让 engine 在单线程泵里
@@ -682,15 +675,6 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
         // **分相计时**(2026-11-01 P1 回灌提速):整链回灌的天花板在哪一段 ——
         // 盘→宿主(读+拷贝) / plan / swap(主机→设备) / commit。每次 ≥64 块打一行,
         // 千块级回灌的调优全靠这三个数。
-        // **窗口式回灌**(2026-11-01 P1 提速):整链一次性回灌时,
-        // ① 盘→宿主是每块一次线程跳(0.96 GB/s)、② pinned staging 一次
-        // `cudaHostAlloc` 要 2 GiB 级(~1.3 s/rank)、③ peak 宿主/显存都顶满。
-        // 切成窗口后:staging 只有 `W × block_bytes`,第一次分配后**池内复用**,
-        // 读盘走批量口,三笔一起降。W 取 1024 块(≈512 MiB/rank 档)。
-        // 死代码豁免(2026-11-02 clippy 清理):盘→宿主回灌的分段宽度档位;批量并行读上线后
-        // 由 `disk_io::read_blocks` 内部定窗,这里留作对照/回归的显式口径。
-        #[allow(dead_code)]
-        const LOAD_WINDOW_BLOCKS: usize = 1024;
         let need_slots = chains.len();
         let block_bytes = self.device.block_bytes();
         let load_bytes = need_slots
@@ -699,27 +683,19 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
         // **Load / Temp 票**（同一本 ReservationLedger）：
         // - Load = 回灌块占用的设备槽；consume 标记已兑现；
         // - Temp = 本次回灌的周转额度；turn 收尾统一归还。
-        // 两者都不进 ActiveFloor 的 KV 准入面（`Rel::reserved_slots` 按 kind 过滤）。
-        let load_grant = self.memory.bank.reserve_load(req.turn, need_slots)?;
+        // 两者都不进 ActiveFloor 的 KV 准入面（`StoreCore::reserved_slots` 按 kind 过滤）。
         self.memory
             .bank
-            .consume_capacity(load_grant.id, need_slots, load_bytes)?;
-        let temp_grant = self
-            .memory
-            .bank
-            .reserve_temp(req.turn, need_slots, load_bytes)?;
-        self.memory
-            .bank
-            .consume_capacity(temp_grant.id, need_slots, load_bytes)?;
+            .open_load_grants(req.turn, need_slots, load_bytes)?;
         let mut applied = owl_store::Applied::default();
         // 设备槽先腾够：`Need.slots` 是需求，`plan_capacity` 会按当前 free 折算缺口。
         if self.memory.slots_free() < need_slots {
             // **本批待回灌链必须进保护面**：腾设备槽时若按默认“可启动队列”
             // 保护面，计划会把本批宿主块挑成 victim（Host/Disk/Drop），
             // 随后的 `plan_onload` 必撞 `身份未登记:块 … 不在宿主层`。
-            let protect =
-                self.ingress
-                    .busy_protect(&mut self.memory.bank, &chains, &[])?;
+            let protect = self
+                .ingress
+                .busy_protect(&mut self.memory.bank, &chains, &[])?;
             applied = self
                 .pool_housekeeping_scoped(
                     owl_store::Need::kv(need_slots, owl_store::NeedWhy::Grow),
@@ -743,7 +719,7 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
         // **回灌前置硬校验**（不把 store 的 Unknown 当控制流）：
         // 盘→宿主/腾位之后，本批每个身份都必须真的在宿主层；否则宁可
         // 在这里带块名失败，也不让 `plan_onload` 在半途留下不完整账。
-        if let Some(missing) = chains.iter().find(|c| !self.memory.bank.host_contains(**c)) {
+        if let Some(missing) = chains.iter().find(|c| !self.memory.bank.kv_host_contains(**c)) {
             return Err(ModelError::Msg(format!(
                 "回灌前置:块 {missing:?} 不在宿主层（本批 {} 块；腾位/回填后仍缺失）",
                 chains.len()
@@ -786,8 +762,10 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                     Err(e) => return Err(e.into()),
                 }
             }
-            plan.ok_or_else(|| ModelError::EngineInvariant {
-                what: format!("回灌计划槽不足:批 {} 块，二次腾位后仍无槽", chains.len()),
+            plan.ok_or_else(|| ModelError::PoolExhausted {
+                pool: format!("KV 回灌槽(批 {} 块)", chains.len()),
+                needed: chains.len() as u64,
+                available: self.memory.slots_free() as u64,
             })?
         };
         let d_plan = t_plan.elapsed();
@@ -946,17 +924,10 @@ impl<D: DeviceClient> Engine<D> {
         key: owl_store::SnapKey,
         allow_supersede: bool,
     ) -> Result<Option<u32>> {
-        StoreRuntime {
-            boot: &self.boot,
-            ingress: &mut self.ingress,
-            memory: &mut self.memory,
-            device: &mut self.device,
-            telemetry: &mut self.telemetry,
-            #[cfg(test)]
-            fault_drop_capture_victim: &mut self.fault_drop_capture_victim,
-        }
-        .store_state_slot(key, &[], allow_supersede, false)
-        .await
+        let out = self
+            .store_hook(StoreHook::state_slot(key, allow_supersede))
+            .await?;
+        Ok(out.state_slot)
     }
 
     /// 同 [`Self::pool_housekeeping`]，但带显式保护面（启动依赖）。

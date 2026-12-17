@@ -48,7 +48,7 @@ store 侧新增扁平登记（免 N×hkv×dim 个 `MeanKEntry` 堆分配）：
 
 ```text
 MeanKIndex::register_flat(block, Vec<u16>)
-Rel::index_register_flat(...)
+StoreCore::index_register_flat(...)
 ```
 
 ### P1：廉价边界不 D2H，完整召回前一次补齐

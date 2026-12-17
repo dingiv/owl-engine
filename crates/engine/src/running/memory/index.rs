@@ -27,7 +27,7 @@ impl Memory {
         if items.is_empty() {
             return Ok(());
         }
-        let Some(ix_geom) = self.bank.index().map(|i| i.geometry()) else {
+        let Some(ix_geom) = self.bank.index_geometry() else {
             return Ok(()); // 索引未注册(未开采集)
         };
         let (dim, layers, kv_heads) = ix_geom;
@@ -45,7 +45,7 @@ impl Memory {
         let k_scale_bytes = k_scale_elems * std::mem::size_of::<u16>();
         let todo: Vec<&(owl_store::ChainHash, usize, usize)> = items
             .iter()
-            .filter(|(h, _, _)| !self.bank.index().is_some_and(|i| i.contains(*h)))
+            .filter(|(h, _, _)| !self.bank.index_contains(*h))
             .collect();
         if todo.is_empty() {
             return Ok(());

@@ -31,7 +31,7 @@ prefill chunk 的中间节点后停止 `[tp] AR 注入`，rank1 继续发完剩�
    的空闲表整批 `drain()` 并真 free 到 server，随后重试一次（保底自救；
    live 块不动）。
 3. `crates/engine/src/running/device.rs::set_phase`：同步设置 `peer` 的
-   `RankDev.phase` 与 `peer.graphs` 相位，消除 TP 两 rank AR leg 选择
+   `RankDev.phase` 与 `peer.graphs` 相位，消除 TP 两 rank AR kv_blocks 选择
    （`ar2_cap` 384KiB vs 256KiB）的相位分叉。
 
 ## 验证

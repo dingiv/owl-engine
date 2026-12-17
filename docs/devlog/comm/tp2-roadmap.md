@@ -103,7 +103,7 @@ B 轴覆盖率与选择层)。干跑合并 = **28 文件 / 94 冲突块**,其中
 - **显式 Result 上抛**(主线裁决,panic 面 115→19):`.expect("active")` →
   `ok_or_else(|| ModelError::EngineInvariant { what: .. })?` —— 我方新代码(tp/phases/prefill_chunk/spec/draft)
   内所有 `expect/unwrap` 按此收口;
-- **store 块腿迁移**:`bank.blocks_m.cache_seq(..)` → `bank.rel.leg.register_chain(..)`(返回 up/evicted 账),
+- **store KV 块账房迁移**:`bank.blocks_m.cache_seq(..)` → `bank.core.kv_blocks.register_chain(..)`(返回 up/evicted 账),
   以及主线新的池/图访问面。
 
 **验收(与主线自己的大重构同级)**:
@@ -118,7 +118,7 @@ B 轴覆盖率与选择层)。干跑合并 = **28 文件 / 94 冲突块**,其中
 **已完成的前期工作(重做很快)**:干跑时已解过八个文件的冲突并过 `cargo check -p owl-shared`:
 `Cargo.toml`(取主线:删 `crates/graph`、加 `crates/store`)· `engine/Cargo.toml`(取主线:
 `owl-store`/`owl-cpu`)· `charter.md`(我方:`comm` 已并入 `cuda/src/comm`)· `sampler.rs`(取主线)·
-`exec/turn_end.rs`(取主线:store 块腿迁移)· `models/kernel.rs`(**两边都要**)·
+`exec/turn_end.rs`(取主线:store KV 块账房迁移)· `models/kernel.rs`(**两边都要**)·
 `kernels/client/mod.rs`(**两边都要**:视觉塔 ragged 锁表)· `shared/device.rs`(**两边都要**:
 BAR1 详查 + `test_device_bdf`;注意 git 会把我方函数的闭合括号当**公共行**)。
 

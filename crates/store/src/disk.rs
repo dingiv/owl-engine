@@ -41,7 +41,7 @@ use crate::shared_budget::SharedTierBudgetRef;
 
 /// 磁盘层的键:内容身份 → **文件名**(可逆)。
 ///
-/// 名字里带腿前缀(`kv-` / `snap-`)⇒ 同一目录可混放两条腿,重启扫描不会串腿。
+/// 名字里带账域前缀(`kv-` / `snap-`)⇒ 同一目录可混放两个账域,重启扫描不会串账域。
 pub trait DiskKey: Ord + Copy + std::fmt::Debug {
     /// 文件名主干(不含 `.bin`)。
     fn stem(self) -> String;
@@ -152,9 +152,9 @@ impl AdoptReport {
 pub struct DiskTier<K = ChainHash> {
     root: PathBuf,
     block_bytes: usize,
-    /// 本层上限；共享档 = 两腿总池（真实占用由 `shared` 记）。
+    /// 本层上限；共享档 = 两个账域总池（真实占用由 `shared` 记）。
     budget_bytes: usize,
-    /// **跨腿共享预算**（`None` = 本层独占的旧式预算）。
+    /// **跨账域共享预算**（`None` = 本层独占的旧式预算）。
     shared: Option<SharedTierBudgetRef>,
     resident: BTreeMap<K, DiskEntry>,
     used: usize,
@@ -189,7 +189,7 @@ impl<K: DiskKey> DiskTier<K> {
         })
     }
 
-    /// **共享档构造**：`budget_bytes` = 两腿总池；本层不再单独切分。
+    /// **共享档构造**：`budget_bytes` = 两个账域总池；本层不再单独切分。
     pub fn new_shared(
         root: impl Into<PathBuf>,
         block_bytes: usize,
@@ -202,7 +202,7 @@ impl<K: DiskKey> DiskTier<K> {
             .lock()
             .map_err(|_| StoreError::Invariant("共享层预算锁中毒".into()))?
             .total_bytes();
-        // 共享档允许“本腿单块 > 总池”（该腿永远借不到，但另一腿仍可用）。
+        // 共享档允许“本账域单块 > 总池”（该账域永远借不到，但另一个账域仍可用）。
         Ok(Self {
             root: root.into(),
             block_bytes,
@@ -225,7 +225,7 @@ impl<K: DiskKey> DiskTier<K> {
         self.block_bytes
     }
 
-    /// 本层上限(0 = 关层；共享档 = 两腿总池)。
+    /// 本层上限(0 = 关层；共享档 = 两个账域总池)。
     pub fn budget_bytes(&self) -> usize {
         self.budget_bytes
     }
@@ -675,7 +675,7 @@ mod tests {
     }
 
     #[test]
-    fn file_names_round_trip_per_leg() {
+    fn file_names_round_trip_per_domain() {
         let c = ChainHash::new(0xDEAD_BEEF);
         assert_eq!(c.stem(), "kv-00000000deadbeef");
         assert_eq!(ChainHash::parse_stem(&c.stem()), Some(c));
@@ -693,7 +693,7 @@ mod tests {
             DiskTier::<SnapKey>::key_of_file("snap-0000000000000007.bin"),
             Some(s)
         );
-        // 腿前缀不串(kv 文件不能被 snap 层解析)
+        // 账域前缀不串(kv 文件不能被 snap 层解析)
         assert_eq!(
             DiskTier::<SnapKey>::key_of_file("kv-0000000000000007.bin"),
             None
@@ -844,7 +844,7 @@ mod tests {
         assert_eq!(d.resident_count(), 1);
     }
 
-    /// 2026-11-18 共享盘池：KV 与快照两腿吃同一本预算，合计不得超发。
+    /// 2026-11-18 共享盘池：KV 与快照两个账域吃同一本预算，合计不得超发。
     #[test]
     fn shared_budget_is_one_pool_across_kv_and_snap() {
         let shared = crate::shared_budget::SharedTierBudget::new(2 * BLK);
@@ -858,12 +858,12 @@ mod tests {
         let k = SnapKey::at_boundary(ChainHash::new(2));
         let p = snap.plan_spill(k).expect("快照计划");
         snap.commit_spill(&p).expect("快照落账");
-        assert_eq!(kv.free_slots().expect("盘空闲槽"), 0, "两腿合计吃满总池");
-        assert_eq!(snap.free_slots().expect("盘空闲槽"), 0, "两腿合计吃满总池");
+        assert_eq!(kv.free_slots().expect("盘空闲槽"), 0, "两个账域合计吃满总池");
+        assert_eq!(snap.free_slots().expect("盘空闲槽"), 0, "两个账域合计吃满总池");
         assert!(
             snap.plan_spill(SnapKey::at_boundary(ChainHash::new(3)))
                 .is_err(),
-            "总池满 ⇒ 任一腿都不得超发"
+            "总池满 ⇒ 任一个账域都不得超发"
         );
     }
 }

@@ -36,7 +36,7 @@ use owl_cpu::CpuFace;
 use owl_iface::contract::Dtype;
 use owl_iface::DeviceClient;
 use owl_store::{
-    plan_capacity, BlockClass, BlockLeg, ChainHash, EvictOut, LegConfig, LruPolicy, Need, NeedWhy,
+    plan_capacity, BlockClass, KvBlockStore, ChainHash, EvictOut, KvBlockConfig, LruPolicy, Need, NeedWhy,
     PieceSpec, PoolLayout, Room, SnapDurability, SnapKey, SnapRole, StateStore, Tier,
 };
 
@@ -62,14 +62,14 @@ async fn pieces(face: &mut CpuFace, slots: usize) -> Vec<PieceSpec> {
     out
 }
 
-/// 开一条 KV 腿并把设备槽**全部占满**（每条链 1 块）。
+/// 开一条 KV 块账房并把设备槽**全部占满**（每条链 1 块）。
 async fn saturate_device(
     face: &mut CpuFace,
     slots: usize,
     host_bytes: usize,
-) -> (BlockLeg, Vec<ChainHash>) {
+) -> (KvBlockStore, Vec<ChainHash>) {
     let ps = pieces(face, slots).await;
-    let mut l = BlockLeg::open(LegConfig {
+    let mut l = KvBlockStore::open(KvBlockConfig {
         slots,
         block_tokens: PAGE_TOKENS,
         block_bytes: BLOCK_BYTES,
@@ -78,7 +78,7 @@ async fn saturate_device(
         class: BlockClass::KvPage,
         label: "scenarios",
     })
-    .expect("开腿");
+    .expect("构造块账房");
     l.attach_pool(PoolLayout {
         class: BlockClass::KvPage,
         epoch: 1,

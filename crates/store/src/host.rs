@@ -260,14 +260,14 @@ impl Drop for HostBlock {
 
 /// 宿主层(有界 + 可驱逐 + 缓冲复用)。`free_cap` = 空转缓冲保留上限。
 ///
-/// **键泛型**(S2):KV 腿按 `ChainHash`(内容身份)驻留,状态腿按 [`SnapKey`]
-/// (块边界身份)—— 两腿各自一本账,键类型把"混用"挡在类型上。
+/// **键泛型**(S2):KV 块账房按 `ChainHash`(内容身份)驻留,状态快照域按 [`SnapKey`]
+/// (块边界身份)—— 两个账域各自一本账,键类型把"混用"挡在类型上。
 #[derive(Debug)]
 pub struct HostTier<K = ChainHash> {
     block_bytes: usize,
-    /// 本层上限；共享档 = 两腿总预算（真实占用由 `shared` 记）。
+    /// 本层上限；共享档 = 两个账域总预算（真实占用由 `shared` 记）。
     budget_bytes: usize,
-    /// **跨腿共享预算**（`None` = 本层独占的旧式预算）。
+    /// **跨账域共享预算**（`None` = 本层独占的旧式预算）。
     shared: Option<SharedTierBudgetRef>,
     free_cap: usize,
     resident: BTreeMap<K, HostBlock>,
@@ -277,7 +277,7 @@ pub struct HostTier<K = ChainHash> {
     /// **同身份重复落地**次数(账漂指纹;2026-10-24 粘性毒化案新增)。
     ///
     /// 判据：`K` 是内容寻址链哈希 ⇒ 同身份 = 同内容，落地幂等可合并；
-    /// 但这个计数非零意味着**上游两条腿账对不上**(典型成因：重绑设备时
+    /// 但这个计数非零意味着**上游两个账域账对不上**(典型成因：重绑设备时
     /// 没丢旧宿主副本)，必须当告警看，不是当正常路径看。
     duplicate_landings: u64,
     /// 大页提示未生效的块数(可观测面;0 = 全部生效)。
@@ -326,7 +326,7 @@ impl<K: HostKey> HostTier<K> {
         })
     }
 
-    /// **共享档构造**：`budget_bytes` = 两腿总预算；本层不再单独切分。
+    /// **共享档构造**：`budget_bytes` = 两个账域总预算；本层不再单独切分。
     pub fn new_shared(block_bytes: usize, shared: SharedTierBudgetRef) -> StoreResult<Self> {
         if block_bytes == 0 {
             return Err(StoreError::Invariant("宿主层块字节为 0".into()));
@@ -335,7 +335,7 @@ impl<K: HostKey> HostTier<K> {
             .lock()
             .map_err(|_| StoreError::Invariant("共享层预算锁中毒".into()))?
             .total_bytes();
-        // 共享档允许“本腿单块 > 总池”（该腿永远借不到，但另一腿仍可用）；
+        // 共享档允许“本账域单块 > 总池”（该账域永远借不到，但另一个账域仍可用）；
         // 不在这里拒 —— 否则小快照池会被 KV 的大块粒度误杀。
         Ok(Self {
             block_bytes,
@@ -447,7 +447,7 @@ impl<K: HostKey> HostTier<K> {
     /// 宿主层剩余可借槽（共享档 = 共享余量 + 本层空转缓冲）。
     ///
     /// 共享预算锁中毒 ⇒ `Invariant` 上抛（F7）：不再回退到本地口径——那会看不见
-    /// 别腿的占用，等于静默超卖。
+    /// 别账域的占用，等于静默超卖。
     pub fn free_slots(&self) -> StoreResult<usize> {
         if self.is_disabled() {
             return Ok(0);
@@ -661,6 +661,11 @@ impl<K: HostKey> HostTier<K> {
         self.resident.get(&block)
     }
 
+    /// 该键当前是否有宿主副本。
+    pub fn contains(&self, block: K) -> bool {
+        self.get(block).is_some()
+    }
+
     /// 驱逐(内容丢弃;缓冲回小块池,超上限则真释放)。
     pub fn evict(&mut self, block: K) -> StoreResult<usize> {
         let buf = self
@@ -708,17 +713,13 @@ impl<K: HostKey> HostTier<K> {
         self.free.len() * self.block_bytes
     }
 
-    /// 在飞借台字节（已计入共享预算，但既不在驻留也不在空转表）。
-    pub fn outstanding_bytes(&self) -> usize {
-        self.outstanding * self.block_bytes
-    }
 
     /// 驱逐累计字节。
     pub fn evicted_bytes(&self) -> u64 {
         self.evicted_bytes
     }
 
-    /// **释放空转缓冲**（跨腿让位/关层时用；drop 会把共享预算真正还给总账）。
+    /// **释放空转缓冲**（跨账域让位/关层时用；drop 会把共享预算真正还给总账）。
     pub fn drop_free(&mut self) {
         self.free.clear();
     }

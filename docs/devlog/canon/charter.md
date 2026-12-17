@@ -182,7 +182,7 @@
 ├── crates/signal      M0 期名 —— 已**并入 iface**(`owl-iface::signal`):依赖追踪栈
 │                      (thread-local;零后端语义)。**M2 桩,当前零调用点**
 ├── crates/graph       图运行时:预算登记/捕获治理/定影协议/降级(公理 A1 落点)
-│                     ⚠️ **2026-10-19 现状**:已并入 `crates/store`(块腿账 = 槽池 +
+│                     ⚠️ **2026-10-19 现状**:已并入 `crates/store`(KV 块账房账 = 槽池 +
 │                        内容身份前缀树;engine 只留设备叶子)
 ├── crates/comm        TP 通信:尺寸路由/one-shot AR/融合口(公理 A2 落点)
 │                     ⚠️ **2026-10-19 现状**:实现面已入 `backends/cuda/src/comm/`

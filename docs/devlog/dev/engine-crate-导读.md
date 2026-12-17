@@ -33,7 +33,7 @@ engine crate 的三层：
 | 图族 + slab | `GraphFleet`（`RankDev.graphs`） | `GraphFleet::assemble` | `graphs.close()`（`retire_rank`） | 崩溃/早退只 drop，不 `close()` |
 | staging + VMM 别名 | `TpStaging` / `TpCtx` | `handshake_staging` | `retire_rank` → `PeerRelease`/`HostRelease` | 握手失败仅 host 路径有回滚（F-06） |
 | 会话/块账房 | `SessionBank`（host 侧单份） | `into_running` | `RunningEngine` drop（host 账）；设备侧靠 `Release` hook | 失败时随 drop |
-| 磁盘层 | `bank.rel.disk` | `attach_disk` | 进程退出；不主动删 | 启动只报不删（用户裁决） |
+| 磁盘层 | `bank.core.disk` | `attach_disk` | 进程退出；不主动删 | 启动只报不删（用户裁决） |
 
 **结论**：设备侧资源没有 RAII 收尾，正常路径靠 `TpEngine::shutdown` /
 `RunningEngine` 的收尾函数（`shutdown_tp`）显式归还；**boot 中途失败一律
@@ -83,7 +83,7 @@ apps/server/src/executor.rs/main
           SessionBank::new（含宿主腿、准入策略）
           attach_pool_peer / set_pool_cap / evict_policy / bulk_drop / index
           attach_snap_layout(_peer) / attach_disk + adopt_disk_boot + adopt_disk_chains
-          attach_memory_plan（plan 与 Rel 入参交叉校验）
+          attach_memory_plan（plan 与 StoreCore 入参交叉校验）
           image_evict 门 / 消息边界 delimiter tokenize
           RunningEngine{ boot, turns, bank, sel, hk, dev, peer, vlm_cache, pending_out }
       RunningEngine::prewarm_pinned_staging()          // 仅 select_partial
@@ -203,7 +203,7 @@ apps/server/src/openai.rs/chat()
           TurnLedger.queue.push_back
   → loop { running.pump() }
       pending_events.pop_front()                    // spec 多 token 事件优先
-      step_need() → admission_gate()                 // rel.check: Admit/EvictThen/Queue/Reject
+      step_need() → admission_gate()                 // core.check: Admit/EvictThen/Queue/Reject
       store_hook(Capacity{need})                     // 需求驱动保洁（段边界）
       scheduler.rs/schedule()
           admit_blocked?（admit_wait = 队首）⇒ 不起新 turn
@@ -258,7 +258,7 @@ apps/server/src/openai.rs/chat()
 | F-17 | S1 | `sched/scheduler.rs:568-640`；调用方 `1573-1577` | `start_one` 先 `admission.admit` + `borrow_row` + `reserve_row`，随后 `plan_*` / `ensure_for_len` 都是 `?`；调用方只 `release_turn_grants` | 启动失败后：GDN 行不还（`row_owners` 残留）、admission 在册记录不释放；反复失败会耗尽行池/准入账 | `start_one` 内做错误回滚（`return_row` + `admission.release`），或把借行/登记挪到所有可失败 host 工作之后；补注入失败用例 |
 | F-18 | S2 | `sched/scheduler.rs:1520-1545`；`exec/turn_end.rs:103-116` | 排队 turn 的两条终局（admission Reject / cancel）只出队 + `close_admission`，不 `bank.burn(session)`；而 `running.rs:2953-2960` 的 `reject_queued_turn` 对 ephemeral **会焚** | ephemeral 会话（`submit_session(None)`）在拒/取消后永久留在 `SessionTable`，host token 账无主 | 两条路径统一走一个 `drop_queued_turn()`（含 ephemeral burn），消除第三套语义 |
 | F-19 | S2 | `running.rs:2920-2936`；`sched/scheduler.rs:1444-1450` | `admission_on_full=Queue` 时：`admission_gate` 只设 `admit_wait`，`schedule` 见 `admit_blocked` 直接跳过，active 空 ⇒ `pump` 返回 `Idle`，executor 断开泵循环去等新请求 | 单请求 + 池满：没有下一次 pump，`admission_max_wait_ms` 永不触发 ⇒ 客户端只能靠自己的队列超时；服务端超时语义失效 | 空转时若 `admit_wait` 在场，泵不要返回 `Idle`（或 executor 加定时 tick）；把超时重判放进 `pump` 自身 |
-| F-20 | S2 | `running.rs:2867`（`admission_gate`）vs `sched/scheduler.rs:1465-1505`（`Admission::decide`） | 两套准入判决并存：前者看 `rel.check`（地板/腾位/Queue），后者看 `StoreFacts` + `Admission` 状态机（Admit/Hold/Reject）；两套 verdict 的优先级无文档 | 「谁决策」不唯一：同一队首可能被一套 Hold、另一套 Reject；`Queue` 只在其中一套存在；调参时无法从单点推断行为 | 明确分层：`Admission::decide` 只做容量/公平，`rel.check` 只做地板；把两者的 verdict 合成一张表（或合并到 `Admission`），并在导读里写死优先级 |
+| F-20 | S2 | `running.rs:2867`（`admission_gate`）vs `sched/scheduler.rs:1465-1505`（`Admission::decide`） | 两套准入判决并存：前者看 `core.check`（地板/腾位/Queue），后者看 `StoreFacts` + `Admission` 状态机（Admit/Hold/Reject）；两套 verdict 的优先级无文档 | 「谁决策」不唯一：同一队首可能被一套 Hold、另一套 Reject；`Queue` 只在其中一套存在；调参时无法从单点推断行为 | 明确分层：`Admission::decide` 只做容量/公平，`core.check` 只做地板；把两者的 verdict 合成一张表（或合并到 `Admission`），并在导读里写死优先级 |
 | F-21 | S2 | `apps/server/src/executor.rs:409-421` | `abandon_turn` 在找不到本 turn 的 sink 时**向所有 sink 广播** `Failed`；`drop_turn` 明确只投递本 turn | 合批/多会话时把 A 的失败终态投给 B 的连接（B 的流被提前终止或被错误标记） | 未知 sink 时只记日志，不广播（与 `drop_turn` 同律）；或按 turn 过滤后丢弃 |
 | F-22 | S2 | `serve/session.rs:241-327`；`running.rs:1400` | `SessionTable::lru_victim` 在生产无调用者；`close_session` 也无服务面调用者；会话表只增不减 | 键控会话（任意字符串 → 稳定 id）可无限增长；每会话 `tokens` 历史留在 host，无预算/淘汰 ⇒ 长驻服务 host RAM 随会话数无界 | 接上 LRU 淘汰（或加 `[server] max_sessions`）并把 `tokens` 体量纳入预算；至少把 `lru_victim` 的“未接线”写成显式 TODO |
 | F-23 | S3 | `serve/session.rs:113-116` | `guard()` 直接 `self.tokens[..self.cached_len]`；`cached_len ≤ tokens.len()` 是跨方法不变量，未在函数内校验 | 不变量失守时 panic（长驻服务硬律禁止），而不是返回“失配/不可信” | 用 `self.tokens.get(..self.cached_len)`，None ⇒ 返回 false + 一次性 WARN；或返回 `Result<bool>` |
@@ -296,7 +296,7 @@ V_avail          = v_card − weights − runtime_floor − gdn_row×gdn_slots �
   `MemoryPlan.check_card`（快照语义），后者进 `pool_cap`（新快照）；两行日志不可混读。
 - `weights`：单卡 = `live_before_pool − boot.live_at_new`；TP2 = 两 rank 各自
   `baseline_i − boot_i.live_at_new` 后取均值（F-04 影响 rank1 的那一项）。
-- `fixed_pool` 恒真（主池预分配）⇒ 准入的实际判据是池页墙 + `rel.check` 地板；
+- `fixed_pool` 恒真（主池预分配）⇒ 准入的实际判据是池页墙 + `core.check` 地板；
   卡级 `V_avail` 只在 `check_card`/报告里出现。
 
 | # | 级 | 位置 | 事实 | 影响 | 建议 |

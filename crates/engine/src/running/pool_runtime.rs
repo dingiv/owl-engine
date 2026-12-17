@@ -16,10 +16,10 @@ pub(crate) struct PoolRuntime<'a, D: DeviceClient> {
 impl<'a, D: DeviceClient> PoolRuntime<'a, D> {
     /// **池压力保洁**(§14 钩子 H1/H2;段边界调用)—— store 的插入语义:
     /// "给你一个需求,谁该离开、谁该进来?" 本函数只负责**问**与**搬**,
-    /// 判定内容全在 store([`Rel::plan_need`](owl_store::Rel::plan_need),唯一产地)。
+    /// 判定内容全在 store([`StoreCore::plan_need`](owl_store::StoreCore::plan_need),唯一产地)。
     ///
     /// §12.4 口径:**需求驱动** —— `need` 由 [`Self::step_need`] 与 `schedule()`
-    /// 的同一份算式给出;零需求不搬。宿主两腿都关 = 直接返回(无下沉面;
+    /// 的同一份算式给出;零需求不搬。宿主两个账域都关 = 直接返回(无下沉面;
     /// 与接线前行为一致)。
     /// 判定单里的 `deny` = **"即使搬空也不够"的真容量不足预警** ⇒ 响亮 WARN,
     /// 但 `out` 里能搬的照搬(下沉不丢内容);纯分配不足会在
@@ -46,13 +46,13 @@ impl<'a, D: DeviceClient> PoolRuntime<'a, D> {
         reconcile_pairs: bool,
         protect_override: Option<owl_store::Protected>,
     ) -> Result<owl_store::Applied> {
-        // 两条腿各自"宿主关 ⇒ 该腿目标清零"(旧行为:宿主关 = 不换出,**也不做无谓驱逐**;
-        // 两腿独立,不能因为状态腿开就顺手把 KV 面 Drop 掉)
+        // 两个账域各自"宿主关 ⇒ 该账域目标清零"(旧行为:宿主关 = 不换出,**也不做无谓驱逐**;
+        // 两个账域独立,不能因为状态快照域开就顺手把 KV 面 Drop 掉)
         let mut need = need;
-        if !self.memory.bank.host_enabled() {
+        if !self.memory.bank.kv_host_enabled() {
             need.slots = 0;
         }
-        if self.memory.bank.snap_host_budget() == 0 {
+        if self.memory.bank.snap_host_budget_bytes() == 0 {
             need.snap_bytes = 0;
         }
         if need.is_zero() {
@@ -70,9 +70,11 @@ impl<'a, D: DeviceClient> PoolRuntime<'a, D> {
         let snap_capacity = self.device.snap_capacity();
         let mut protect = match protect_override {
             Some(mut p) => {
-                self.memory
-                    .bank
-                    .augment_housekeeping_protect(&mut p, extra_snaps, snap_capacity)?;
+                self.memory.bank.augment_housekeeping_protect(
+                    &mut p,
+                    extra_snaps,
+                    snap_capacity,
+                )?;
                 p
             }
             None => self.ingress.housekeeping_protect(
@@ -238,8 +240,8 @@ impl<'a, D: DeviceClient> PoolRuntime<'a, D> {
             }
         }
         if let Some(why) = &verdict.deny {
-            // **按腿分级**（2026-12-21 用户裁决）：只有 **KV** 凑不够才是
-            // “真容量不足”；**状态腿（GDN 快照）凑不够 = 加速面降级** ——
+            // **按账域分级**（2026-12-21 用户裁决）：只有 **KV** 凑不够才是
+            // “真容量不足”；**状态快照域（GDN 快照）凑不够 = 加速面降级** ——
             // 快照内容可重算（2026-12-04 裁决：加速面不许拒绝服务），
             // 低水位→高水位这种软目标凑不满是正常结局，不是“容量不足”。
             // 旧实现两句同款 WARN，现场直接把一次 38K 单请求看成“空间不足”

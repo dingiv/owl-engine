@@ -1,10 +1,10 @@
-//! `Rel` 的选择层索引账（Mean-K index 的几何与增减）。
+//! `StoreCore` 的选择层索引账（Mean-K index 的几何与增减）。
 //!
 //! 纯 host 账；索引内容由 engine 计算后登记。
 
 use super::*;
 
-impl Rel {
+impl StoreCore {
     /// **注册选择层索引几何**(B 轴 boot 一次;§8):`dim` = head_dim。
     pub fn attach_index(&mut self, dim: usize, layers: usize, kv_heads: usize) -> StoreResult<()> {
         self.index = Some(crate::select::MeanKIndex::new(dim, layers, kv_heads)?);

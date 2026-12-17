@@ -13,15 +13,9 @@ impl Memory {
     /// 可能把 `used > budget` 带进来（adopt 故意不按预算裁，避免砍掉链根）。
     /// 这里按盘层 LRU 逐到预算内，文件和状态账一起出账。
     pub(crate) async fn enforce_snap_disk_budget(&mut self) -> Result<()> {
-        let (used, budget) = (
-            self.bank.snap_disk_used_bytes(),
-            self.bank.snap_disk_budget_bytes(),
-        );
-        if used <= budget {
+        let Some((over, evp)) = self.bank.snap_disk_trim_plan()? else {
             return Ok(());
-        }
-        let over = used.saturating_sub(budget);
-        let evp = self.bank.snap_disk_plan_evict_sessions(over, &[], &[])?;
+        };
         if evp.victims.is_empty() {
             owl_shared::log_warn!(
                 "store",
@@ -52,16 +46,9 @@ impl Memory {
     /// 这里只扫**快照根**：`keep` = 盘账当前所有活路径，其余 `.bin` 删除。
     /// 不碰 KV 根（KV 有索引重建/链根语义，不能按"不在账"贸然删）。
     pub(crate) async fn sweep_snap_disk_orphans(&mut self) -> Result<()> {
-        let (root, keep) = {
-            if !self.bank.snap_disk_enabled() {
-                return Ok(());
-            }
-            let Some(root) = self.bank.snap_disk_root().map(|p| p.to_path_buf()) else {
-                return Ok(());
-            };
-            (root, self.bank.snap_disk_live_paths())
+        let Some((root, keep, state_snaps)) = self.bank.snap_disk_gc_view() else {
+            return Ok(());
         };
-        let state_snaps = self.bank.state_stats().snaps;
         if keep.is_empty() && state_snaps > 0 {
             owl_shared::log_warn!(
                 "store",
@@ -120,51 +107,12 @@ impl Memory {
         for op in ops {
             match op {
                 SnapDiskOp::Rekey { old, new } => {
-                    // **幂等门（2026-11-24 现场）**：同一次 leave-gap 可能为
-                    // “后缀边界恢复点”重复出同一张 old→new 票；第一张已把
-                    // 盘文件与状态账换到 new 后，第二张再 plan 就撞
-                    // `身份未登记:盘层重挂 ... 不在账`。old 已不在账但 new
-                    // 已在账/已在盘 = 已落，跳过（不是丢票）。
-                    let (old_state, new_state, disk_old, disk_new) = (
-                        self.bank.state_locate(*old),
-                        self.bank.state_locate(*new),
-                        self.bank.snap_disk_contains(*old),
-                        self.bank.snap_disk_contains(*new),
-                    );
-                    // 重复票：new 已经落账/落盘 ⇒ 幂等跳过。
-                    if new_state.is_some() || disk_new {
-                        owl_shared::log_warn!(
-                            "img-evict",
-                            "盘层重挂幂等跳过:{old:?} → {new:?} 的 new 已在账/盘(重复票)"
-                        );
+                    let Some((from, to)) = self.bank.prepare_snap_disk_rekey(*old, *new)? else {
                         continue;
-                    }
-                    // **缺旧票**（2026-11-26 盘层幽灵防复发）：old 不在任何账
-                    // 或盘上已无文件时，重挂无内容可搬；直接丢票并 WARN。
-                    // 旧行为 `plan_rekey_snap_disk(...)?` 会让整个 turn 500；
-                    // 快照只是缓存资产，缺一张不该杀请求。
-                    if old_state.is_none() || !disk_old {
-                        owl_shared::log_warn!(
-                            "img-evict",
-                            "盘层重挂丢票:{old:?} 不在状态账(或盘上无文件),{new:?} 也未落账；跳过该快照(不影响本轮文本)"
-                        );
-                        continue;
-                    }
-                    let (from, to) = match self.bank.plan_rekey_snap_disk(*old, *new) {
-                        Ok(p) => p,
-                        Err(owl_store::StoreError::Busy(_)) => {
-                            // A1 安全门：共享 key 不重挂；旧 key 留给其他 holder。
-                            owl_shared::log_warn!(
-                                "img-evict",
-                                "盘层重挂跳过共享键:{old:?} → {new:?}"
-                            );
-                            continue;
-                        }
-                        Err(e) => return Err(e.into()),
                     };
                     match crate::disk_io::rename_block(from, to).await {
                         Ok(()) => {
-                            self.bank.commit_rekey_snap_disk(*old, *new)?;
+                            self.bank.commit_snap_disk_rekey(*old, *new)?;
                             rekeyed += 1;
                         }
                         Err(e) => {
@@ -218,7 +166,7 @@ impl Memory {
         key: owl_store::SnapKey,
         holder: owl_store::SnapHolder,
     ) -> Result<()> {
-        if self.bank.state_locate(key) == Some(owl_store::Tier::Gpu)
+        if self.bank.snap_locate(key) == Some(owl_store::Tier::Gpu)
             && !self.bank.snap_has_other_holders(key, holder)
             && device.dev.pool.snap_slot_of(key).is_none()
         {
@@ -304,10 +252,10 @@ impl Memory {
             }
         }
         for key in device.dev.pool.snap_keys() {
-            if self.bank.state_locate(key) != Some(owl_store::Tier::Gpu) {
+            if self.bank.snap_locate(key) != Some(owl_store::Tier::Gpu) {
                 out.push(format!(
                     "rank0 槽有 key 但 state 非 Gpu({:?}): {key:?}",
-                    self.bank.state_locate(key)
+                    self.bank.snap_locate(key)
                 ));
             }
         }
@@ -321,10 +269,10 @@ impl Memory {
                 }
             }
             for key in peer.pool.snap_keys() {
-                if self.bank.state_locate(key) != Some(owl_store::Tier::Gpu) {
+                if self.bank.snap_locate(key) != Some(owl_store::Tier::Gpu) {
                     out.push(format!(
                         "rank1 槽有 key 但 state 非 Gpu({:?}): {key:?}",
-                        self.bank.state_locate(key)
+                        self.bank.snap_locate(key)
                     ));
                 }
             }
@@ -688,12 +636,7 @@ impl Memory {
         // 保护面（其它活跃/排队 turn 的硬恢复点）是 engine 的事实；
         // 规则（保留/沿用/出 drop 票）全在 store。
         let (active_facts, queued_facts) = ingress.protect_turn_facts_for_store();
-        let protected: Vec<owl_store::SnapKey> = self
-            .bank
-            .protected_snaps_for_drop(&active_facts, &queued_facts, session_id)
-            .into_iter()
-            .collect();
-        // **唯一产地**：store 算布局、复用锚点必留、carry/补键、reclassify、
+        // **唯一产地**：store 算布局、复用锚点必留、carry/补键、保护面/reclassify、
         // 布局外旧键出票。engine 只执行设备释放并把结果写回 turn 账。
         let layout = self
             .bank
@@ -707,7 +650,8 @@ impl Memory {
                     working: Some((&old_points, &old_keys)),
                     old_tail,
                     reuse_anchor: reuse_tail,
-                    protected: &protected,
+                    active: &active_facts,
+                    queued: &queued_facts,
                     // turn 末的执行副本坐标就是本 turn 自己的坐标，可映射。
                     offset_carry: true,
                     carry_until: 0,
@@ -806,7 +750,7 @@ impl Memory {
                 // 内容已经在更冷层，直接释放设备槽即可；再调 `snap_offload`
                 // 会报“已在宿主层”，旧兜底随后把这条快照真的丢了，下一轮
                 // restore 就撞 `身份未登记`（ABAB 实测）。
-                match self.bank.state_locate(key) {
+                match self.bank.snap_locate(key) {
                     Some(owl_store::Tier::Host) | Some(owl_store::Tier::Disk) => {
                         device.clear_snap_slot(key, slot);
                         owl_shared::metrics::with_metrics_store(|m| {
@@ -849,7 +793,7 @@ impl Memory {
         }
         // A2：victim 仍被当前会话持有；释放该引用，最后一个 holder 才清内容。
         if self.bank.snap_holder_count(key).is_some_and(|n| n > 0) {
-            if session_id == owl_store::policy::NO_SESSION {
+            if session_id == owl_store::NO_SESSION {
                 owl_shared::log_warn!(
                     "snap",
                     "准入替换: {key:?} 有 holder 但当前无 session，跳过释放"

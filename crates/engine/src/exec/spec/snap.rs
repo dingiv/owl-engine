@@ -265,7 +265,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
                     self.memory
                         .bank
                         .register_chain_inc_tagged(parent0, &blk_slices, &inc_tags)?;
-                self.memory.bank.set_chain_owner(sid, &up.inserted);
+                self.memory.bank.set_owner(sid, &up.inserted);
                 mcnt("store.chain.inc.blocks", up.inserted.len() as u64);
                 mcnt("store.chain.inc.evicted", up.evicted.len() as u64);
             }

@@ -20,7 +20,7 @@ impl<D: DeviceClient> Engine<D> {
         if !self.boot.cfg.knobs.select_partial {
             return Ok(());
         }
-        let st = self.memory.leg_stats();
+        let st = self.memory.kv_block_stats();
         let bytes = st
             .slots_total
             .saturating_mul(st.block_bytes)

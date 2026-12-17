@@ -21,7 +21,9 @@
 //! **这一份**实现 —— 两处实现 = 两套身份,迟早对不上(HARD 门:
 //! 游标 ≡ 缓存哈希链,见 `tree.rs` 测试与 engine 侧回归)。
 
-use crate::id::{ChainHash, TOKENS_PER_BLOCK};
+use crate::id::ChainHash;
+#[cfg(test)]
+use crate::id::TOKENS_PER_BLOCK;
 
 /// **块的多模态内容指纹**(该块覆盖的图像内容的 64 位摘要;0 = 无图像)。
 ///
@@ -176,11 +178,6 @@ impl ChainCursor {
         Some(self.tail)
     }
 
-    /// 按 token 数推进(整块口径;不足一块 = 不动;`tags` 逐块,空 = 纯文本)。
-    pub fn advance_tokens(&mut self, tokens: &[u32], tags: &[BlockTag]) -> Option<ChainHash> {
-        let full = tokens.len() / TOKENS_PER_BLOCK;
-        self.advance(TOKENS_PER_BLOCK, tokens, full, tags)
-    }
 }
 
 #[cfg(test)]

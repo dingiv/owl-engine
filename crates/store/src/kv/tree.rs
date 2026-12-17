@@ -28,7 +28,7 @@ pub(crate) struct Entry {
     pub(crate) fingerprint: u64,
     /// 设备槽绑定(`None` = 条目在 host 层,设备上没有副本)。
     pub(crate) slot: Option<u32>,
-    /// **盘上是否有该内容副本**（`Rel` 在盘层 spill/evict 时维护）。
+    /// **盘上是否有该内容副本**（`StoreCore` 在盘层 spill/evict 时维护）。
     ///
     /// 为什么树要记这一位：`slot = None` 有两种载体 —— Host 与 Disk。
     /// 删条目时“宿主副本不在”只有在**盘上也没有**时才是账漂（内容真丢）；
@@ -229,6 +229,7 @@ impl PrefixTree {
     }
 
     /// 登记一条链(`slots[i]` = 第 i 个逻辑块的设备槽;只登记整块)。
+    #[cfg(test)]
     pub(crate) fn insert(
         &mut self,
         tokens: &[u32],
@@ -310,21 +311,10 @@ impl PrefixTree {
 
     /// **增量登记**(B-3e-2 第 2b 项):从**已注册的链尾** `parent0` 续挂新块。
     ///
-    /// 与 [`Self::insert`] 的分工:`insert` 从根重走全链(**O(全长)** —— turn 收口
-    /// 一次性登记用);本函数只处理"本次新增的整块"(**每块一次哈希 ⇒ 全 turn O(n)**),
-    /// 用在**轮内**登记(链一写完就进树 ⇒ 该块才可被逐块下沉票选中:宿主层按树条目键控)。
+    /// 只处理"本次新增的整块"(**每块一次哈希 ⇒ 全 turn O(n)**)，用在
+    /// **轮内**登记（链一写完就进树 ⇒ 该块才可被逐块下沉票选中）。
     ///
     /// `blocks = &[(tokens_of_block, slot)]`(每项长度必须 = `block_tokens`)。
-    pub(crate) fn insert_inc(
-        &mut self,
-        parent0: ChainHash,
-        blocks: &[(&[u32], u32)],
-        tags: &[BlockTag],
-    ) -> TreeUpdate {
-        self.insert_inc_keep_impl(parent0, blocks, tags, &|_, _| false, false)
-    }
-
-    /// 同 [`Self::insert_inc`]，容量收口带 `keep` 保护。
     pub(crate) fn insert_inc_keep(
         &mut self,
         parent0: ChainHash,
@@ -365,7 +355,7 @@ impl PrefixTree {
     /// **单块登记**(两条入口的唯一实现):返回新块身份;`None` = 哈希碰撞(断链)。
     ///
     /// **占位符归一**(2026-10-20):`slot = Some(u32::MAX)` = 该块内容在宿主
-    /// ([`crate::leg::HOST_PLACEHOLDER`])⇒ 归一成 `None`("无设备绑定")。
+    /// ([`crate::kv_block_store::HOST_PLACEHOLDER`])⇒ 归一成 `None`("无设备绑定")。
     /// 旧实现把它当**真槽**存进 `Entry.slot` ⇒ 后读 `bound_slot`/`decref`
     /// 拿 u32::MAX 去碰槽池 = 越界响亮拒(虚拟化档 turn 收口必踩:
     /// `register_chain_owned` 的整张表本来就会带占位符)。
@@ -378,7 +368,7 @@ impl PrefixTree {
         slot: Option<u32>,
         update: &mut TreeUpdate,
     ) -> Option<ChainHash> {
-        let slot = slot.filter(|s| *s != crate::leg::HOST_PLACEHOLDER);
+        let slot = slot.filter(|s| *s != crate::kv_block_store::HOST_PLACEHOLDER);
         let hash = hash_block(base, block, tag);
         let fingerprint = content_fingerprint(block, tag);
         match self.entries.get(&hash) {

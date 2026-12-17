@@ -20,7 +20,7 @@ use owl_cpu::CpuFace;
 use owl_iface::contract::{DeviceClient, Dtype, HeapRegion, PinnedRegion, SwapDir};
 use owl_store::{
     commit_offload, commit_onload, plan_capacity, plan_offload, plan_offload_blocks, plan_onload,
-    reclaim_slot_table, BlockClass, BlockLeg, ChainHash, EvictOut, LegConfig, LruPolicy, Need,
+    reclaim_slot_table, BlockClass, KvBlockStore, ChainHash, EvictOut, KvBlockConfig, LruPolicy, Need,
     NeedWhy, PieceSpec, PoolLayout, Room, Sink, SkipWhy, StateStore, StoreResult,
 };
 
@@ -36,48 +36,48 @@ const PAGE_TOKENS: usize = 32;
 
 /// 换出**整条链**(一条 swap 搬 N 块)。
 async fn engine_offload(
-    leg: &mut BlockLeg,
+    kv_blocks: &mut KvBlockStore,
     face: &mut CpuFace,
     tail: ChainHash,
 ) -> StoreResult<usize> {
     let (blocks, pieces, table) = {
-        let p = plan_offload(leg, tail)?; // 纯 host(算片 + 借台);Busy = 零副作用
+        let p = plan_offload(kv_blocks, tail)?; // 纯 host(算片 + 借台);Busy = 零副作用
         (p.blocks, p.pieces, p.table)
     };
     let conn = match face.swap(SwapDir::Out, &pieces[0], Box::new(table)).await {
         Ok(c) => c,
         Err(e) => {
-            owl_store::abort_offload(leg, &blocks).expect("回滚"); // 内容已丢 ⇒ 条目一并删
+            owl_store::abort_offload(kv_blocks, &blocks).expect("回滚"); // 内容已丢 ⇒ 条目一并删
             return Err(owl_store::StoreError::Invariant(format!(
                 "swap(Out) 失败:{e}"
             )));
         }
     };
     let table = reclaim_slot_table(conn)?;
-    commit_offload(leg, &blocks, table)
+    commit_offload(kv_blocks, &blocks, table)
 }
 
 /// 回灌**一批块**(一条 swap 搬 N 块)。
 async fn engine_onload(
-    leg: &mut BlockLeg,
+    kv_blocks: &mut KvBlockStore,
     face: &mut CpuFace,
     chains: &[ChainHash],
 ) -> StoreResult<Vec<u32>> {
     let (cs, slots, pieces, table) = {
-        let p = plan_onload(leg, chains)?; // 纯 host(取内容 + 分配槽 + 组片)
+        let p = plan_onload(kv_blocks, chains)?; // 纯 host(取内容 + 分配槽 + 组片)
         (p.chains, p.slots, p.pieces, p.table)
     };
     let conn = match face.swap(SwapDir::In, &pieces[0], Box::new(table)).await {
         Ok(c) => c,
         Err(e) => {
-            owl_store::abort_onload(leg, &cs, &slots).expect("回滚"); // 槽归还 + 条目删
+            owl_store::abort_onload(kv_blocks, &cs, &slots).expect("回滚"); // 槽归还 + 条目删
             return Err(owl_store::StoreError::Invariant(format!(
                 "swap(In) 失败:{e}"
             )));
         }
     };
     let table = reclaim_slot_table(conn)?;
-    commit_onload(leg, &cs, &slots, table)
+    commit_onload(kv_blocks, &cs, &slots, table)
 }
 
 // ───────────────────────── 夹具 ─────────────────────────
@@ -98,8 +98,8 @@ async fn pieces(face: &mut CpuFace, slots: usize) -> Vec<PieceSpec> {
     out
 }
 
-fn leg(slots: usize) -> BlockLeg {
-    BlockLeg::open(LegConfig {
+fn kv_blocks(slots: usize) -> KvBlockStore {
+    KvBlockStore::open(KvBlockConfig {
         slots,
         block_tokens: PAGE_TOKENS,
         block_bytes: PIECE_BYTES * 2, // 两片段 = 一个逻辑块
@@ -108,11 +108,11 @@ fn leg(slots: usize) -> BlockLeg {
         class: BlockClass::KvPage,
         label: "store-e2e",
     })
-    .expect("开腿")
+    .expect("构造块账房")
 }
 
-/// 只用 KV 腿的判据入口(测试辅助:状态腿空账 + 状态宿主 0 位)。
-fn plan_kv(l: &BlockLeg, need: Need) -> owl_store::Verdict {
+/// 只用 KV 块账房的判据入口(测试辅助:状态快照域空账 + 状态宿主 0 位)。
+fn plan_kv(l: &KvBlockStore, need: Need) -> owl_store::Verdict {
     let state = StateStore::new(1, 0);
     let room = Room {
         host_enabled: l.host_enabled(),
@@ -156,12 +156,12 @@ async fn read_slot(face: &mut CpuFace, ps: &[PieceSpec], slot: u32) -> Vec<u8> {
 }
 
 /// 建一条链(整块登记)→ 归还会话引用(缓存独占 ⇒ 可下沉)。
-async fn build_chain(leg: &mut BlockLeg, tokens: &[u32]) -> Vec<ChainHash> {
+async fn build_chain(kv_blocks: &mut KvBlockStore, tokens: &[u32]) -> Vec<ChainHash> {
     let mut table = Vec::new();
-    leg.ensure_for_len(&mut table, tokens.len()).expect("块表");
-    leg.register_chain(tokens, &table).expect("登记");
-    let hit = leg.match_prefix(tokens).expect("命中");
-    leg.release_table(&mut table).expect("会话归还");
+    kv_blocks.ensure_for_len(&mut table, tokens.len()).expect("块表");
+    kv_blocks.register_chain(tokens, &table).expect("登记");
+    let hit = kv_blocks.match_prefix(tokens).expect("命中");
+    kv_blocks.release_table(&mut table).expect("会话归还");
     hit.hashes
 }
 
@@ -169,7 +169,7 @@ async fn build_chain(leg: &mut BlockLeg, tokens: &[u32]) -> Vec<ChainHash> {
 async fn offload_and_batch_reload_without_gpu() {
     let mut face = CpuFace::new();
     let ps = pieces(&mut face, 6).await;
-    let mut l = leg(6);
+    let mut l = kv_blocks(6);
     l.attach_pool(PoolLayout {
         class: BlockClass::KvPage,
         epoch: 1,
@@ -268,7 +268,7 @@ async fn offload_and_batch_reload_without_gpu() {
 async fn chain_offload_moves_head_to_tail_and_batch_reloads() {
     let mut face = CpuFace::new();
     let ps = pieces(&mut face, 4).await;
-    let mut l = leg(4);
+    let mut l = kv_blocks(4);
     l.attach_pool(PoolLayout {
         class: BlockClass::KvPage,
         epoch: 1,
@@ -319,12 +319,12 @@ async fn chain_offload_moves_head_to_tail_and_batch_reloads() {
 
 /// 逐块出票的编排样板(与 `engine_offload` 同形,只换成块清单)。
 async fn engine_offload_blocks(
-    leg: &mut BlockLeg,
+    kv_blocks: &mut KvBlockStore,
     face: &mut CpuFace,
     chains: &[ChainHash],
 ) -> StoreResult<(usize, usize)> {
     let (blocks, pieces, table, skipped) = {
-        let p = plan_offload_blocks(leg, chains)?; // 纯 host
+        let p = plan_offload_blocks(kv_blocks, chains)?; // 纯 host
         (p.blocks, p.pieces, p.table, p.skipped)
     };
     if blocks.is_empty() {
@@ -333,14 +333,14 @@ async fn engine_offload_blocks(
     let conn = match face.swap(SwapDir::Out, &pieces[0], Box::new(table)).await {
         Ok(c) => c,
         Err(e) => {
-            owl_store::abort_offload(leg, &blocks).expect("回滚");
+            owl_store::abort_offload(kv_blocks, &blocks).expect("回滚");
             return Err(owl_store::StoreError::Invariant(format!(
                 "swap(Out) 失败:{e}"
             )));
         }
     };
     let table = reclaim_slot_table(conn)?;
-    let n = commit_offload(leg, &blocks, table)?;
+    let n = commit_offload(kv_blocks, &blocks, table)?;
     Ok((n, skipped.len()))
 }
 
@@ -348,7 +348,7 @@ async fn engine_offload_blocks(
 async fn per_block_offload_skips_live_block_without_vetoing_others() {
     let mut face = CpuFace::new();
     let ps = pieces(&mut face, 6).await;
-    let mut l = leg(6);
+    let mut l = kv_blocks(6);
     l.attach_pool(PoolLayout {
         class: BlockClass::KvPage,
         epoch: 1,
@@ -467,7 +467,7 @@ async fn per_block_offload_skips_live_block_without_vetoing_others() {
 async fn pressure_offloads_without_deficit_and_prefers_host() {
     let mut face = CpuFace::new();
     let ps = pieces(&mut face, 6).await;
-    let mut l = leg(6);
+    let mut l = kv_blocks(6);
     l.attach_pool(PoolLayout {
         class: BlockClass::KvPage,
         epoch: 1,
@@ -516,7 +516,7 @@ async fn pressure_offloads_without_deficit_and_prefers_host() {
 async fn grow_need_is_absolute_free_slots_not_deficit() {
     let mut face = CpuFace::new();
     let ps = pieces(&mut face, 6).await;
-    let mut l = leg(6);
+    let mut l = kv_blocks(6);
     l.attach_pool(PoolLayout {
         class: BlockClass::KvPage,
         epoch: 1,
@@ -558,7 +558,7 @@ async fn host_room_between_goal_and_chain_span_prunes_host_first() {
     let mut face = CpuFace::new();
     let ps = pieces(&mut face, 10).await;
     let block_bytes = PIECE_BYTES * 2;
-    let mut l = BlockLeg::open(LegConfig {
+    let mut l = KvBlockStore::open(KvBlockConfig {
         slots: 10,
         block_tokens: PAGE_TOKENS,
         block_bytes,
@@ -567,7 +567,7 @@ async fn host_room_between_goal_and_chain_span_prunes_host_first() {
         class: BlockClass::KvPage,
         label: "host-room",
     })
-    .expect("开腿");
+    .expect("构造块账房");
     l.attach_pool(PoolLayout {
         class: BlockClass::KvPage,
         epoch: 1,
@@ -613,7 +613,7 @@ async fn no_disk_tier_collapses_chain_that_cannot_fit_host() {
     let mut face = CpuFace::new();
     let ps = pieces(&mut face, 8).await;
     let block_bytes = PIECE_BYTES * 2;
-    let mut l = BlockLeg::open(LegConfig {
+    let mut l = KvBlockStore::open(KvBlockConfig {
         slots: 8,
         block_tokens: PAGE_TOKENS,
         block_bytes,
@@ -622,7 +622,7 @@ async fn no_disk_tier_collapses_chain_that_cannot_fit_host() {
         class: BlockClass::KvPage,
         label: "no-disk",
     })
-    .expect("开腿");
+    .expect("构造块账房");
     l.attach_pool(PoolLayout {
         class: BlockClass::KvPage,
         epoch: 1,
@@ -670,7 +670,7 @@ async fn host_prune_uses_multi_block_span() {
     let mut face = CpuFace::new();
     let ps = pieces(&mut face, 12).await;
     let block_bytes = PIECE_BYTES * 2;
-    let mut l = BlockLeg::open(LegConfig {
+    let mut l = KvBlockStore::open(KvBlockConfig {
         slots: 12,
         block_tokens: PAGE_TOKENS,
         block_bytes,
@@ -679,7 +679,7 @@ async fn host_prune_uses_multi_block_span() {
         class: BlockClass::KvPage,
         label: "host-span",
     })
-    .expect("开腿");
+    .expect("构造块账房");
     l.attach_pool(PoolLayout {
         class: BlockClass::KvPage,
         epoch: 1,
@@ -784,7 +784,7 @@ async fn host_room_target_sums_the_lru_prefix() {
     let mut face = CpuFace::new();
     let ps = pieces(&mut face, 8).await;
     let block_bytes = PIECE_BYTES * 2;
-    let mut l = BlockLeg::open(LegConfig {
+    let mut l = KvBlockStore::open(KvBlockConfig {
         slots: 8,
         block_tokens: PAGE_TOKENS,
         block_bytes,
@@ -793,7 +793,7 @@ async fn host_room_target_sums_the_lru_prefix() {
         class: BlockClass::KvPage,
         label: "host-sum",
     })
-    .expect("开腿");
+    .expect("构造块账房");
     l.attach_pool(PoolLayout {
         class: BlockClass::KvPage,
         epoch: 1,
@@ -855,7 +855,7 @@ async fn host_room_target_sums_the_lru_prefix() {
 async fn busy_shared_prefix_collapses_unshared_tail_in_one_ticket() {
     let mut face = CpuFace::new();
     let ps = pieces(&mut face, 8).await;
-    let mut l = leg(8);
+    let mut l = kv_blocks(8);
     l.attach_pool(PoolLayout {
         class: BlockClass::KvPage,
         epoch: 1,
@@ -909,7 +909,7 @@ async fn busy_shared_prefix_collapses_unshared_tail_in_one_ticket() {
 
 // ───────────────── 生产路径回归:重算重绑不得留宿主幽灵 ─────────────────
 //
-// 2026-10-24 定谳案:`BlockLeg::register_chain_owned` 缺一步
+// 2026-10-24 定谳案:`KvBlockStore::register_chain_owned` 缺一步
 // `drop_host_chains` ⇒ "块先沉宿主 → 同前缀被重算并重绑设备"时旧宿主副本留尸
 // ⇒ 下一次 `commit_offload` 的 `host.land` 撞「块 … 已在宿主层」⇒ `unbind`
 // 不执行 ⇒ 双驻留原地不动 ⇒ 之后**每个 turn 全灭**(实测:队列卡死,须重启)。
@@ -919,7 +919,7 @@ async fn busy_shared_prefix_collapses_unshared_tail_in_one_ticket() {
 async fn owned_recompute_leaves_no_host_ghost() {
     let mut face = CpuFace::new();
     let ps = pieces(&mut face, 6).await;
-    let mut l = leg(6);
+    let mut l = kv_blocks(6);
     l.attach_pool(PoolLayout {
         class: BlockClass::KvPage,
         epoch: 1,
@@ -976,7 +976,7 @@ async fn owned_recompute_leaves_no_host_ghost() {
 async fn single_session_offload_and_reload_roundtrip() {
     let mut face = CpuFace::new();
     let ps = pieces(&mut face, 6).await;
-    let mut l = leg(6);
+    let mut l = kv_blocks(6);
     l.attach_pool(PoolLayout {
         class: BlockClass::KvPage,
         epoch: 1,
@@ -1033,7 +1033,7 @@ async fn single_session_offload_and_reload_roundtrip() {
 async fn two_sessions_alternate_offload_and_reload_roundtrip() {
     let mut face = CpuFace::new();
     let ps = pieces(&mut face, 6).await;
-    let mut l = leg(6);
+    let mut l = kv_blocks(6);
     l.attach_pool(PoolLayout {
         class: BlockClass::KvPage,
         epoch: 1,
@@ -1143,7 +1143,7 @@ async fn two_sessions_alternate_offload_and_reload_roundtrip() {
 async fn two_active_sessions_block_migration_until_one_rotates_out() {
     let mut face = CpuFace::new();
     let ps = pieces(&mut face, 6).await;
-    let mut l = leg(6);
+    let mut l = kv_blocks(6);
     l.attach_pool(PoolLayout {
         class: BlockClass::KvPage,
         epoch: 1,
@@ -1286,7 +1286,7 @@ async fn gpu_only_planner_drops_without_lower_tier() {
     let mut face = CpuFace::new();
     let ps = pieces(&mut face, 6).await;
     let block_bytes = PIECE_BYTES * 2;
-    let mut l = BlockLeg::open(LegConfig {
+    let mut l = KvBlockStore::open(KvBlockConfig {
         slots: 6,
         block_tokens: PAGE_TOKENS,
         block_bytes,
@@ -1295,7 +1295,7 @@ async fn gpu_only_planner_drops_without_lower_tier() {
         class: BlockClass::KvPage,
         label: "gpu-only",
     })
-    .expect("开腿");
+    .expect("构造块账房");
     l.attach_pool(PoolLayout {
         class: BlockClass::KvPage,
         epoch: 1,
@@ -1352,7 +1352,7 @@ async fn host_relief_evicts_snapshots_before_kv() {
     let mut face = CpuFace::new();
     let ps = pieces(&mut face, 3).await;
     let block_bytes = PIECE_BYTES * 2;
-    let mut l = BlockLeg::open(LegConfig {
+    let mut l = KvBlockStore::open(KvBlockConfig {
         slots: 3,
         block_tokens: PAGE_TOKENS,
         block_bytes,
@@ -1361,7 +1361,7 @@ async fn host_relief_evicts_snapshots_before_kv() {
         class: BlockClass::KvPage,
         label: "snap-before-kv",
     })
-    .expect("开腿");
+    .expect("构造块账房");
     l.attach_pool(PoolLayout {
         class: BlockClass::KvPage,
         epoch: 1,
@@ -1469,7 +1469,7 @@ async fn three_pool_planner_spills_host_to_disk_before_dropping_device() {
     let mut face = CpuFace::new();
     let ps = pieces(&mut face, 6).await;
     let block_bytes = PIECE_BYTES * 2;
-    let mut l = BlockLeg::open(LegConfig {
+    let mut l = KvBlockStore::open(KvBlockConfig {
         slots: 6,
         block_tokens: PAGE_TOKENS,
         block_bytes,
@@ -1478,7 +1478,7 @@ async fn three_pool_planner_spills_host_to_disk_before_dropping_device() {
         class: BlockClass::KvPage,
         label: "gpu-host-disk",
     })
-    .expect("开腿");
+    .expect("构造块账房");
     l.attach_pool(PoolLayout {
         class: BlockClass::KvPage,
         epoch: 1,
@@ -1555,11 +1555,11 @@ async fn three_pool_planner_spills_host_to_disk_before_dropping_device() {
     );
 }
 
-/// 状态腿也必须先级联再 Drop：宿主快照满、盘有位时，先把宿主快照溢盘，
+/// 状态快照域也必须先级联再 Drop：宿主快照满、盘有位时，先把宿主快照溢盘，
 /// 再让设备快照下沉；不得因为宿主瞬时无位就把设备快照 Drop。
 #[test]
 fn snapshot_cascade_spills_host_before_dropping_gpu() {
-    let l = leg(1); // 宿主腿开启（plan 只读几何/开关）
+    let l = kv_blocks(1); // 宿主层开启（plan 只读几何/开关）
     let mut state = StateStore::new(1, 64);
     let host_key = owl_store::SnapKey::at_boundary(ChainHash::new(0x11));
     let gpu_key = owl_store::SnapKey::at_boundary(ChainHash::new(0x22));
@@ -1667,7 +1667,7 @@ fn snapshot_cascade_spills_host_before_dropping_gpu() {
 /// 不能因为宿主瞬时无位就把设备的 `Tail` 快照 Drop（2026-11-13）。
 #[test]
 fn two_tier_host_snapshot_relief_respects_role() {
-    let l = leg(1); // 宿主开启；磁盘由 Room 显式关掉
+    let l = kv_blocks(1); // 宿主开启；磁盘由 Room 显式关掉
     let mut state = StateStore::new(1, 64);
     let host_key = owl_store::SnapKey::at_boundary(ChainHash::new(0x31));
     let gpu_key = owl_store::SnapKey::at_boundary(ChainHash::new(0x32));

@@ -51,7 +51,7 @@ use owl_models::layers::vision::GridThw;
 
 /// 图像段/位置账类型已随会话账下沉 `owl-store::session`（2026-11-15）；
 /// 这里保留 `crate::img_evict::{ImgSpan, Pos3}` 路径兼容。
-pub use owl_store::session::{ImgSpan, Pos3};
+pub use owl_store::{ImgSpan, Pos3};
 
 /// pad 律的产物:整条序列 + 每段的坐标账 + **全部 pad 区间**(padded 坐标,
 /// 升序、互不重叠 —— 会话账原样存它,`unpad` 用它还原客户端可见序列)。
@@ -887,7 +887,7 @@ pub fn rebuild_after_delete(
 /// 同块多图用**可交换折叠**(与 span 顺序无关,幂等)。
 ///
 /// 返回空 = 全是纯文本块(调用方传 `&[]`,`hash_block` 走旧身份,零回归)。
-pub use owl_store::session::{block_tags, block_tags_pos};
+pub use owl_store::{block_tags, block_tags_pos};
 
 /// **可删图前的快照锚点**（2026-11-13，纯函数）。
 ///
@@ -1675,7 +1675,7 @@ mod tests {
     /// 相同的占位符;`block_tags` 是修法的一半(另一半是 `hash_block` 混入指纹)。
     #[test]
     fn different_image_content_never_shares_chain() {
-        use owl_store::kv::KvStore;
+        use owl_store::KvStore;
         const PAGE: usize = 32;
         // text32 [img×64] text16 [img×64] text32 = 208 tok ⇒ 6 个整块
         // (首块纯文本 ⇒ 换图后仍能复用到第一张图之前;这正是"少损失"的判据)
@@ -2056,7 +2056,7 @@ mod tests {
         );
 
         // store 面硬门：gapped 链登记后，紧凑会话只能命中洞前前缀。
-        let mut kv = owl_store::kv::KvStore::new(16, PAGE, 1 << 20, 16);
+        let mut kv = owl_store::KvStore::new(16, PAGE, 1 << 20, 16);
         let mut table = Vec::new();
         kv.ensure_for_len(&mut table, seq.ids.len()).expect("块表");
         kv.register_chain_tagged(&seq.ids, &table, &gapped_tags)

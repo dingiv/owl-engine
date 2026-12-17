@@ -3,7 +3,7 @@
 > **2026-11-18 配置变更**：`snap_host_mb` / `snap_disk_mb` 已删除；
 > `ram_pool_size` / `disk_pool_size` 是**一层一个共享总池**，KV 与 GDN 快照
 > 竞争同一本账（`crates/store/src/shared_budget.rs`）。下文历史段落的
-> “KV 分片 / 状态腿分片”只作当时设计记录。
+> “KV 分片 / 状态快照域分片”只作当时设计记录。
 
 > 立项:2026-10-16,用户令「KV cache 专项立项」;**落点由用户指定:
 > `crates/store`(新 crate `owl-store`)**。
@@ -20,7 +20,7 @@
 >
 > **2026-10-25 更新**：engine 侧调用面已收口为 `StoreHook::{Acquire,Release,Maintain}`
 > （Phase 1 行为保持；Phase 2 把 `ensure_for_len` 改为纯分配；Phase 3 收编
-> H3/H6 与状态腿；Phase 4 修 `FixedAfter`/N6 触发）；本卷中的 `Node` 描述
+> H3/H6 与状态快照域；Phase 4 修 `FixedAfter`/N6 触发）；本卷中的 `Node` 描述
 > 保留为历史，新契约见
 > [`store-hook-contract.md`](store-hook-contract.md)。
 >
@@ -46,7 +46,7 @@
 | # | 裁决 | 结果 |
 |---|---|---|
 | ① | BlockManager/PrefixCache 是否迁入 store | **迁入** —— host 账与设备叶子分家,engine 只留叶子与编排 |
-| ② | attention 块链 × GDN 快照 的耦合方式 | **二者独立管理 + 上层一个「关系层」关联**(不硬绑、不合并成一个管理器) |
+| ② | attention 块链 × GDN 快照 的耦合方式 | **二者独立管理 + 上层一个「StoreCore 组合核心」关联**(不硬绑、不合并成一个管理器) |
 | ③ | 换出/召回粒度 | 见 §3.6.2:定为 **逻辑块 = 32 token = 物理页**(与 KVMem 缺省一致,且天然等于我们 XQA 的 `tokensPerPage`) |
 | ④ | 草稿池一期是否入账 | **推后**(S5 单独立刀) |
 
@@ -77,10 +77,10 @@
 1. **无分层**:状态只在显存 ⇒ 池容量 = 显存剩余的函数。实测(27B + draft,
    slots2/snap1):**fp8 池 131072 tok READY @ 23358MiB(95.1%);196608 起 OOM**
    (k-cache 首片 201MB 分配失败);f16 同配置 ≈ 64k。262k 达标线**必须**换层。
-2. **两腿之间没有关系层,且都只有一层**:attention 块链(BlockManager)与 GDN 快照
+2. **两域之间没有StoreCore 组合核心,且都只有一层**:attention 块链(BlockManager)与 GDN 快照
    (`snaps`)本就是两套账、两套驱逐 —— 这本身**不是**病(裁决②:它们几何/共享性/
    复算代价结构性不同,该独立);病在 **①二者之间没有关联层**(没有"这条前缀的
-   两条腿在不在"的统一判定与统一换出序 ⇒ 混合架构只能要么全在、要么全无),
+   两个账域在不在"的统一判定与统一换出序 ⇒ 混合架构只能要么全在、要么全无),
    **②各自只有显存一层** ⇒ 谁都换不出去。llama.cpp 侧的完整判例在册
    (外部存档:llama.cpp《mtmd-hybrid-缓存失效-排查实录》——中部断前缀 = 全量重灌)。
 3. **草稿池无账**:MTP ③ 仍按池容量全额预留;DFlash2 已改环形
@@ -112,7 +112,7 @@
    我们对齐后者:**不分页丢数据**;混合架构下剪枝尤其危险(GDN 递推状态被剪即失真)。
 3. **我们的形态三者都没有**:vLLM 无复发状态、llama.cpp 只有整态快照、
    KVMem 明确**不虚拟化复发状态**(*"recurrent model state continues through the
-   original execution path"*)—— 「attention 块链 + GDN 快照两腿独立、关系层关联」
+   original execution path"*)—— 「attention 块链 + GDN 快照两域独立、StoreCore 组合核心关联」
    (裁决②)是**本卷相对全部前作的结构增量**。
 
 ## 2. 需求 = 端到端链路(触发点 → 终止条件)
@@ -154,7 +154,7 @@ B → 单请求超窗(**262k 门在这里**)。
 
 **混合架构的额外账(两范式共同的前提)**:GDN 状态 = **162 MB/会话**(48 层 × 3.38MB,f32;
 `gdn_slots=8 ⇒ 1.3GB`)。它**不可共享、不可内容哈希**,但**任何"续跑/复用"都必须带上它**
-(否则退化成重算)⇒ 这是裁决②「两腿独立 + 关系层」的定量理由(§3.6.4)。
+(否则退化成重算)⇒ 这是裁决②「两域独立 + StoreCore 组合核心」的定量理由(§3.6.4)。
 
 ### 2.2 分界点:三条容量线 + 一条性能交叉线(不是一根常数线)
 
@@ -247,7 +247,7 @@ selection 每步只物化 W(+索引打分,开销 ∝ 块数)。⇒ **两可区�
 |---|---|---|
 | **S2b** | **GDN 行改"活跃 turn 借还"**:turn 起 `restore_snap(链尾)`(命中即跳过重算)/ turn 止 `capture_snap(链尾)` 后还格;`gdn_slots` 语义正名为并发 turn 上限 | ① idle 会话不再占行(以 `gdn_slot_profile` 证明全零行可复用)② 命中路径与未命中路径**逐 token 恒等**(G3)③ 挂 N 个 idle 会话 + M 个活跃 turn 不冲突(并发门重写) |
 
-> 依赖:**S2b 依赖 S2**(状态腿三层化)—— 否则 idle 会话的快照只能挤 `snap_max` 那几个
+> 依赖:**S2b 依赖 S2**(状态快照域三层化)—— 否则 idle 会话的快照只能挤 `snap_max` 那几个
 > LRU 槽,互相覆盖 ⇒ 还不了格。两刀分先后,不合并。
 
 ### 2.4 两个用户旋钮:boot 的"最大并发 turn 数" × per-turn 的"直接显存地板"
@@ -295,12 +295,12 @@ dense_floor < N·k        ⇔  容忍 B :差额 (N·k − dense_floor) 落三层
 ### 3.1 入口与空间(crate 边界:两个独立管理器 + 一层关系)
 
 **分工(裁决②落地)**:存储面按**状态种类**分成两个互不知道对方的管理器,
-再上叠一层**关系层**把二者按"前缀身份"关联起来 —— 关系层只做映射与配对策略,
+再上叠一层**StoreCore 组合核心**把二者按"前缀身份"关联起来 —— StoreCore 组合核心只做映射与配对策略,
 不做数据搬运、不持物理缓冲。
 
 ```
         ┌─────────────────────── owl-store(crates/store)────────────────────────┐
-        │  Rel(关系层):(chain_hash ↔ 块边界 ↔ snap_key) 映射 · 配对策略 ·         │
+        │  StoreCore(StoreCore 组合核心):(chain_hash ↔ 块边界 ↔ snap_key) 映射 · 配对策略 ·         │
         │              召回语义(Exact 续跑 / ContextOnly 上下文召回)              │
         │  ┌──────────────────────────┐   ┌──────────────────────────────┐      │
         │  │ KvStore(迁入)            │   │ StateStore(新,与 KvStore 平级) │      │
@@ -329,7 +329,7 @@ dense_floor < N·k        ⇔  容忍 B :差额 (N·k − dense_floor) 落三层
 | RoPE | K 位置敏感(见 §3.6.3) | 无位置概念 |
 
 ⇒ 二者的**命中条件、驱逐序、搬运形状全不同**,合在一个管理器里必然互相污染
-(1.3 痛点②)。独立 + 关系层是唯一能同时保住"块可共享"与"状态不可共享"的形态。
+(1.3 痛点②)。独立 + StoreCore 组合核心是唯一能同时保住"块可共享"与"状态不可共享"的形态。
 
 ```
         ┌───────────────────────────── owl-store(crates/store,叶子 crate)─────────────────────────────┐
@@ -353,11 +353,11 @@ dense_floor < N·k        ⇔  容忍 B :差额 (N·k − dense_floor) 落三层
 ### 3.2 对外接口(伪代码契约;输入/输出/失败/生命周期)
 
 ```rust
-/// 前缀身份(关系层的键)—— 两个管理器各自认它的一个投影:
+/// 前缀身份(StoreCore 组合核心的键)—— 两个管理器各自认它的一个投影:
 ///   KvStore 认 chain_hash(内容);StateStore 认 last_block(块边界)
 pub struct PrefixId { pub chain_hash: u64, pub last_block: u32 }
 
-/// **召回语义**(关系层产出;二者独立 ⇒ 命中可以只有一半)
+/// **召回语义**(StoreCore 组合核心产出;二者独立 ⇒ 命中可以只有一半)
 pub enum RecallMode {
     /// 块链 + 状态快照都在 ⇒ **精确续跑**(位置不重排、状态直接还原)
     Exact,
@@ -372,27 +372,27 @@ pub struct StoreConfig {
     pub policy: EvictPolicy,        // LRU / 命中优先(策略对象,非硬编码)
 }
 
-/// 关系层(唯一对外门面;两个管理器在它后面)
-impl Rel {
+/// StoreCore 组合核心(唯一对外门面;两个管理器在它后面)
+impl StoreCore {
     /// 启动装配:三层预算分解 + 两管理器就绪;分解失败 = **拒绝启动**(A5.1)
-    pub fn open(cfg: StoreConfig, budget: &BudgetInputs) -> Result<Rel, StoreError>;
+    pub fn open(cfg: StoreConfig, budget: &BudgetInputs) -> Result<StoreCore, StoreError>;
 
     /// 命中查询(**纯 host,零设备副作用、零分配**)——L1 第一步
     /// 回**分层命中面**:块链在哪层、快照在不在、能到什么语义(Exact/ContextOnly)
     pub fn probe(&self, id: PrefixId) -> RecallHit;
 
-    /// 换入(两腿按需,各自独立;**失败不留半态** —— 回滚已做的那条腿)
+    /// 换入(两域按需,各自独立;**失败不留半态** —— 回滚已做的那条腿)
     pub fn admit<'a>(&'a mut self, face: &mut impl DeviceClient, hit: &RecallHit)
         -> Result<AdmitLease<'a>, StoreError>;
 
-    /// turn 收口登记(L3):两腿各自登记(块链进 KvStore;快照进 StateStore)
+    /// turn 收口登记(L3):两域各自登记(块链进 KvStore;快照进 StateStore)
     pub fn register(&mut self, id: PrefixId, blocks: &[BlockId], snap: Option<SnapRef>) -> Result<(), StoreError>;
 
-    /// 压力换出(L2):两管理器各自出候选,关系层合并成一张**统一换出单**
+    /// 压力换出(L2):两管理器各自出候选,StoreCore 组合核心合并成一张**统一换出单**
     /// (排序 = 策略;执行 = engine 在段边界做)
     pub fn plan_evict(&mut self, need: EvictNeed, protect: &[PrefixId]) -> EvictPlan;
 
-    /// 预算/命中报告:三层 × 两管理器 + 关系层口径(Exact/ContextOnly 命中数)
+    /// 预算/命中报告:三层 × 两管理器 + StoreCore 组合核心口径(Exact/ContextOnly 命中数)
     pub fn report(&self) -> StoreReport;
 }
 
@@ -404,9 +404,9 @@ pub trait KvLeaves {
 }
 ```
 
-**关系层的最小职责(避免长成第二个上帝对象)**:
-① 映射(`PrefixId` ↔ 两条腿的键);② 语义判定(`Exact` / `ContextOnly`);
-③ 换出单合并(把两腿候选按统一策略排序);④ 报告口径。**不含**任何搬运/分配/驱逐实现。
+**StoreCore 组合核心的最小职责(避免长成第二个上帝对象)**:
+① 映射(`PrefixId` ↔ 两个账域的键);② 语义判定(`Exact` / `ContextOnly`);
+③ 换出单合并(把两域候选按统一策略排序);④ 报告口径。**不含**任何搬运/分配/驱逐实现。
 
 **不变量(写在类型上,不靠注释)**:
 - `admit` 的租约未 drop 前,该 bundle 的宿主副本**不可被覆写**(宿主层缓冲 = 带租约的池);
@@ -417,20 +417,20 @@ pub trait KvLeaves {
 
 ```
 L1 重灌命中
-  session.submit(prompt) → 块链哈希 → Rel::probe
+  session.submit(prompt) → 块链哈希 → StoreCore::probe
     ├ 未命中 → 原路(现行为,零变化)
-    └ 命中(host 层) → [段边界] Rel::admit
-         ├ 自由显存不足 → Rel::plan_evict → engine 执行换出(段边界)→ 再 admit
+    └ 命中(host 层) → [段边界] StoreCore::admit
+         ├ 自由显存不足 → StoreCore::plan_evict → engine 执行换出(段边界)→ 再 admit
          ├ 回灌:attention 块链逐块 H2D(复合口;宿主 lease 由流完成回调还池)
          ├ 回灌:GDN 快照 D2D(快照槽 → 会话格;与块链**同一批**)
          └ prefill 只算未命中尾巴 → 首 token
 L2 压力换出
-  KvStore 自由度不足(原 BlockManager.ensure_for_len 语义)→ Rel::plan_evict(victim 序;两腿候选合并)
+  KvStore 自由度不足(原 BlockManager.ensure_for_len 语义)→ StoreCore::plan_evict(victim 序;两域候选合并)
     → [段边界] 逐 victim:设备块 → 宿主缓冲(D2H/复合)→ 释放设备块(BlockManager.decref)
 L3 turn 收口登记
-  turn 完成 → capture_snap(GDN 快照槽 key=链尾块 id)→ Rel::register(块链 + snap)
+  turn 完成 → capture_snap(GDN 快照槽 key=链尾块 id)→ StoreCore::register(块链 + snap)
 L4 启动预算
-  engine.run → Rel::open(BudgetInputs{ 权重/池/图/激活/通信/host/盘 })→ 越界拒绝启动
+  engine.run → StoreCore::open(BudgetInputs{ 权重/池/图/激活/通信/host/盘 })→ 越界拒绝启动
 ```
 
 ### 3.4 依赖与驱动时序(为什么必须"只在段边界")
@@ -496,8 +496,8 @@ XQA 路径 = `xqa_seq`/页表),因此有一条更便宜的路:
 **recurrent model state continues through the original execution path**."*
 ⇒ 它只虚拟化 attention KV;混合模型的递推状态沿用原路(即"上下文召回"而非"状态续跑")。
 我们的 27B 是 GDN+attention 混合、且**已有** GDN 快照池 ⇒ 我们比论文多一条腿:
-- 用户裁决②给出形态:**两腿独立管理 + 关系层关联**;
-- 关系层据此产出 `RecallMode::{Exact, ContextOnly}`:有快照 = 精确续跑(我们的优势),
+- 用户裁决②给出形态:**两域独立管理 + StoreCore 组合核心关联**;
+- StoreCore 组合核心据此产出 `RecallMode::{Exact, ContextOnly}`:有快照 = 精确续跑(我们的优势),
   无快照 = 论文式上下文召回(退化但可用)。**这一对语义是本卷相对论文的主要增量**。
 
 **3.6.5 我们独有、论文没有的约束**(设计必须额外照顾):
@@ -516,7 +516,7 @@ XQA 路径 = `xqa_seq`/页表),因此有一条更便宜的路:
 | # | 裁决 | 状态 | 结果/依据 |
 |---|---|---|---|
 | ① | BlockManager/PrefixCache 迁入 store | ✅ **定:迁入** | 用户 2026-10-16;host 账集中在 `KvStore`,engine 只留设备叶子 |
-| ② | attention × GDN 的耦合方式 | ✅ **定:独立管理 + 关系层** | 用户裁决;落点见 §3.1 分工 + §3.2 `Rel` 最小职责;语义面 = `RecallMode` |
+| ② | attention × GDN 的耦合方式 | ✅ **定:独立管理 + StoreCore 组合核心** | 用户裁决;落点见 §3.1 分工 + §3.2 `StoreCore` 最小职责;语义面 = `RecallMode` |
 | ③ | 位置一致性方案(A 原位置稀疏召回 / B 紧凑窗口 + re-RoPE) | ⏳ **待实测**(A 为首发建议,见 §3.6.3) | 判据:一期能否在"位置空间 = 262k"内满足门 G1;若必须 >原生窗口 ⇒ 上 B |
 | ③' | 换出/召回**粒度** | ✅ **定:逻辑块 = 32 token = 物理页** | 论文缺省 32-token;与我们 XQA `tokensPerPage=32` 天然对齐(§3.6.2) |
 | ④ | 草稿池入账 | ✅ **定:推后**(S5) | 用户裁决;牵扯投机路径,单独立刀 |
@@ -555,9 +555,9 @@ XQA 路径 = `xqa_seq`/页表),因此有一条更便宜的路:
 | 刀 | 内容 | 验收 |
 |---|---|---|
 | **S0** | 2G 待审计清账(显存归因六件套;固定面 17.9G vs 账面 13.7G) | 固定面逐项有实测数字(可能直接换数万 token 池) |
-| **S1** | 立 `crates/store`:`Rel` + `KvStore` + `StateStore` 骨架 + 三层账/预算分解 + 策略 trait + `arch.md` + 注册 workspace(纯 host,CpuFace 单测) | 预算分解、`probe` 语义、换出单合并 —— 单测全绿;零设备依赖 |
+| **S1** | 立 `crates/store`:`StoreCore` + `KvStore` + `StateStore` 骨架 + 三层账/预算分解 + 策略 trait + `arch.md` + 注册 workspace(纯 host,CpuFace 单测) | 预算分解、`probe` 语义、换出单合并 —— 单测全绿;零设备依赖 |
 | **S1b** | **宿主 pinned 层搬运闭环**(设备⇄host,单块往返;复用装载域 pinned 池/复合口) | 往返后设备内容逐块回读一致;host 预算可断言 |
-| **S2** | **GDN 状态腿**:状态三层化 + 关系层 `RecallMode::Exact` 全链(162MB/会话 的账立起来) | 热命中 GDN **零重算**(`gdn_slot_fingerprint` 为证);恒等门 G3 |
+| **S2** | **GDN 状态快照域**:状态三层化 + StoreCore 组合核心 `RecallMode::Exact` 全链(162MB/会话 的账立起来) | 热命中 GDN **零重算**(`gdn_slot_fingerprint` 为证);恒等门 G3 |
 
 **A 轴(容量):跨会话/前缀复用/抢占**
 | 刀 | 内容 | 验收 |
@@ -642,7 +642,7 @@ room.disk_kv_slots == 0`）：有分层时保持逐块，让链先缩小到装�
 ⇒ 子不可达），快照按自己的**边界身份独立键控**，逐浅的不会让深的失效；而"末端
 先削"恰好会先逐掉最有用的一条 —— **会话上一轮的尾巴**（增量续写的前缀复用面 +
 前缀无感删除的 GDN 恢复点）。现行 `hooks::order_snap_victims` = **Transient 最前 +
-其余按 `EvictPolicy`（缺省 LRU）**；KV 腿的出序不变。实测：滑窗 3 图 12 轮，
+其余按 `EvictPolicy`（缺省 LRU）**；KV 块账房的出序不变。实测：滑窗 3 图 12 轮，
 修复前第 7 轮命中塌到 0，修复后每轮 `cached` 稳定 +32 / `prefill` 恒定。
 
 ## 8. 施工单(S0 → S2b;每步 = 交付物 + 门 + 证据)
@@ -658,7 +658,7 @@ room.disk_kv_slots == 0`）：有分层时保持逐块，让链先缩小到装�
 ### S1 · 立 crate(纯 host:账 + 策略)—— ✅ **已落(2026-10-16)**
 - **交付**:`crates/store`(`owl-store`)+ 注册 workspace + `arch.md`;模块面:
   `id`(身份)/ `tier`(三层账)/ `budget`(预算分解 + 准入判据 + `TurnFloor`)/ `policy`(驱逐与准入策略对象)/
-  `kv`(块账 + 前缀索引)/ `state`(GDN 快照与行账)/ `rel`(关系层门面:probe/register/plan_evict/report)。
+  `kv`(块账 + 前缀索引)/ `state`(GDN 快照与行账)/ `store_core`(StoreCore 组合核心:probe/register/plan_evict/report)。
 - **门**:①`cargo test -p owl-store` 全绿;②预算分解与准入判据、`Strict` 拒服务、
   保留额不可驱逐、换出单合并 —— 各有单测;③零 `owl-cuda`/`owl-engine` 依赖(单向律)。
 - **实测**:9 文件 / ~1300 行;**26 单测**;依赖面 = `thiserror`(+测试面 `owl-cpu`);
@@ -666,7 +666,7 @@ room.disk_kv_slots == 0`）：有分层时保持逐块，让链先缩小到装�
 
 ### S1b · 宿主层与搬运闭环(设备 ⇄ host)—— ✅ **已落(2026-10-16)**
 - **交付**:数据面自由函数(host↔device 块搬运)+ 宿主缓冲池租约(复用装载域 pinned 池与复合口);
-  `Rel::admit/evict` 接上真实搬运;注入式失败路径(部分失败 = **整单回滚**)。
+  `StoreCore::admit/evict` 接上真实搬运;注入式失败路径(部分失败 = **整单回滚**)。
 - **门**(全过,9 单测):①**真 face 往返逐字节一致**(`CpuFace`;门内含"清零后回灌复原"
   与"图样校验"两步);②宿主层预算越界**响亮拒**(含关层 `host_bytes=0`);③长度不符在触设备前拒;
   ④设备侧失败原样上抛;⑤账目迁移平衡(Gpu/KvBlock ⇄ Host/KvBlock)。
@@ -677,7 +677,7 @@ room.disk_kv_slots == 0`）：有分层时保持逐块，让链先缩小到装�
   CPU 面值块恒 F32、`htod` 回 `len = 0` ⇒ 各 face 元素口径不同。搬运口一律**显式收
   `len_bytes`**,真源 = store 的块几何常量(`KvStore::block_bytes()`)。
 
-### S2 · GDN 状态腿三层化(快照可下沉)+ 关系层 `Exact` 全链
+### S2 · GDN 状态快照域三层化(快照可下沉)+ StoreCore 组合核心 `Exact` 全链
 - **门**:①热命中路径 GDN **零重算**(`gdn_slot_fingerprint` 为证);②G3①(Strict 逐 token 恒等);
   ③idle 快照的 host/盘往返往返一致。
 
@@ -690,7 +690,7 @@ room.disk_kv_slots == 0`）：有分层时保持逐块，让链先缩小到装�
 ### 后续(**A 轴先行** —— 裁决⑩;见 §6 两轴表)
 | 序 | 刀 | 内容 | 门 |
 |---|---|---|---|
-| 1 | **S2** | GDN 状态腿三层化(快照可下沉)+ 关系层 `Exact` 全链 | 热命中 GDN 零重算 + G3① 逐 token 恒等 |
+| 1 | **S2** | GDN 状态快照域三层化(快照可下沉)+ StoreCore 组合核心 `Exact` 全链 | 热命中 GDN 零重算 + G3① 逐 token 恒等 |
 | 2 | **S2b** | GDN 行 = 活跃 turn 借还 + `gdn_slots` 正名 `max_active_turns` | 挂 N idle + M 活跃不冲突;idle 不占行 |
 | 3 | **S3** | **迁入 BlockManager/PrefixCache**(裁决①)+ LRU/ARC 策略 + 压力换出接真实路径 | 4096 会话压力不报错;前缀重复 TTFT 改善;命中/换出入 metrics |
 | 4 | **S3b** | per-turn `dense_floor` 接 `TurnOpts` + `AdmissionPolicy` 落地 | G2b 保留额门;实得地板回吐 |
@@ -710,9 +710,9 @@ room.disk_kv_slots == 0`）：有分层时保持逐块，让链先缩小到装�
 下一次 `acquire` 从**队首**弹出 = 立刻复用(`blocks.rs` 现役行为)。任何以槽号为键的
 账(host 副本键、快照键)在槽复用后都会**指向别人的内容**。
 
-- KV 腿:块身份 = **逐块父链内容哈希**(`ChainHash`;含父链 ⇒ 字面相同但历史不同
+- KV 块账房:块身份 = **逐块父链内容哈希**(`ChainHash`;含父链 ⇒ 字面相同但历史不同
   的两段 token 不是同一块)
-- 状态腿:快照键 = **边界块的内容哈希**(`SnapKey(ChainHash)`)——不是"快照的内容哈希"
+- 状态快照域:快照键 = **边界块的内容哈希**(`SnapKey(ChainHash)`)——不是"快照的内容哈希"
   (递推态不可内容寻址),而是"它对应哪一段内容"的身份(`arch.md` 律②)
 - 宿主层键 = 同一内容身份(`HostTier` 的键从 `BlockId` 改为 `ChainHash`)
 
@@ -743,9 +743,9 @@ cursor 回退/段不足响亮拒)②clippy 改动面零告警 ③store 46/46 未
 
 | 刀 | 内容 | 状态 / 门 |
 |---|---|---|
-| **S3-1** | **`KvStore` 升级**:`kv/slot.rs`(槽池:分配/引用/回收)+ `kv/tree.rs`(内容身份前缀树:匹配/登记/叶 LRU 驱逐)+ `kv/mod.rs`(引擎级 API:`ensure_for_len`/`match_prefix`/`register_chain`/`release_table`/`unbind`/`rebind`);`Rel` 改门面(跨腿台账在门面维护);`id.rs` 去物理 `BlockId` | ✅ **已落**;46/46 单测;与 `BlockManager`+`PrefixCache` **行为逐条对齐**(FIFO 复用、叶 LRU + 惰性校验、断链即停、压力驱逐 ≤4 轮、失败事务性) |
-| **S3-2** | **engine 接线**:`SessionBank` 的 `blocks_m`/`blocks_mtp` 换成 `owl-store` 的块腿(engine 只留 `StatePool` 设备叶子);删 `blocks.rs`/`prefix_cache.rs` 双份 | ✅ **已落**(2026-10-16,见 §9.5);门 = 行为等价(engine lib 36/36 + store 50/50;`prefix_reuse_probe` 待 GPU 空闲补跑) |
-| **S3-3** | **host 换出接真实路径**(形态见 §10):立 `BlockLeg`(账 + 宿主物理 + 搬运口)+ **布局注册制**(id 级,`epoch` 校验)+ 新批搬运面(`DtohBatch`/`HtodBatch`);压力先下沉、命中面 `slot = None` 在段边界回灌 | 待做;门 = 往返逐字节一致(真 face)+ 池压力下命中率/TTFT 改善可测;**迁移本身零行为变化**(`host_bytes = 0` 默认关层) |
+| **S3-1** | **`KvStore` 升级**:`kv/slot.rs`(槽池:分配/引用/回收)+ `kv/tree.rs`(内容身份前缀树:匹配/登记/叶 LRU 驱逐)+ `kv/mod.rs`(引擎级 API:`ensure_for_len`/`match_prefix`/`register_chain`/`release_table`/`unbind`/`rebind`);`StoreCore` 改门面(跨域台账在门面维护);`id.rs` 去物理 `BlockId` | ✅ **已落**;46/46 单测;与 `BlockManager`+`PrefixCache` **行为逐条对齐**(FIFO 复用、叶 LRU + 惰性校验、断链即停、压力驱逐 ≤4 轮、失败事务性) |
+| **S3-2** | **engine 接线**:`SessionBank` 的 `blocks_m`/`blocks_mtp` 换成 `owl-store` 的KV 块账房(engine 只留 `StatePool` 设备叶子);删 `blocks.rs`/`prefix_cache.rs` 双份 | ✅ **已落**(2026-10-16,见 §9.5);门 = 行为等价(engine lib 36/36 + store 50/50;`prefix_reuse_probe` 待 GPU 空闲补跑) |
+| **S3-3** | **host 换出接真实路径**(形态见 §10):立 `KvBlockStore`(账 + 宿主物理 + 搬运口)+ **布局注册制**(id 级,`epoch` 校验)+ 新批搬运面(`DtohBatch`/`HtodBatch`);压力先下沉、命中面 `slot = None` 在段边界回灌 | 待做;门 = 往返逐字节一致(真 face)+ 池压力下命中率/TTFT 改善可测;**迁移本身零行为变化**(`host_bytes = 0` 默认关层) |
 | **S3-4** | **策略对象 + 报告**:ARC/chain-LRU 并列实现(策略是对象,不是分支);命中/换出入 metrics;`S3b` per-turn `dense_floor` 接 `TurnOpts` | 待做;门 = G2b 保留额门 + 实得地板回吐 |
 
 ### 9.3 S3-1 的形态要点(给接线刀的接口约定)
@@ -764,12 +764,12 @@ cursor 回退/段不足响亮拒)②clippy 改动面零告警 ③store 46/46 未
 
 ### 9.4 与 S2 的关系(刀序说明)
 
-S3 与 S2 是**两条腿**(裁决②),S3 不依赖 S2;但**跨会话精确复用**(`RecallMode::Exact`)
+S3 与 S2 是**两个账域**(裁决②),S3 不依赖 S2;但**跨会话精确复用**(`RecallMode::Exact`)
 需要 S2(快照可下沉)才有意义 —— 否则 host 里的 KV 链命中只能落到 `ContextOnly`
 (复发态沿原路,不能跳过)。⇒ §8"后续"表的 S2 → S3 顺序**保留为推荐**(收益完整度),
 而 S3-1/S3-2 可先行(A 轴容量底座,裁决⑩)。
 
-### 9.5 S3-2 接线实录(engine 块腿迁入 store)· 2026-10-16
+### 9.5 S3-2 接线实录(engine KV 块账房迁入 store)· 2026-10-16
 
 **改了什么**
 
@@ -777,7 +777,7 @@ S3 与 S2 是**两条腿**(裁决②),S3 不依赖 S2;但**跨会话精确复用
 |---|---|
 | 账房 | `SessionBank.blocks_m` / `blocks_mtp`:`engine::blocks::BlockManager` → **`owl_store::KvStore`**(槽池 + 内容身份前缀树);`engine/src/blocks.rs`、`engine/src/prefix_cache.rs` **整文件删除**(两本账的合并语义已在 S3-1 迁入 store) |
 | 几何 | 新增 `session::BankPlan { nb, page, block_bytes, paged, mtp, prefix_cache }`(参数对象,替代 6 个裸参);`block_bytes` 由 `StatePool::block_bytes()` 出(**元素口径真源** —— 坑册 §42:fp8 池 U32 承载 ⇒ 元素数 ÷4、元素宽 ×4) |
-| 复合口 | 块腿复合操作做成**自由函数**(`session::ensure_chain` / `session::match_prefix_chain`):借用只落 `&mut KvStore` 一个字段,与"调用点仍持 `&mut AgentSession`"的借用形状对齐(方法口会整借 bank 而冲突) |
+| 复合口 | KV 块账房复合操作做成**自由函数**(`session::ensure_chain` / `session::match_prefix_chain`):借用只落 `&mut KvStore` 一个字段,与"调用点仍持 `&mut AgentSession`"的借用形状对齐(方法口会整借 bank 而冲突) |
 | 身份 | 快照键类型 `u64` → **`owl_store::SnapKey`**;链游标 → `owl_store::ChainCursor`(哈希原语唯一产地 = `store::kv::chain`)⇒ **物理槽号在类型上进不了快照键** |
 | 未接线面 | 命中/驱逐出现 `slot = None`(宿主承载)= **响亮拒**(`match_prefix_chain` / `ensure_chain` 内),不静默少用几块/丢账 —— 这两处就是 S3-3 的接线点 |
 
@@ -787,13 +787,13 @@ S3 与 S2 是**两条腿**(裁决②),S3 不依赖 S2;但**跨会话精确复用
 
 **挂账(故意不做,别混刀)**
 
-1. **`Rel` 门面未接线**:engine 现在**直接用 `KvStore`**。走 `Rel` 需要 `BudgetInputs` 全套实测
-   (权重/运行底价/草稿池/每 token KV 字节)——那是 **S0 清账**的交付;S0 未做时 `Rel::open`
-   会(正确地)拒绝启动。⇒ **S3-3(host 换出)之前先做 S0 的那几个数字**,或让 Rel 支持
+1. **`StoreCore` 门面未接线**:engine 现在**直接用 `KvStore`**。走 `StoreCore` 需要 `BudgetInputs` 全套实测
+   (权重/运行底价/草稿池/每 token KV 字节)——那是 **S0 清账**的交付;S0 未做时 `StoreCore::open`
+   会(正确地)拒绝启动。⇒ **S3-3(host 换出)之前先做 S0 的那几个数字**,或让 StoreCore 支持
    "账面子集 + 明确标注未实测项"的降级装配(后者要在卷内再拍一次)。
 2. MTP 链仍是"无前缀缓存"的独立页池(S5 再议)。
 
-### 9.6 S0 实测(0.8B @ RTX 3080,2026-10-16)—— `Rel::open` 的输入齐了
+### 9.6 S0 实测(0.8B @ RTX 3080,2026-10-16)—— `StoreCore::open` 的输入齐了
 
 **探针**(engine e2e 场景,按需开):`gpu_08b_budget_probe`
 ```bash
@@ -824,7 +824,7 @@ turn 期 live 峰值 1800.5 MiB(瞬态面 ~1 MiB)。
 
 > **27B 的 2G 待审计仍挂**(需 3090 空闲;同一探针换 boot 27B 即可复跑)。
 > **S3-3 解锁**:0.8B 档的 `BudgetInputs` 现在齐了 ⇒ 可以在 0.8B + 3080 这个测试台上
-> 真开 `Rel`(host 卸载闭环的接线与验证不必等 27B 清账)。
+> 真开 `StoreCore`(host 卸载闭环的接线与验证不必等 27B 清账)。
 
 ---
 
@@ -876,12 +876,12 @@ pub struct BlockState { pub refs: u32, pub fp: u64, pub carrier: Carrier, pub la
 
 ```rust
 // boot 一次(engine 提供、store 存档;**id 级,不含指针**)
-leg.attach_pool(PoolLayout { epoch: u64, pieces: Vec<PieceSpec>, block_tokens: usize })?;
+kv_blocks.attach_pool(PoolLayout { epoch: u64, pieces: Vec<PieceSpec>, block_tokens: usize })?;
 pub struct PieceSpec { pub block: u64 /*句柄 id*/, pub stride_bytes: usize, pub len_bytes: usize }
 
 // 之后所有交换只谈"块"
-leg.offload(chain)?;               // store 内:算片段 → 组装批命令 → 账目 → 宿主缓冲
-leg.onload(chain, dst_slot)?;
+kv_blocks.offload(chain)?;               // store 内:算片段 → 组装批命令 → 账目 → 宿主缓冲
+kv_blocks.onload(chain, dst_slot)?;
 ```
 收益:①store 的实现完整自洽 ②engine 调用点一行 ③每调用的叶子参数对象消失
 ④`epoch` 挡陈旧布局(池重建/几何变化 ⇒ 重注册)。
@@ -902,17 +902,17 @@ server 不再"默默照办",焊死"随手搬")。
 
 ### 10.4 五条接口律(API 变更的判据)
 
-1. **门面挂叶子字段,不挂组合体**:接口长在 `BlockLeg`/`StateStore` 上,不长在
-   `SessionBank`/`Rel` 上 ⇒ 调用点借用天然分裂(`self.bank.leg.ensure_for_len(&mut s.block_table, n)`
+1. **门面挂叶子字段,不挂组合体**:接口长在 `KvBlockStore`/`StateStore` 上,不长在
+   `SessionBank`/`StoreCore` 上 ⇒ 调用点借用天然分裂(`self.bank.kv_blocks.ensure_for_len(&mut s.block_table, n)`
    合法;`self.bank.ensure_for_len(...)` = E0499 —— 2026-10-16 现场证过,见坑册 §44)。
 2. **控制面同步零 I/O / 数据面自由函数**:判定与记账不得触发设备动作;搬运口显式收
    `&mut D: DeviceClient`(律⑦)。
 3. **身份 = 内容哈希,槽 = 绑定,载体 = `Carrier`,叶子 = 注册的 id**:store 不缓存 `Bytes`,
    长度显式传(坑册 §42)。
 4. **段边界独占**:搬运调用点**不得持会话借用** —— 先"收集工作单"(短借用),再"独占执行"。
-5. **一条腿一个管理器;`Rel` 只在两腿齐备时出现**。只有 KV 一条腿时立 `Rel` = 门面里一半是
-   空气(`StateStore`/准入/预算无人用)且把启动绑到未实测数字上 ⇒ **先立 `BlockLeg`,S2 落地
-   后再立 `Rel`**(关系层)。半空门面 = 旁路(工作区明令禁止)。
+5. **一条腿一个管理器;`StoreCore` 只在两域齐备时出现**。只有 KV 一条腿时立 `StoreCore` = 门面里一半是
+   空气(`StateStore`/准入/预算无人用)且把启动绑到未实测数字上 ⇒ **先立 `KvBlockStore`,S2 落地
+   后再立 `StoreCore`**(StoreCore 组合核心)。半空门面 = 旁路(工作区明令禁止)。
 
 ### 10.5 搬运面与"批命令 ⇒ 调用迁移"
 
@@ -968,10 +968,10 @@ fp8 大 MoE 单专家 40MB+),而路由是**每 token 每层**的 ⇒ 40MB/10GB·
 
 | 刀 | 内容 | 状态/门 |
 |---|---|---|
-| **S3-3** | 立 `BlockLeg`(账 + 宿主物理 + 搬运口)+ **注册制**(id 级 + `epoch`)+ 新批搬运面 + engine 调用点收敛到 leg 方法 | 待做;**迁移零行为变化**(`host_bytes = 0` 默认关层);门 = engine 36/store 51/0.8B 场景 |
+| **S3-3** | 立 `KvBlockStore`(账 + 宿主物理 + 搬运口)+ **注册制**(id 级 + `epoch`)+ 新批搬运面 + engine 调用点收敛到 kv_blocks 方法 | 待做;**迁移零行为变化**(`host_bytes = 0` 默认关层);门 = engine 36/store 51/0.8B 场景 |
 | **S3-3b** | 开宿主面(某个档 `host_bytes > 0`):压力先下沉、命中面 `slot = None` 段边界回灌 | 门 = 往返逐字节一致(真 face)+ 命中率/TTFT 改善可测 |
 | **P1**(并行小刀) | E2c 快照迁 `CopyBatch`(72/192 次 await → 1) | 纯收益、零架构改动;门 = 快照恢复值逐字节一致 |
-| **S2 / S2b** | 状态腿三层化 + GDN 行借还 | 见 §6;落定后立 `Rel`(关系层) |
+| **S2 / S2b** | 状态快照域三层化 + GDN 行借还 | 见 §6;落定后立 `StoreCore`(StoreCore 组合核心) |
 | **S5/S6+** | 草稿池 / 权重账统一 / **MoE 专家分层**(§10.6)/ 磁盘层 | 各自独立轴 |
 
 ### 10.8 待拍(设计会话遗留)
@@ -985,21 +985,21 @@ fp8 大 MoE 单专家 40MB+),而路由是**每 token 每层**的 ⇒ 40MB/10GB·
 
 ---
 
-## 11. S3-3 第①层实录(BlockLeg + 注册制)· 2026-10-16
+## 11. S3-3 第①层实录(KvBlockStore + 注册制)· 2026-10-16
 
-> 目标:把 `KvStore` 收成 store 内部件,engine 侧只认 **一条腿**(`BlockLeg`),
+> 目标:把 `KvStore` 收成 store 内部件,engine 侧只认 **一条腿**(`KvBlockStore`),
 > 并把"块 → 设备片段"的映射改成**注册制**。**迁移零行为变化**(`host_bytes = 0` 默认关层)。
 
 ### 11.1 落点
 
 | 面 | 内容 |
 |---|---|
-| `store::leg` | `BlockClass`(类轴)· `Carrier`(三层载体,身份正交)· `PieceSpec`/`PoolLayout`(id 级布局 + `epoch`)· `LegConfig`/`LegOps`/`LegStats` · **`BlockLeg`**(控制面:`match_prefix`→`ChainHit`/`ensure_for_len`/`register_chain`/`release_table`/`incref`/`evict_candidates`/`carrier_of`/`report`)· **数据面自由函数** `offload_block`/`onload_block`(显式收 `&mut D`) |
+| `store::kv_blocks` | `BlockClass`(类轴)· `Carrier`(三层载体,身份正交)· `PieceSpec`/`PoolLayout`(id 级布局 + `epoch`)· `KvBlockConfig`/`KvBlockOps`/`KvBlockStats` · **`KvBlockStore`**(控制面:`match_prefix`→`ChainHit`/`ensure_for_len`/`register_chain`/`release_table`/`incref`/`evict_candidates`/`carrier_of`/`report`)· **数据面自由函数** `offload_block`/`onload_block`(显式收 `&mut D`) |
 | `engine::io::moves` | **`download_span` / `upload_span`**(带偏移;2026-11-18 自 store 迁入;store 只出计划) |
 | `store::kv` | `alloc_slot` / `bound_slot` / **`ensure_offloadable`**(换出前置:存在 + 设备绑定 + 引用 = 1) |
 | `owl-iface` | **`dtoh_at`**(带偏移 D2H;默认 = 响亮"未实现") |
 | `owl-cpu` | `dtoh_at` 实现(store 的搬迁单测跑**真 face**) |
-| `engine` | `SessionBank { leg_target, leg_mtp: BlockLeg }`;`BankPlan` 加 `mtp_block_bytes`/`host_bytes`;boot 注册布局(`StatePool::pool_layout`/`mtp_pool_layout`,id 级,`epoch = 0`);`EngineKnobs.ram_pool_size`(`OWL_HOST_CACHE_MB`,默认 **0 = 关层**);删掉 session 侧的两条自由函数包装 |
+| `engine` | `SessionBank { kv_blocks: KvBlockStore, mtp_blocks: KvBlockStore }`;`BankPlan` 加 `mtp_block_bytes`/`host_bytes`;boot 注册布局(`StatePool::pool_layout`/`mtp_pool_layout`,id 级,`epoch = 0`);`EngineKnobs.ram_pool_size`(`OWL_HOST_CACHE_MB`,默认 **0 = 关层**);删掉 session 侧的两条自由函数包装 |
 
 ### 11.2 门(全绿)
 
@@ -1023,16 +1023,16 @@ fp8 大 MoE 单专家 40MB+),而路由是**每 token 每层**的 ⇒ 40MB/10GB·
    与单段读对照;越界段整条命令响亮拒)。
    挂账(不阻塞):批读回执仍是 server 侧 `Vec<u8>`(客户端再拷进宿主 slab)——
    将来可改"**写进调用方缓冲**"省一次拷贝(需命令里带宿主指针,另议)。
-3. **`Rel` 里有重复面**(非阻塞,但欠一刀):`Rel` 自持 `KvStore + HostTier + TierLedger` 与
-   自己的 `offload/onload`(整块口径),与 `BlockLeg` 的(带偏移、注册制)重复
-   ⇒ 下一刀把 `Rel` 收成 `{ leg: BlockLeg, state, admission, budget, policy, evict }`,删掉重复实现
+3. **`StoreCore` 里有重复面**(非阻塞,但欠一刀):`StoreCore` 自持 `KvStore + HostTier + TierLedger` 与
+   自己的 `offload/onload`(整块口径),与 `KvBlockStore` 的(带偏移、注册制)重复
+   ⇒ 下一刀把 `StoreCore` 收成 `{ kv_blocks: KvBlockStore, state, admission, budget, policy, evict }`,删掉重复实现
    与重复测试(腿侧已有等价覆盖)。
 4. **布局代数目前恒 0**:池在 boot 后不变,够用;若将来 dump 页/量化档在运行期变
    ⇒ 重注册 + `epoch += 1`(API 已备好,调用点要补)。
 
 ### 11.4 下一刀顺序(建议;① ② 已解)
 
-**S3-3b 开宿主面真跑换出/回灌**(门 = 往返逐字节 + 命中率/TTFT 改善)→ `Rel` 收编(解③)→
+**S3-3b 开宿主面真跑换出/回灌**(门 = 往返逐字节 + 命中率/TTFT 改善)→ `StoreCore` 收编(解③)→
 P1(E2c 快照迁 `copy_batch`,纯收益)→ 批读直写宿主缓冲(省一次拷贝)。
 
 ---
@@ -1077,7 +1077,7 @@ P1(E2c 快照迁 `copy_batch`,纯收益)→ 批读直写宿主缓冲(省一次�
 **次序(唯一正确顺序)**:
 1. **先下沉**(`D_cache` 的叶 → 宿主;`S_host` 有位就搬,内容不丢);
 2. **再驱逐**(宿主满 ⇒ 丢最老叶;内容真丢,下次重算);
-3. **仍不足 ⇒ 拒/排队**(**不许**动活跃面;抢占 = 把整个活跃 turn 的工作集下沉 —— 需 S2b 的状态腿配合,归 A 轴后续)。
+3. **仍不足 ⇒ 拒/排队**(**不许**动活跃面;抢占 = 把整个活跃 turn 的工作集下沉 —— 需 S2b 的状态快照域配合,归 A 轴后续)。
 
 ### 12.4 由此定下的实现(替换"固定水位"的临时法)
 
@@ -1111,7 +1111,7 @@ P1(E2c 快照迁 `copy_batch`,纯收益)→ 批读直写宿主缓冲(省一次�
 | 记账单位 | 块(id/指针):`bytes / dtype / 地址` | **语义对象**:内容身份(ChainHash)/ 布局位置(层×槽) |
 | 关心 | 池 `used/reserved`(含高水)、驱动 `free/total`、分配成败 | **用途**(BlockClass)、**载体**(设备槽/宿主槽/盘)、**引用**(谁还持着)、**新鲜度**(LRU/热度) |
 | 认识 | 只认识"块" | 只认识"东西";**不持指针**(裁决⑫) |
-| 现状落点 | `block_ledger` / `pool_ledger_snapshot` / `vram::{live,free,total}` / **硬预算 `vram_budget_guard`** | `KvStore`(身份+槽账+引用+LRU)、`HostTier`(宿主物理)、`BlockLeg`(布局注册 + 载体 + 报告) |
+| 现状落点 | `block_ledger` / `pool_ledger_snapshot` / `vram::{live,free,total}` / **硬预算 `vram_budget_guard`** | `KvStore`(身份+槽账+引用+LRU)、`HostTier`(宿主物理)、`KvBlockStore`(布局注册 + 载体 + 报告) |
 
 一句话:**server 管"花了多少、还剩多少";store 管"花在谁身上、该不该继续花"。**
 
@@ -1120,7 +1120,7 @@ P1(E2c 快照迁 `copy_batch`,纯收益)→ 批读直写宿主缓冲(省一次�
 | # | 记什么 | 用途 | 现状 |
 |---|---|---|---|
 | ① | **身份**:每块的内容身份(ChainHash) | 跨会话命中、快照键 | ✅ `KvStore` 内容身份前缀树 |
-| ② | **位置**:它在哪条腿的哪一层哪一槽(`PoolLayout` 注册,id 级) | 搬运时算片段偏移 | ✅ `BlockLeg::attach_pool` + `epoch` |
+| ② | **位置**:它在哪条账域的哪一层哪一槽(`PoolLayout` 注册,id 级) | 搬运时算片段偏移 | ✅ `KvBlockStore::attach_pool` + `epoch` |
 | ③ | **载体**:设备槽 / 宿主槽 / 盘 | 决定"能不能搬、搬到哪" | ✅ `Carrier`(设备/宿主/盘位) |
 | ④ | **用途**:KV 页 / GDN 行 / 专家 / 稠密核 | **策略分流**(LRU vs 热度 vs 永不驱逐) | ⚠️ 枚举已立(`BlockClass`),现在**腿级**;真接非 KV 类时升**块级** |
 | ⑤ | **引用**:谁还持着(活跃 turn / 缓存 / 快照) | 判"可不可以动"(`Busy` = 活跃面) | ✅ `SlotPool.refs` + `ensure_offloadable` |
@@ -1148,7 +1148,7 @@ server 报:块账房 used/reserved(/debug/blocks)+ 池高水
 不一致 = **响亮报**(打点 + WARN),不许静默
 ```
 
-**落地清单**:①`LegStats` 加"按类 × 按载体"的明细行;②engine 侧加一条 `/debug/blocks`-风的
+**落地清单**:①`KvBlockStats` 加"按类 × 按载体"的明细行;②engine 侧加一条 `/debug/blocks`-风的
 对账打印(store 账 × server 账 × 固定面表);③`BlockClass` 升块级(第一个非 KV 类接进来时)。
 
 ### 13.5 与 §12 的施工绑定
@@ -1171,7 +1171,7 @@ server 报:块账房 used/reserved(/debug/blocks)+ 池高水
 
 ```rust
 /// 相一:**判**(纯 host、零 I/O、可单测) —— 在 schedule 的决策面调用
-pub fn plan(leg/rel, need: Need, protect: &Protected) -> Verdict;   // "谁走、谁进、还是拒"
+pub fn plan(kv_blocks: &KvBlockStore, core: &StoreCore, need: Need, protect: &Protected) -> Verdict;   // "谁走、谁进、还是拒"
 
 /// 相二:**搬**(段边界、async) —— **由 engine 编排**(§21):
 ///   store(纯 host):plan_offload/plan_onload(算片 + 借台)· commit_*(回账)· abort_*(回滚)
@@ -1205,7 +1205,7 @@ pub struct Verdict {
 | **H4 前缀命中** | `execute_begin`(write_bt 之前) | 命中面含宿主格 | `pending_host.len()` | 该链自身(回灌) | **段边界**(必须在 write_bt 前) |
 | **H5 空转整理** | `pump()` 得 `Idle` 时 | 无活跃 turn | 全局(把冷资产下沉、热资产留下) | 缓存叶 + 快照 | 段边界 |
 | **H6 引用归零** | `session.close/burn`、LRU 逐出会话 | 可动资产面变化 | — | 该会话链 | 判 = 自由 |
-| **H7 状态腿事件** | GDN 行借还 / 快照下沉(S2/S2b) | 状态腿三层化落地后 | 行/快照 | 快照池 | 段边界 |
+| **H7 状态快照域事件** | GDN 行借还 / 快照下沉(S2/S2b) | 状态快照域三层化落地后 | 行/快照 | 快照池 | 段边界 |
 
 **第一版要做**:H1/H2/H3/H4(H5 idle 整理是纯收益,可紧随其后;H6 是记账维护;H7 归 S2)。
 
@@ -1247,7 +1247,7 @@ H5 每次只停 **1 块**,而宿主里的那 1 块是**某条链的尾块**。
 4. 推论:**"停在什么状态下可复用"是前缀层的概念** —— 与 §12 的准入、§13 的语义账同源:
    store 记的 ⑥(新鲜度)在链级要按**链尾**取,而不是按块取。
 
-**修法(下一刀)**:`BlockLeg` 加 `chain_offload_candidates(protect, limit) -> Vec<ChainHash>`
+**修法(下一刀)**:`KvBlockStore` 加 `chain_offload_candidates(protect, limit) -> Vec<ChainHash>`
 (按链尾 LRU 出**链**)+ `offload_chain(face, chain)`(从尾到头整条搬);
 H5 用它;H2 的"按需下沉"同样用链(不足一条链时退化按叶,并打点)。
 
@@ -1377,8 +1377,8 @@ store 的 `apply` 里逐刀切到 `swap`;CPU 面给 `swap` 的**循环等价实�
 | 新增 | 作用 |
 |---|---|
 | `KvStore::chain_down_span(tail) -> Option<usize>` | 整条链可搬评估:逐块查设备引用 = 1;全链在宿主 ⇒ `None`(不出空票) |
-| `BlockLeg::chain_offload_candidates(protect, budget)` | 按**链尾 LRU** 出**整条链**(`ChainCand{tail, head, dev_blocks, blocks, last_use}`) |
-| `offload_chain(leg, face, tail)` | 先整条校验(`Busy` = 零副作用拒),再**一条 swap**搬完;已在宿主的块幂等跳过 |
+| `KvBlockStore::chain_offload_candidates(protect, budget)` | 按**链尾 LRU** 出**整条链**(`ChainCand{tail, head, dev_blocks, blocks, last_use}`) |
+| `offload_chain(kv_blocks, face, tail)` | 先整条校验(`Busy` = 零副作用拒),再**一条 swap**搬完;已在宿主的块幂等跳过 |
 | `PrefixTree::evict_device` | **腾槽语义**:只逐设备叶(host 叶跳过 —— 见坑册 §48) |
 
 `hooks::plan` 次序(A 轴,§12.3 不变,粒度细化):
@@ -1436,13 +1436,13 @@ store 的 `apply` 里逐刀切到 `swap`;CPU 面给 `swap` 的**循环等价实�
 
 1. **回灌批次化**(`onload_chain`:一条命令搬 N 块)—— `execute_begin` 现在逐块 `swap`,
    命中 2 块 = 2 条命令;批面骨架已在(`SlotTable` 多槽 + `in_pieces(base_slot)`),只差 engine 侧收集;
-   ✅ **已落(§17.7,同日)**:`onload_blocks` + `LegOps::onload_batches`;演示台
+   ✅ **已落(§17.7,同日)**:`onload_blocks` + `KvBlockOps::onload_batches`;演示台
    “回灌 2 块 / 1 命令”。
 2. H2 的按需下沉目前仍先走链级、无链可沉时退化叶级(**打点需区分**,现在只记总量);
 3. H5 水位 = `nb/2` 仍是临时法(§12.4 的 demand-driven 未落);
    ✅ **已落(§17,同日第三刀)**:改为需求驱动 `step_need`(准入 Δ_j / prefill 增量 /
    decode 上界 / 空转零需求),`deny` 不再整单丢弃,并加 `ops.ensure_evicted` 计数门。
-4. `Rel` 收编(去重)+ P1(E2c 快照迁 `copy_batch`,72/192 次 await → 1);
+4. `StoreCore` 收编(去重)+ P1(E2c 快照迁 `copy_batch`,72/192 次 await → 1);
 5. disk connector(S6;§15.4 的 I/O 线程形态)。
 
 ---
@@ -1487,7 +1487,7 @@ store 的 `apply` 里逐刀切到 `swap`;CPU 面给 `swap` 的**循环等价实�
 
 ### 17.4 可见性:兜底驱逐计数器
 
-`LegOps::ensure_evicted`:凡 `ensure_for_len` 内部触发了压力驱逐,就 +N(报告面可查)。
+`KvBlockOps::ensure_evicted`:凡 `ensure_for_len` 内部触发了压力驱逐,就 +N(报告面可查)。
 语义 = **"需求驱动保洁不够用"的指纹**;需求驱动到位时它应恒为 0。
 
 > **2026-10-25 Phase 2 更新**：`ensure_for_len` 已改为纯分配，
@@ -1522,7 +1522,7 @@ store 的 `apply` 里逐刀切到 `swap`;CPU 面给 `swap` 的**循环等价实�
 
 `execute_begin` 原本**逐块** `onload_block`(命中 N 块 = N 次 actor 往返);现改
 `onload_blocks` **一条 swap 搬 N 块**(单块 = N=1 的糖,同一条路径 —— 律 13)。
-`LegOps` 加 `offload_batches` / `onload_batches`(命令次数;块数仍看 `offloads`/`onloads`)。
+`KvBlockOps` 加 `offload_batches` / `onload_batches`(命令次数;块数仍看 `offloads`/`onloads`)。
 
 演示台现场:
 
@@ -1545,7 +1545,7 @@ store 的 `apply` 里逐刀切到 `swap`;CPU 面给 `swap` 的**循环等价实�
 
 ### 17.9 挂账
 
-1. **草稿腿的 need 未纳入算式**:`exec/draft.rs` 里 MTP/草稿链的 `ensure_for_len(… + 8)`
+1. **草稿账域的 need 未纳入算式**:`exec/draft.rs` 里 MTP/草稿链的 `ensure_for_len(… + 8)`
    仍是固定余量(它们多为独立池;spec 轮的 target 腿需求已由 decode 上界覆盖);
 2. **空转预搬**降级为"不做":要把搬运从关键路径挪走(TTFT 优化)应作为**显式策略**
    (预热/热度预测)立项,而不是恢复常数水位;
@@ -1741,8 +1741,8 @@ engine lib 套件  65s → 4.59s   (含两处 CPU 装载)
 
 ### A. store 刀内(设计/实现)
 
-1. ~~★ **`Rel` 收编去重**:`rel.rs` 仍持一份与 `BlockLeg` 重复的 offload/host 面(§11.4 挂账③)~~
-   ✅ **已结(S3b,§24.1)**:`Rel` 只持 `leg`/`state`/`ledger`/预算/准入账;重复面删除。
+1. ~~★ **`StoreCore` 收编去重**:`store_core.rs` 仍持一份与 `KvBlockStore` 重复的 offload/host 面(§11.4 挂账③)~~
+   ✅ **已结(S3b,§24.1)**:`StoreCore` 只持 `kv_blocks`/`state`/`ledger`/预算/准入账;重复面删除。
    **本刀同刀完成 §6 刀序第 4 项(S3b:per-turn 地板 + `AdmissionPolicy` 落地)** —— 见 §23/§24。
 2. ~~★ **P1**:E2c 快照 capture/restore 迁 `copy_batch`(72/192 次 await → 1)~~
    ✅ **已结(§27)**:capture/restore 各一条 `copy_batch`(与 `capture_spec_snap` 同构)。
@@ -1751,10 +1751,10 @@ engine lib 套件  65s → 4.59s   (含两处 CPU 装载)
    若持平可删(简化)。
 5. `CpuFace::mock_stats`(通用诊断)保留;其余探针已删(§18.4.4)。
 
-### B. 状态腿(S2/S2b)
+### B. 状态快照域(S2/S2b)
 
-6. ~~**S2**:GDN 状态腿三层化(快照可下沉)+ `Rel::Exact` 全链~~
-   ✅ **已结(S2,§25/§26)**:快照池矩阵化 + `StateStore` 为账 + 状态腿搬运口 +
+6. ~~**S2**:GDN 状态快照域三层化(快照可下沉)+ `StoreCore::Exact` 全链~~
+   ✅ **已结(S2,§25/§26)**:快照池矩阵化 + `StateStore` 为账 + 状态快照域搬运口 +
    `reuse_face` 查 store 层账 + 段边界回灌;**同刀完成引用语义拆分**(§24.5② 收口:
    idle 会话不持设备表 ⇒ `session_held = 0`、`reserved` = 真·在飞工作集)。
 7. ~~★ **S2b**:GDN 行 = 活跃 turn 借还 + `max_active_turns` 正名~~
@@ -1771,16 +1771,16 @@ engine lib 套件  65s → 4.59s   (含两处 CPU 装载)
 12. engine"CPU 执行档"(真前向无卡跑):三缺口清单见 §18.5.1;裁决**不追**(§18.5.2);
     store 所需的无卡验证已由 §19 覆盖。
 13. **对账口进服务面**(§13.4 落地②):store 账 × server 账 × 固定面表的对账打印 ——
-    `store_report()`/`leg_stats()` 已公开(S3b),但还没接 `/debug` 与告警面。
-14. ~~**`Rel` 门面全链**:engine 分两处查、门面没人用~~
-    ✅ **已结(§27)**:两处调用点都走 `Rel::match_prefix → (ChainHit, RecallHit)`;
+    `store_report()`/`kv_block_stats()` 已公开(S3b),但还没接 `/debug` 与告警面。
+14. ~~**`StoreCore` 门面全链**:engine 分两处查、门面没人用~~
+    ✅ **已结(§27)**:两处调用点都走 `StoreCore::match_prefix → (ChainHit, RecallHit)`;
     `reuse_face` 用 `RecallHit.snap_tier` 做**尾边界在场**的快路(`RecallMode::Exact`
     在调度面的落点);逐边界回查仍走 store 的账(同源,不是旁路)。
-15. **状态腿驱逐序接策略对象**:目前"最冷设备槽"= 槽级 LRU(`snap_last_use`);
-    store 的 `EvictPolicy` 只服务 KV 腿(§26.5③)。
+15. **状态快照域驱逐序接策略对象**:目前"最冷设备槽"= 槽级 LRU(`snap_last_use`);
+    store 的 `EvictPolicy` 只服务 KV 块账房(§26.5③)。
 16. **快照密度/按需补拍**(§26.5②):`prefill_chunk > page` 时中途边界无快照 ⇒
     复用粒度被 chunk 卡住;要更细就得"按需补拍"(27B 一条 ≈ 162MB ⇒ 需显式策略)。
-17. **状态腿盘层**(§26.5④):`Carrier::Disk` 位已留;宿主分片满了仍是丢(S6 内)。
+17. **状态快照域盘层**(§26.5④):`Carrier::Disk` 位已留;宿主分片满了仍是丢(S6 内)。
 18. **准入面的收尾**(§24.5①④):`Queue` 无定时器(重判时机 = 下一次事件)**仍挂**;
     ~~`OWL_ADMIT_ON_FULL` 坏值 = panic~~ ✅ 已结(§27:坏值 = 响亮拒 + exit(2))。
 
@@ -1789,7 +1789,7 @@ engine lib 套件  65s → 4.59s   (含两处 CPU 装载)
 - 装载 65s → **3.83s**:staging 池化 + `#[inline(never)]` 别名修 + 数组切分(§18.4.4 + 坑册 §50)
 - 需求驱动保洁(§17)/ 回灌批次化(§17.7)/ 链级卸载律(§16.2)
 - CPU mock 档四件(§18)/ store 无卡端到端演示(§19)
-- **S3b:`Rel` 接线 + 准入预算**(§23/§24):收编去重 + 固定池档池墙 + H1 判决
+- **S3b:`StoreCore` 接线 + 准入预算**(§23/§24):收编去重 + 固定池档池墙 + H1 判决
   (Admit/EvictThen/Queue/Reject)+ 四面对账;门 = 无卡准入门 3 + GPU 三门口 + 0.8B 全场景
 
 
@@ -1806,19 +1806,19 @@ engine lib 套件  65s → 4.59s   (含两处 CPU 装载)
 
 ```rust
 // ── store(纯 host;零 I/O 依赖)────────────────────────────
-pub fn plan(leg, need, protect) -> Verdict;                        // 判:谁走谁进/拒
-pub fn plan_offload(leg, tail) -> StoreResult<OutPlan>;            // 算片 + 借宿主台(整条链)
-pub fn plan_onload(leg, chains) -> StoreResult<InPlan>;            // 取内容 + 分配槽 + 组片
-pub fn commit_offload(leg, &blocks, table) -> StoreResult<usize>;  // 记账(落宿主 + 摘绑定)
-pub fn commit_onload(leg, &chains, &slots, table) -> StoreResult<Vec<u32>>;
-pub fn abort_offload(leg, &blocks);  pub fn abort_onload(leg, &chains, &slots);   // 回滚
+pub fn plan(kv_blocks, need, protect) -> Verdict;                        // 判:谁走谁进/拒
+pub fn plan_offload(kv_blocks, tail) -> StoreResult<OutPlan>;            // 算片 + 借宿主台(整条链)
+pub fn plan_onload(kv_blocks, chains) -> StoreResult<InPlan>;            // 取内容 + 分配槽 + 组片
+pub fn commit_offload(kv_blocks, &blocks, table) -> StoreResult<usize>;  // 记账(落宿主 + 摘绑定)
+pub fn commit_onload(kv_blocks, &chains, &slots, table) -> StoreResult<Vec<u32>>;
+pub fn abort_offload(kv_blocks, &blocks);  pub fn abort_onload(kv_blocks, &chains, &slots);   // 回滚
 pub fn reclaim_slot_table(conn) -> StoreResult<SlotTable>;         // 回执取台(原箱奉还)
 
 // ── engine(编排;唯一发起 I/O 的一层)─────────────────────
-let (blocks, pieces, table) = { let p = plan_offload(leg, tail)?; (p.blocks, p.pieces, p.table) };
+let (blocks, pieces, table) = { let p = plan_offload(kv_blocks, tail)?; (p.blocks, p.pieces, p.table) };
 let conn = face.swap(SwapDir::Out, &pieces, Box::new(table)).await?;   // ← engine 发起
 let table = reclaim_slot_table(conn)?;
-commit_offload(leg, &blocks, table)?;
+commit_offload(kv_blocks, &blocks, table)?;
 ```
 
 **为什么**:
@@ -1890,22 +1890,22 @@ GPU 演示台(换出 12 块 / 3 命令 · 回灌 2 块 / 1 命令 · 兜底驱�
 
 ---
 
-## 23. S3b:`Rel` 接线 + 准入预算(收编去重 × 固定池档的池墙)· 2026-10-17
+## 23. S3b:`StoreCore` 接线 + 准入预算(收编去重 × 固定池档的池墙)· 2026-10-17
 
-> **本刀 = §20★A1(`Rel` 收编去重)+ §6 刀序第 4 项(per-turn `dense_floor` 接 `TurnOpts` +
-> `AdmissionPolicy` 落地)** —— 两件事共用同一条接缝(`Rel` 门面),并刀做,一次把
+> **本刀 = §20★A1(`StoreCore` 收编去重)+ §6 刀序第 4 项(per-turn `dense_floor` 接 `TurnOpts` +
+> `AdmissionPolicy` 落地)** —— 两件事共用同一条接缝(`StoreCore` 门面),并刀做,一次把
 > §13.5 的施工绑定兑现:**建账 → 判据 → 判决 → 执行** 全链在场。
 >
-> 落定后 engine **经 `Rel` 走**(不再直用 `BlockLeg`),H1 准入从"占槽后 `Exhausted`"
+> 落定后 engine **经 `StoreCore` 走**(不再直用 `KvBlockStore`),H1 准入从"占槽后 `Exhausted`"
 > 变成"**判在前**":够就进、不够先腾、腾不够就拒/排队(带数字)。
 
 ### 23.1 收编形态(store 侧;§11.4 挂账③ 的兑现)
 
 ```rust
-pub struct Rel {
-    pub leg: BlockLeg,       // KV 腿:账 + 宿主物理 + 搬运口(唯一状态持有者)
+pub struct StoreCore {
+    pub kv_blocks: KvBlockStore,       // KV 块账房:账 + 宿主物理 + 搬运口(唯一状态持有者)
     pub state: StateStore,   // GDN 腿(账;搬运待 S2)
-    pub ledger: TierLedger,  // 语义账(状态腿 / 保留面 / 弹性面;KV 块面从腿报出,不重复记)
+    pub ledger: TierLedger,  // 语义账(状态快照域 / 保留面 / 弹性面;KV 块面从腿报出,不重复记)
     pub policy: AdmissionPolicy,
     pub admission: Admission,
     budget: VramBudget,
@@ -1915,11 +1915,11 @@ pub struct Rel {
 
 | 改动 | 内容 | 理由 |
 |---|---|---|
-| **删重复状态** | `Rel::{kv, host}` 两个字段消失(腿已持同样的两件) | 两本账同源才可能对不上;§13.4 的对账口要求单一真源 |
-| **删重复实现** | `Rel::offload_block` / `onload_block`(整块口径)、`Rel::evict_cached`、`account_evicted` | `leg::{plan_offload,commit_offload,plan_onload,commit_onload}` + `leg.drop_cached` 已取代(§15/§16/§21) |
-| **保留门面方法** | `probe` / `match_prefix` / `register_chain` / `ensure_for_len` / `release_table` / `plan_evict` / `report` | 关系层职责(①身份映射 ②召回语义 ③换出单合并 ④报告)—— 委托腿 + 两腿配对 |
-| **KV 面报告** | `report().kv` ← `leg.report()`;`tiers` 只报 store 自管面(状态腿/保留面/弹性面) | KV 块面的真源 = 腿(槽/绑定/宿主计数),不另记一份 |
-| **`Rel::open`** | `(inputs, policy, LegConfig)` —— 几何与每 token 字节从 `LegConfig` 推(`block_bytes / block_tokens`),与 `inputs.kv_bytes_per_token` **交叉校验**(矛盾 = 拒) | 同一件事只有一个入口(旧签名要调用方手抄一遍几何) |
+| **删重复状态** | `StoreCore::{kv, host}` 两个字段消失(腿已持同样的两件) | 两本账同源才可能对不上;§13.4 的对账口要求单一真源 |
+| **删重复实现** | `StoreCore::offload_block` / `onload_block`(整块口径)、`StoreCore::evict_cached`、`account_evicted` | `kv_block_store::{plan_offload,commit_offload,plan_onload,commit_onload}` + `kv_blocks.drop_cached` 已取代(§15/§16/§21) |
+| **保留门面方法** | `probe` / `match_prefix` / `register_chain` / `ensure_for_len` / `release_table` / `plan_evict` / `report` | StoreCore 组合核心职责(①身份映射 ②召回语义 ③换出单合并 ④报告)—— 委托 KvBlockStore + 两域配对 |
+| **KV 面报告** | `report().kv` ← `kv_blocks.report()`;`tiers` 只报 store 自管面(状态快照域/保留面/弹性面) | KV 块面的真源 = 腿(槽/绑定/宿主计数),不另记一份 |
+| **`StoreCore::open`** | `(inputs, policy, KvBlockConfig)` —— 几何与每 token 字节从 `KvBlockConfig` 推(`block_bytes / block_tokens`),与 `inputs.kv_bytes_per_token` **交叉校验**(矛盾 = 拒) | 同一件事只有一个入口(旧签名要调用方手抄一遍几何) |
 
 ### 23.2 固定池档的准入面:`BudgetInputs.kv_face_bytes`
 
@@ -1971,9 +1971,9 @@ elastic_bytes  = 0(留 B 轴:`dense_floor` 之上的灵活面)
 
 | 处 | 改动 |
 |---|---|
-| **boot 装配** | `Engine::{new,on}` 落两个快照:`v_card_bytes`(开卡后 `vram::free_bytes`)、`live_at_new`(`vram::live_bytes`);`run()` **在池与图都落位之后**组装 `BudgetInputs`(表见下)并 `Rel::open` —— 失败 = **响亮拒启动**;`SessionBank` 的构造**移到图装配之后**(它现在要收预算) |
-| **账房换人** | `SessionBank.leg_target: BlockLeg` → `SessionBank.rel: Rel`;engine 全部调用点 `bank.leg_target.X()` → `bank.rel.leg.X()`(数据面 `plan_*`/`commit_*` 的自由函数仍收 `&mut BlockLeg`,形状不变);新增一个私有的 `sync_pool_account()`(段边界/准入/释放后把池实占与活跃实占喂给 `Admission`) |
-| **H1 判决** | `pump()` 的段边界:待准入 turn 的 `need` 先过 `Rel::check(floor, ctx_tokens)`;`Admit` 照旧、`EvictThen` 抬需求(先腾位)、`Queue` 留在队首计时、`Reject` 出 `TurnEvent::Failed`(文案带数字) |
+| **boot 装配** | `Engine::{new,on}` 落两个快照:`v_card_bytes`(开卡后 `vram::free_bytes`)、`live_at_new`(`vram::live_bytes`);`run()` **在池与图都落位之后**组装 `BudgetInputs`(表见下)并 `StoreCore::open` —— 失败 = **响亮拒启动**;`SessionBank` 的构造**移到图装配之后**(它现在要收预算) |
+| **账房换人** | `SessionBank.kv_blocks: KvBlockStore` → `SessionBank.core: StoreCore`;engine 全部调用点 `bank.kv_blocks.X()` → `bank.core.kv_blocks.X()`(数据面 `plan_*`/`commit_*` 的自由函数仍收 `&mut KvBlockStore`,形状不变);新增一个私有的 `sync_pool_account()`(段边界/准入/释放后把池实占与活跃实占喂给 `Admission`) |
+| **H1 判决** | `pump()` 的段边界:待准入 turn 的 `need` 先过 `StoreCore::check(floor, ctx_tokens)`;`Admit` 照旧、`EvictThen` 抬需求(先腾位)、`Queue` 留在队首计时、`Reject` 出 `TurnEvent::Failed`(文案带数字) |
 
 **boot 装配表(逐项真源;实测口径 = §9.6 的探针算术)**:
 
@@ -2025,18 +2025,18 @@ B 轴落地后放开(那时 `Bytes` 才有物质基础:窗口压缩 + 按需物�
 
 ---
 
-## 24. S3b 实录:`Rel` 接线 + 准入预算落地 · 2026-10-17
+## 24. S3b 实录:`StoreCore` 接线 + 准入预算落地 · 2026-10-17
 
 > §23 是拍定的设计;本节是**实现后**的实录 —— 含三处**实现期修正**(设计里没写对的地方)+ 门证据。
-> 结论:**engine 经 `Rel` 走**,H1 准入判决在真路径上生效(无卡门 3 + GPU 门回归全绿)。
+> 结论:**engine 经 `StoreCore` 走**,H1 准入判决在真路径上生效(无卡门 3 + GPU 门回归全绿)。
 
 ### 24.1 实现期修正(三条;都是"真源选错会把话说满")
 
 | # | §23 原设计 | 实测发现 | 定案 |
 |---|---|---|---|
 | ① | `Admission` 三个面(reserved/cache/elastic) | idle 会话**持着的历史**既不是活跃地板也不是可动缓存 ⇒ 归 `cache` 会让准入先出 `EvictThen`(允诺腾得出)而搬家时 `Busy`(搬不动),最后仍退回 `Exhausted` | 加**第四面** `session_held_bytes`(非 turn 归属的不可动面);`committed = reserved + session_held + cache` |
-| ② | 池实占取 `leg.report().gpu_bytes`(树绑定面) | 尾部**不满一块**的前缀(`tokens.len()/page` 截断)不进树,但槽已经占了 —— 实测 8 会话占满 8 槽,绑定面只报 6 块 ⇒ 按绑定面判**多放一个 turn 进来**(然后撞 `Exhausted`) | 加 `BlockLeg::occupied_bytes()`(**槽账真源**:已用槽 × 块字节),准入按它算 |
-| ③ | 可动面 = `池实占 − 活跃实占` | 字节相减会把 idle 会话持着的历史算成可动(同①的病) | 加 `BlockLeg::movable_bytes()` = 设备绑定且**引用 = 1** 的块 —— 与 `chain_down_span`/`ensure_offloadable` **同一个判据**(引用账),不是两套口径 |
+| ② | 池实占取 `kv_blocks.report().gpu_bytes`(树绑定面) | 尾部**不满一块**的前缀(`tokens.len()/page` 截断)不进树,但槽已经占了 —— 实测 8 会话占满 8 槽,绑定面只报 6 块 ⇒ 按绑定面判**多放一个 turn 进来**(然后撞 `Exhausted`) | 加 `KvBlockStore::occupied_bytes()`(**槽账真源**:已用槽 × 块字节),准入按它算 |
+| ③ | 可动面 = `池实占 − 活跃实占` | 字节相减会把 idle 会话持着的历史算成可动(同①的病) | 加 `KvBlockStore::movable_bytes()` = 设备绑定且**引用 = 1** 的块 —— 与 `chain_down_span`/`ensure_offloadable` **同一个判据**(引用账),不是两套口径 |
 
 **两条派生律(实现期新增,已写进代码注释)**:
 
@@ -2051,12 +2051,12 @@ B 轴落地后放开(那时 `Bytes` 才有物质基础:窗口压缩 + 按需物�
 
 | 面 | 变更 |
 |---|---|
-| `store::rel` | `Rel { leg: BlockLeg, state, ledger, policy, admission, budget, evict }` —— 删 `kv`/`host` 两份重复状态与 `offload_block`/`onload_block`/`evict_cached`/`account_evicted`;门面方法一律委托腿(`probe`/`match_prefix`/`register_chain`/`ensure_for_len`/`release_table`/`plan_evict`/`report`);`Rel::open(inputs, policy, LegConfig)` 并从腿几何**交叉校验**每 token 字节与 host 分片(≤ 总账) |
+| `store::store_core` | `StoreCore { kv_blocks: KvBlockStore, state, ledger, policy, admission, budget, evict }` —— 删 `kv`/`host` 两份重复状态与 `offload_block`/`onload_block`/`evict_cached`/`account_evicted`;门面方法一律委托 KvBlockStore(`probe`/`match_prefix`/`register_chain`/`ensure_for_len`/`release_table`/`plan_evict`/`report`);`StoreCore::open(inputs, policy, KvBlockConfig)` 并从 KvBlockStore 几何**交叉校验**每 token 字节与 host 分片(≤ 总账) |
 | `store::budget` | `BudgetInputs.kv_face_bytes`(固定池档的池墙)+ `face_bytes()`(准入判据唯一产地)+ `card_measured()`(固定池档允许卡级缺项,但**必须可查**)+ `Admission::{set_floor, set_session_held}` |
-| `store::leg` | 新增 `occupied_bytes()` / `movable_bytes()` / `note_probe()` / `chain_len()` / `tail_hash()` / `kv_stats()` / `host_free_bytes()`;`LegStats` 加 `block_bytes` / `block_tokens` / `occupied_bytes` / `movable_bytes`(§13.4 对账口) |
+| `store::kv_blocks` | 新增 `occupied_bytes()` / `movable_bytes()` / `note_probe()` / `chain_len()` / `tail_hash()` / `kv_stats()` / `host_free_bytes()`;`KvBlockStats` 加 `block_bytes` / `block_tokens` / `occupied_bytes` / `movable_bytes`(§13.4 对账口) |
 | `engine::engine` | `Engine.boot: BootVram{v_card_bytes, live_at_new}`(构造时快照)+ `assemble_budget()`(实测真源表见 §23.3);**`SessionBank` 构造移到图装配之后**(它现在要收全量固定面) |
-| `engine::session` | `SessionBank { sessions, rel: Rel, leg_mtp }`;`BankPlan` 不变(host 预算与预算入参同源 ⇒ 腿不超总账) |
-| `engine::running` | `sync_pool_account()`(四面对账)+ `admission_gate()`(H1 判决)+ `reject_queued_turn()`(出队 + 焚临时会话 + `Failed` 事件)+ `store_report()`/`leg_stats()`/`queue_len()`(报告面)+ `pump` 的 Idle 分支先回吐 `pending_events`(被判拒的 turn 才发得出去) |
+| `engine::session` | `SessionBank { sessions, core: StoreCore, mtp_blocks }`;`BankPlan` 不变(host 预算与预算入参同源 ⇒ 账域不超总账) |
+| `engine::running` | `sync_pool_account()`(四面对账)+ `admission_gate()`(H1 判决)+ `reject_queued_turn()`(出队 + 焚临时会话 + `Failed` 事件)+ `store_report()`/`kv_block_stats()`/`queue_len()`(报告面)+ `pump` 的 Idle 分支先回吐 `pending_events`(被判拒的 turn 才发得出去) |
 | `engine::exec::turn_end` | `close_admission(turn_id)`(turn 生死 = 保留额生死;`complete` 与 `abandon` 共用) |
 | `engine::turn` | `TurnOpts.dense_floor`(非 `Strict` 在 **submit 边界响亮拒**:B 轴未落地,地板语义无从兑现) |
 | `engine::scheduler` | 弹 turn 时 `admission.admit(id, 0, 0)`;已排队 turn 不弹 |
@@ -2100,12 +2100,12 @@ B 轴落地后放开(那时 `Bytes` 才有物质基础:窗口压缩 + 按需物�
 
 ---
 
-## 25. S2 设计:状态腿三层化 + 引用语义拆分 · 2026-10-17
+## 25. S2 设计:状态快照域三层化 + 引用语义拆分 · 2026-10-17
 
 > 两条目标(用户拍定;§24.5② 的直接承接):
 > **①引用语义拆分**(会话引用 ≠ 活跃引用)⇒ `reserved` 才是真正的"在飞工作集";
-> **②状态腿三层化**(GDN 快照设备 ⇄ 宿主)⇒ 冷快照可下沉,`snap_max` 不再是 idle 会话的容量墙;
-> 两条合成的产物 = **`Rel::Exact` 全链**(块链 + 快照都在,且快照可在宿主机 → 段边界回灌后精确续跑)。
+> **②状态快照域三层化**(GDN 快照设备 ⇄ 宿主)⇒ 冷快照可下沉,`snap_max` 不再是 idle 会话的容量墙;
+> 两条合成的产物 = **`StoreCore::Exact` 全链**(块链 + 快照都在,且快照可在宿主机 → 段边界回灌后精确续跑)。
 
 ### 25.1① 引用语义拆分:定案 =「**idle 会话不持设备表**」
 
@@ -2118,7 +2118,7 @@ B 轴落地后放开(那时 `Bytes` 才有物质基础:窗口压缩 + 按需物�
 —— 会话对历史的持有**本来就该走缓存**,不该走设备表。故:
 
 ```
-turn 起:块表**按内容身份重建**(leg.match_prefix(tokens) → 槽 + 待回灌单)
+turn 起:块表**按内容身份重建**(kv_blocks.match_prefix(tokens) → 槽 + 待回灌单)
 turn 中:会话表 = 活跃 turn 的设备工作集(唯一的设备持有者)
 turn 止:register_chain(历史进前缀缓存)→ **释放设备表**(表清空)
         ⇒ idle 会话对设备零持有(只有 tokens + cached_len 两个纯 host 字段)
@@ -2144,18 +2144,18 @@ turn 止:register_chain(历史进前缀缓存)→ **释放设备表**(表清空)
 `session_held_bytes` ⇒ **恒 0**(不再有"非 turn 归属的不可动面");
 `cache_bytes` = 池里全部纯缓存(含各 idle 会话的历史)—— 它们**可动、可驱、可下沉** ✓。
 
-### 25.2② 状态腿三层化:定案 =「快照池矩阵化 + 独立搬运口 + `StateStore` 为账」
+### 25.2② 状态快照域三层化:定案 =「快照池矩阵化 + 独立搬运口 + `StateStore` 为账」
 
 | 面 | 现状 | 定案 |
 |---|---|---|
-| 设备物理 | `snaps: Vec<GdnSnapSlot>`(**每槽**一套 (层×4) 缓冲) | **矩阵化**:每 (层,quad) **一条** 缓冲,长 = `snap_max × 行宽` ⇒ 快照 = 「一种块(槽 × 片)」,直接套 KV 腿的 `SwapPiece`/`SlotTable` 机制 |
+| 设备物理 | `snaps: Vec<GdnSnapSlot>`(**每槽**一套 (层×4) 缓冲) | **矩阵化**:每 (层,quad) **一条** 缓冲,长 = `snap_max × 行宽` ⇒ 快照 = 「一种块(槽 × 片)」,直接套 KV 块账房的 `SwapPiece`/`SlotTable` 机制 |
 | 账 | 只在引擎(`key`/`last_use` LRU 覆盖写) | **`StateStore` 为真源**:`register_snap(key, bytes)` / `set_tier(key, tier)` / `drop_snap` / `evict_candidates`;引擎的槽位表退化为"设备槽 → key"的索引 |
-| 宿主层 | 无 | `HostTier<SnapKey>`(键泛型化;预算 = store host 总量里分给状态腿的份额) |
-| 搬运口 | 无(快照只在设备) | `Rel` 的**状态腿搬运口**:`plan_snap_offload/commit/abort` + `plan_snap_onload/commit/abort`(与 KV 腿同形:**store 出计划与账,engine 发 `face.swap`**) |
-| 复用判据 | `pool.has_snap(key)`(只看设备) | `Rel::match_prefix(...) → RecallHit.snap_tier`(`Some(Gpu)`/`Some(Host)` 都可复用 ⇒ `RecallMode::Exact`);宿主层快照在 `execute_begin` **段边界回灌** |
+| 宿主层 | 无 | `HostTier<SnapKey>`(键泛型化;预算 = store host 总量里分给状态快照域的份额) |
+| 搬运口 | 无(快照只在设备) | `StoreCore` 的**状态快照域搬运口**:`plan_snap_offload/commit/abort` + `plan_snap_onload/commit/abort`(与 KV 块账房同形:**store 出计划与账,engine 发 `face.swap`**) |
+| 复用判据 | `pool.has_snap(key)`(只看设备) | `StoreCore::match_prefix(...) → RecallHit.snap_tier`(`Some(Gpu)`/`Some(Host)` 都可复用 ⇒ `RecallMode::Exact`);宿主层快照在 `execute_begin` **段边界回灌** |
 | 槽位不足 | LRU 直接覆盖写(**静默丢状态**) | **先下沉**(最冷的设备快照 → 宿主;内容留),宿主也满 ⇒ 才丢(打点) |
 
-**快照搬运的粒度律(与 KV 腿同构)**:一条快照 = 一个"块"(槽 × (层×4) 片);
+**快照搬运的粒度律(与 KV 块账房同构)**:一条快照 = 一个"块"(槽 × (层×4) 片);
 下沉/回灌 = **一条 swap 命令搬 N 片**(不是 N 次往返)。
 
 ### 25.3 与 S2b 的分界(不在本刀)
@@ -2169,15 +2169,15 @@ turn 止:register_chain(历史进前缀缓存)→ **释放设备表**(表清空)
 | 门 | 判据 |
 |---|---|
 | 引用拆分 | ①turn 止后 `session_held_bytes == 0` 且历史块进**可动面**(`movable_bytes` 含之)②idle 会话占满池 ⇒ 新 turn **先腾后进**(不再拒)③键控会话跨 turn **仍命中**(块对齐),答案内容不受影响 |
-| 状态腿 | ④快照 host 往返**逐字节一致**(CPU 档可跑)⑤冷快照下沉后仍能 `Exact` 命中(段边界回灌)⑥`StateStore` 账与设备槽数/宿主字节对账 |
+| 状态快照域 | ④快照 host 往返**逐字节一致**(CPU 档可跑)⑤冷快照下沉后仍能 `Exact` 命中(段边界回灌)⑥`StateStore` 账与设备槽数/宿主字节对账 |
 | 回归 | 0.8B 全场景(session_continuity / multi_session_isolation / prefix_cache_hit / spec 恒等)+ GPU 三门口 + `owl-store`/`owl-engine` 单测 |
 
 ---
 
-## 26. S2 实录:引用语义拆分 + 状态腿三层化 · 2026-10-17
+## 26. S2 实录:引用语义拆分 + 状态快照域三层化 · 2026-10-17
 
 > §25 是设计;本节记**实现**与实现期发现。结论:两条目标都落地,**门全绿**
-> (含 GPU 真机:§22 三门口 / 0.8B 全场景 / 新状态腿探针)。
+> (含 GPU 真机:§22 三门口 / 0.8B 全场景 / 新状态快照域探针)。
 
 ### 26.1 S2-1 引用语义拆分(§25.1①)
 
@@ -2187,30 +2187,30 @@ turn 止:register_chain(历史进前缀缓存)→ **释放设备表**(表清空)
 | `scheduler.rs` | **删 GuardHit 快路** ⇒ 复用一律走**内容寻址**(会话 = 身份 + token 历史;块表按内容重建) |
 | 效果(实测) | idle 会话占满池后:`session_held_bytes = 0`、`movable_bytes = gpu_bytes`(**全池可动**)⇒ 新 turn 从"池墙拒"变成"**先腾后进**" |
 
-### 26.2 S2-2 状态腿三层化(§25.2)
+### 26.2 S2-2 状态快照域三层化(§25.2)
 
 | 落点 | 变更 |
 |---|---|
-| `store::host` | `HostTier<K = ChainHash>` **键泛型**(状态腿用 `SnapKey`) |
+| `store::host` | `HostTier<K = ChainHash>` **键泛型**(状态快照域用 `SnapKey`) |
 | `store::state` | `register_snap` / `snap_bytes` / `snaps_in_tier`(分层统计进 `StateStats`) |
-| `store::rel` | `snap_host: HostTier<SnapKey>` + `attach_snap_layout` + **状态腿搬运口**(`plan_snap_offload`/`commit`/`abort` + `plan_snap_onload`/`commit`/`abort` + `drop_snap_host`);`Rel::open` 按"总账 − KV 分片"切状态腿宿主预算 |
+| `store::store_core` | `snap_host: HostTier<SnapKey>` + `attach_snap_layout` + **状态快照域搬运口**(`plan_snap_offload`/`commit`/`abort` + `plan_snap_onload`/`commit`/`abort` + `drop_snap_host`);`StoreCore::open` 按"总账 − KV 分片"切状态快照域宿主预算 |
 | `engine::state` | 快照池**矩阵化**(每 (层,quad) 一条 `snap_max × 行宽` 缓冲)⇒ 快照 = 「槽 × 片」的一种块;`snap_pick_slot`(原地/空槽/**最冷**) + `snap_pool_layout` + `snap_place/clear_slot/slot_of` |
 | `engine::exec` | `capture_gdn_snap`:槽满 ⇒ **先下沉最冷**(宿主满/关才丢) + `StateStore::register_snap`;`execute_begin`:宿主层快照**段边界回灌**(`snap_ensure_resident`)再 D2D 恢复;`snap_offload`/`snap_onload` 编排(store 出计划 → `face.swap` → 记账) |
 | `engine::scheduler` | `reuse_face` 的"边界快照在场"判据改查 **store 的层账**(设备/宿主都算在场)—— 旧实现只看设备池 ⇒ 下沉后的快照被误裁 |
 
 ### 26.3 实现期发现(四条)
 
-1. **宿主预算是两条腿的分片,不是一根旋钮**。S3b 里 `ram_pool_size` 全给了 KV 块腿
-   ⇒ `Rel::open` 算出的状态腿分片 = 0 ⇒ 快照下沉**无位**(静默走"丢"分支)。
-   ⇒ 新增 `EngineKnobs.snap_host_mb`(`OWL_SNAP_HOST_MB`),**总账 = KV 分片 + 状态腿分片**
-   (`Rel::open` 交叉校验分片不超总账)。教训:两个热区完全不同的腿共用一个预算数,
+1. **宿主预算是两个账域的分片,不是一根旋钮**。S3b 里 `ram_pool_size` 全给了 KV KV 块账房
+   ⇒ `StoreCore::open` 算出的状态快照域分片 = 0 ⇒ 快照下沉**无位**(静默走"丢"分支)。
+   ⇒ 新增 `EngineKnobs.snap_host_mb`(`OWL_SNAP_HOST_MB`),**总账 = KV 分片 + 状态快照域分片**
+   (`StoreCore::open` 交叉校验分片不超总账)。教训:两个热区完全不同的腿共用一个预算数,
    只会让一边饿死 —— 预算要**显式分片**。
 2. **一条快照的体量**(布局注册后才看得见):0.8B = **19.3MiB**(18 层 × 4 quad 行宽之和),
    27B ≈ **162MB** ⇒ 宿主分片的量级感直接决定"能攒多少 idle 会话状态"(27B:1GB ⇒ 6 条)。
 3. **CPU mock 的单 chunk 包络**(§18.5.1 的 dtype 缺口)**挡住了"中途边界快照"**:
    单 chunk ⇒ 只有 prefill 末(需 32 对齐)与 decode 页边界出快照 ⇒ "同会话跨 turn
    复用 + 宿主回灌"在无卡档构造不出来。⇒ 引擎级 S2 门改成 **crate 内场景**
-   (`cpu_mock_state_leg_probe`/`gpu_08b_state_leg_probe`;能直接驱动 `snap_ensure_resident`),
+   (`cpu_mock_state_snapshot_probe`/`gpu_08b_state_snapshot_probe`;能直接驱动 `snap_ensure_resident`),
    真机复用由 GPU 场景覆盖。
 4. **三个既有场景的判据要跟着语义升级**(旧判据测的是"会话持设备表"这个已消失的物)——
    见 26.4。
@@ -2219,10 +2219,10 @@ turn 止:register_chain(历史进前缀缓存)→ **释放设备表**(表清空)
 
 | 门 | 结果 |
 |---|---|
-| `owl-store` | **63 + 2(snap_leg) + 2(store_e2e)**;新增 `snap_leg.rs`:快照 host 往返**逐字节一致** / 层账跟着走 / 宿主满响亮拒(零副作用)/ 回灌失败条目删(不留假账)/ 两腿宿主互相独立 |
+| `owl-store` | **63 + 2(snap_state) + 2(store_e2e)**;新增 `snap_kv_block_store.rs`:快照 host 往返**逐字节一致** / 层账跟着走 / 宿主满响亮拒(零副作用)/ 回灌失败条目删(不留假账)/ 两域宿主互相独立 |
 | `owl-engine --lib` | 36/36 |
-| CPU 档 | `cpu_mock_smoke` 3/3 · `store_admission_gate` **3/3**(②改判为"**idle 占满池 ⇒ 先腾后进**"+`session_held=0`+全池可动)· `cpu_mock_state_leg_probe` ✓(快照 churn ⇒ 下沉 2 条 / 回灌就位 / 层账回设备) |
-| **GPU 真机**(3080 ordinal 0) | §22 三门口 ✓(换出 6 块/回灌 2 块/兜底 0)· S0 预算探针 ✓ · **S2 状态腿探针 ✓**(设备 1 条 / 宿主 2 条 ⇒ 回灌 ⇒ 恢复)· `spec_identity_gate` ✓(逐 token 恒等不回退) |
+| CPU 档 | `cpu_mock_smoke` 3/3 · `store_admission_gate` **3/3**(②改判为"**idle 占满池 ⇒ 先腾后进**"+`session_held=0`+全池可动)· `cpu_mock_state_snapshot_probe` ✓(快照 churn ⇒ 下沉 2 条 / 回灌就位 / 层账回设备) |
+| **GPU 真机**(3080 ordinal 0) | §22 三门口 ✓(换出 6 块/回灌 2 块/兜底 0)· S0 预算探针 ✓ · **S2 状态快照域探针 ✓**(设备 1 条 / 宿主 2 条 ⇒ 回灌 ⇒ 恢复)· `spec_identity_gate` ✓(逐 token 恒等不回退) |
 | 0.8B 场景(判据升级后) | `two_turns_lifecycle` ✓ · `session_continuity` ✓(同会话跨 turn 答对)· **`prefix_cache_hit`**(物理共享 → **内容身份共享 9 块**;B 0 chunk/TTFT 129ms vs A 9 chunk/1322ms)✓ · **`multi_session_isolation`**(块表 → 内容链;A 3 块身份不变 + A/B 身份零相交)✓ · `schedule_decision_surface`(GuardHit → **内容寻址 Fresh**)✓ · `gdn_slot_cross_probe` ✓ · `longctx_4k_prefix_qa` ✓(账本块对齐口径) |
 
 ### 26.5 挂账(本刀新增)
@@ -2232,8 +2232,8 @@ turn 止:register_chain(历史进前缀缓存)→ **释放设备表**(表清空)
 2. **快照密度**:prefill 期只在**块边界**(32 对齐)与 decode 页边界出快照 ⇒
    `prefill_chunk > page` 时中途边界无快照(§22 定谳①)。要更细的复用粒度 ⇒ 要么
    降 chunk,要么"按需补拍"(代价 = 一条快照的 D2D,27B ≈ 162MB ⇒ 需显式策略)。
-3. **状态腿的驱逐序**:目前"最冷设备槽"= 槽级 LRU(`snap_last_use`);store 的
-   `EvictPolicy` 还没接状态腿(两条腿的策略对象统一是 S2b/后续的事)。
+3. **状态快照域的驱逐序**:目前"最冷设备槽"= 槽级 LRU(`snap_last_use`);store 的
+   `EvictPolicy` 还没接状态快照域(两个账域的策略对象统一是 S2b/后续的事)。
 4. **快照的盘层**:`Carrier::Disk` 位已留;宿主分片满了仍是"丢"(响亮打点)。
 
 ---
@@ -2245,13 +2245,13 @@ turn 止:register_chain(历史进前缀缓存)→ **释放设备表**(表清空)
 
 | # | 件 | 落点 | 证据 |
 |---|---|---|---|
-| 1 | **P1:快照搬运批命令化** | `StatePool::{capture_snap, restore_snap}` 逐 (层,quad) `copy_block_at` → **一条 `copy_batch`**(0.8B 72 次 / 27B 192 次 actor 往返 ⇒ 1) | `owl-engine --lib` 36 · CPU/GPU 状态腿探针 ✓(拍摄/回灌/恢复全链) |
-| 2 | **状态腿 metrics** | `store.snap.{out,in,drop}` + `.{out,in}.bytes`(KV 腿同族口径;G4 要求命中/换出/回灌可观测) | 编译期接线;计数在 `exec/spec.rs` 的三条路各一处 |
-| 3 | **`Rel` 门面全链** | `schedule`/`step_need` 都改走 `Rel::match_prefix → (ChainHit, RecallHit)`;`reuse_face` 收 `RecallHit`,用 `snap_tier.is_some()` 做**尾边界在场**快路(`RecallMode::Exact` 在调度面的落点) | 同上 + §22 三门口(命中面判定不变) |
+| 1 | **P1:快照搬运批命令化** | `StatePool::{capture_snap, restore_snap}` 逐 (层,quad) `copy_block_at` → **一条 `copy_batch`**(0.8B 72 次 / 27B 192 次 actor 往返 ⇒ 1) | `owl-engine --lib` 36 · CPU/GPU 状态快照域探针 ✓(拍摄/回灌/恢复全链) |
+| 2 | **状态快照域 metrics** | `store.snap.{out,in,drop}` + `.{out,in}.bytes`(KV 块账房同族口径;G4 要求命中/换出/回灌可观测) | 编译期接线;计数在 `exec/spec.rs` 的三条路各一处 |
+| 3 | **`StoreCore` 门面全链** | `schedule`/`step_need` 都改走 `StoreCore::match_prefix → (ChainHit, RecallHit)`;`reuse_face` 收 `RecallHit`,用 `snap_tier.is_some()` 做**尾边界在场**快路(`RecallMode::Exact` 在调度面的落点) | 同上 + §22 三门口(命中面判定不变) |
 | 4 | **准入旋钮坏值结构化** | `OWL_ADMIT_ON_FULL` 坏值:panic → **响亮拒 + `exit(2)`**(§24.5④ 收口;与"配置错误静默 exit 1"红线同族) | `parse_admission_on_full() -> Result<_, String>` |
 
-**门(全绿)**:`owl-store` 63+2+2 · `owl-engine --lib` 36 · CPU 档(准入门 3 + 状态腿探针)·
-GPU 真机(状态腿探针 + §22 三门口 + `session_continuity`)。
+**门(全绿)**:`owl-store` 63+2+2 · `owl-engine --lib` 36 · CPU 档(准入门 3 + 状态快照域探针)·
+GPU 真机(状态快照域探针 + §22 三门口 + `session_continuity`)。
 
 **A 轴剩余**:**S2b**(GDN 行 = 活跃 turn 借还 + `gdn_slots` 正名 `max_active_turns`)——
 唯一还欠的 A 轴主刀;前置(快照三层化、会话不钉设备、`StateStore::borrow_row`/`return_row`)
@@ -2291,8 +2291,8 @@ GPU 真机(状态腿探针 + §22 三门口 + `session_continuity`)。
 |---|---|
 | **新门⑤**(`store_admission_gate.rs`):idle 会话不占行 | 行池只给 **2 行**、挂 **6 个键控会话**:每轮终了 `rows_free == rows_total`(**2/2**)✓;六会话的状态留在**快照账**(设备 4 条达 cap 后 churn)✓ |
 | `owl-engine --lib` | 36/36(会话表用例改写:不再有"格耗尽"断言) |
-| CPU 档 | `cpu_mock_smoke` 3/3 · `store_admission_gate` **4/4** · `cpu_mock_state_leg_probe` ✓ |
-| GPU 真机(3080) | `gdn_slot_cross_probe` ✓(`gdn_slot == 0` 判据仍成立:借行返回最小空闲号)· `session_continuity` ✓(跨 turn 答对)· `spec_identity_gate` ✓(逐 token 恒等)· `prefix_cache_hit` ✓ · §22 三门口 ✓ · 状态腿探针 ✓ |
+| CPU 档 | `cpu_mock_smoke` 3/3 · `store_admission_gate` **4/4** · `cpu_mock_state_snapshot_probe` ✓ |
+| GPU 真机(3080) | `gdn_slot_cross_probe` ✓(`gdn_slot == 0` 判据仍成立:借行返回最小空闲号)· `session_continuity` ✓(跨 turn 答对)· `spec_identity_gate` ✓(逐 token 恒等)· `prefix_cache_hit` ✓ · §22 三门口 ✓ · 状态快照域探针 ✓ |
 
 ### 28.4 挂账(本刀新增)
 
@@ -2368,17 +2368,17 @@ GPU 真机(状态腿探针 + §22 三门口 + `session_continuity`)。
 ## 30. 单一调度器:判据归一(容量调度的唯一产地)· 2026-10-19
 
 > 用户拍板(本会话):"继续做引擎最重要的容量调度管理 —— 先**收敛判据**为单一调度器。"
-> 起因是可 grep 证的三处分裂(§30.0)。本刀只做**判据归一 + 两腿同堂**,
+> 起因是可 grep 证的三处分裂(§30.0)。本刀只做**判据归一 + 两域同堂**,
 > 不碰并发(单活跃 turn 模型不变)、不碰盘层。
 
 ### 30.0 病根(接线前的代码事实,逐条可查)
 
 | # | 事实 | 证据 |
 |---|---|---|
-| ① | `Rel::plan_evict`(两腿合并 + `EvictPolicy` 出序)**零调用点** | `grep plan_evict` 只有定义与自有测试 |
-| ② | 生产路径的"谁该走"由 `hooks::plan` 决定,而它的签名只吃 `&BlockLeg` | `hooks.rs`(旧)`plan(leg: &BlockLeg, …)` |
+| ① | `StoreCore::plan_evict`(两域合并 + `EvictPolicy` 出序)**零调用点** | `grep plan_evict` 只有定义与自有测试 |
+| ② | 生产路径的"谁该走"由 `hooks::plan` 决定,而它的签名只吃 `&KvBlockStore` | `hooks.rs`(旧)`plan(kv_blocks: &KvBlockStore, …)` |
 | ③ | 因此 `EvictPolicy::{Lru,Lrfu}` / `note_recall` 只影响死代码 —— **策略对象装了但没上生产** | boot `set_evict_policy` + ① |
-| ④ | 状态腿(GDN 快照)不在 H1/H2/H5/N6 的保洁计划里;只能等 capture 撞满时被 engine 池被动逐 | `exec/spec.rs::snap_pick_slot`(engine 内 rank + LRU = 第二套判据) |
+| ④ | 状态快照域(GDN 快照)不在 H1/H2/H5/N6 的保洁计划里;只能等 capture 撞满时被 engine 池被动逐 | `exec/spec.rs::snap_pick_slot`(engine 内 rank + LRU = 第二套判据) |
 | ⑤ | 同步兜底 `ensure_for_len` 自带第三套逐叶循环 | `kv/mod.rs::ensure_for_len` |
 
 ⇒ 同一件事(腾设备)三套规范 = AGENTS.md 的"接口不唯一"红线;而且**策略对象是死的**。
@@ -2388,16 +2388,16 @@ GPU 真机(状态腿探针 + §22 三门口 + `session_continuity`)。
 ```rust
 // store::hooks —— 类型
 pub struct Need { pub slots: usize, pub snap_bytes: usize, pub why: NeedWhy }
-pub enum  EvictOut { Kv { chain, sink, span }, Snap { key: SnapKey, sink } }   // 两腿同一种票
+pub enum  EvictOut { Kv { chain, sink, span }, Snap { key: SnapKey, sink } }   // 两域同一种票
 pub struct HostRoom { pub kv_slots: usize, pub snap_slots: usize }
 
-// store::Rel —— 生产唯一入口
+// store::StoreCore —— 生产唯一入口
 pub fn plan_need(&self, need: Need, protect: &Protected) -> Verdict
 ```
 
-- **两腿同一种票**:KV 链/叶与快照进同一张 `Verdict.out`;执行仍归 engine(§21 不破)。
-- **双目标**:`slots`(KV 设备槽)与 `snap_bytes`(状态腿设备字节)**各自独立满足** ——
-  KV 缺槽不能靠丢快照补,反之亦然。`deny` 文案带两腿数字。
+- **两域同一种票**:KV 链/叶与快照进同一张 `Verdict.out`;执行仍归 engine(§21 不破)。
+- **双目标**:`slots`(KV 设备槽)与 `snap_bytes`(状态快照域设备字节)**各自独立满足** ——
+  KV 缺槽不能靠丢快照补,反之亦然。`deny` 文案带两域数字。
 - **策略对象第一次上生产**:`plan_need` 内部用 `self.evict`(`Lru`/`Lrfu(attention)`)
   给候选出序;`note_recall` 的召回信号从此真的影响"谁先让位"。
 
@@ -2417,12 +2417,12 @@ GPU + Host + Disk plan_gpu_host_disk     GPU → Host → Disk → Drop
 三池档的完整轮次：
 
 ```text
-轮一 先下沉(内容不丢):KV 链级候选(§14.6)+ 状态腿快照候选 → 同一候选表
+轮一 先下沉(内容不丢):KV 链级候选(§14.6)+ 状态快照域快照候选 → 同一候选表
       ├ 事实档:Transient 快照(生成段,逐出即丢)排最前
       ├ 策略档:同档内 EvictPolicy::order(LRU / LRFU)
-      └ 出票条件:sink = Host,且**该腿宿主装得下**(KV 整链 span ≤ 剩余槽;快照 ≤ 剩余张)
-轮二 再驱逐(内容真丢):未满足的目标 → KV 叶级(不动链头)+ 状态腿候选 → 同序 → sink = Drop
-③   仍不足 ⇒ deny(两腿分别报"短多少",不许动活跃面)
+      └ 出票条件:sink = Host,且**该账域宿主装得下**(KV 整链 span ≤ 剩余槽;快照 ≤ 剩余张)
+轮二 再驱逐(内容真丢):未满足的目标 → KV 叶级(不动链头)+ 状态快照域候选 → 同序 → sink = Drop
+③   仍不足 ⇒ deny(两域分别报"短多少",不许动活跃面)
 ```
 
 **关键裁决(沿用旧律,不新造)**:
@@ -2434,14 +2434,14 @@ GPU + Host + Disk plan_gpu_host_disk     GPU → Host → Disk → Drop
 
 | 项 | 裁决 |
 |---|---|
-| `hooks::plan`(只吃 KV 腿) | **删除**;能力并入 `plan_capacity` |
-| `Rel::plan_evict` + `EvictItem`/`EvictPlan` | **删除**(零调用点;其"两腿合并 + 策略出序"能力并入 `plan_need`) |
+| `hooks::plan`(只吃 KV 块账房) | **删除**;能力并入 `plan_capacity` |
+| `StoreCore::plan_evict` + `EvictItem`/`EvictPlan` | **删除**(零调用点;其"两域合并 + 策略出序"能力并入 `plan_need`) |
 | `KvStore::ensure_for_len` 同步驱逐 | **Phase 2 已删除**（2026-10-25）：改为纯分配，不足响亮 `Exhausted`；`ops.ensure_evicted` 是恒 0 canary，链登记容量驱逐改记 `tree_evicted` |
 
 ### 30.4 门(全绿)
 
 - store 单测 **91**(含新增 2:`plan_need_moves_durable_snapshot_to_host_when_room`、
-  `plan_need_never_offloads_transient_snapshot`)+ snap_leg 3 + store_e2e 4;
+  `plan_need_never_offloads_transient_snapshot`)+ snap_state 3 + store_e2e 4;
 - engine lib **55**(含新增 `idle_node_offloads_device_snapshot_via_store_plan`:
   store 判 Host ⇒ engine 执行臂真沉、设备槽释放);
 - 回归:old `hooks::plan` 的次序门改写为 `plan_kv`(走 `plan_capacity`),
@@ -2449,28 +2449,28 @@ GPU + Host + Disk plan_gpu_host_disk     GPU → Host → Disk → Drop
 
 ### 30.5 行为变化(逐条)
 
-1. **Idle 节点现在带状态腿目标**:`snap_bytes = 一条快照`,且**仅当状态腿宿主有位**时给
+1. **Idle 节点现在带状态快照域目标**:`snap_bytes = 一条快照`,且**仅当状态快照域宿主有位**时给
    (宿主关/满 ⇒ 0,不产生永远凑不够的 deny)。空转每 `IDLE_HK_EVERY=16` 拍整理一次。
-2. **两腿宿主独立开关**:KV 宿主关 ⇒ 该腿目标清零(旧行为:宿主关不换出,**也不无谓驱逐**);
-   状态腿宿主关同理。不会因为一腿开就把另一腿 Drop 掉。
-3. **Pressure 节点暂不带状态腿目标**(`snap_bytes = 0`):压力档的目标是"把驱动 free 拉回",
-   两腿字节如何分摊需显式策略 ⇒ 挂账 §30.6-①。
+2. **两域宿主独立开关**:KV 宿主关 ⇒ 该账域目标清零(旧行为:宿主关不换出,**也不无谓驱逐**);
+   状态快照域宿主关同理。不会因为一个账域开就把另一个账域 Drop 掉。
+3. **Pressure 节点暂不带状态快照域目标**(`snap_bytes = 0`):压力档的目标是"把驱动 free 拉回",
+   两域字节如何分摊需显式策略 ⇒ 挂账 §30.6-①。
 4. `EvictOut` 枚举化:engine `apply_verdict` 对 `Snap{Host}` 走 `snap_offload` + 清槽,
    `Snap{Drop}` 走 `drop_snap_host + state.drop_snap + 清槽`;新增 `Applied.snap_offloaded/dropped`
    与 metrics `store.hook.snap.out|drop`。
 
 ### 30.6 挂账(本刀新增)
 
-1. **Pressure 的状态腿分摊**:N6 目标是"驱动字节",两腿都能腾;如何分摊(KV 优先?按可搬量比例?)
+1. **Pressure 的状态快照域分摊**:N6 目标是"驱动字节",两域都能腾;如何分摊(KV 优先?按可搬量比例?)
    需显式策略 —— 本刀先保持 KV-only(行为不变)。
 2. ~~**engine 池的 victim 判据**:`snap_pick_slot` 仍用 engine 内的 importance rank + LRU
    (第二套判据)~~ ✅ **已结(§30.7 同会话第二刀)**:`snap_pick_slot` 只做 key→slot 映射,
-   判据走 `Rel::snap_victim_order`(与 `plan_need` 同一份排序)。
+   判据走 `StoreCore::snap_victim_order`(与 `plan_need` 同一份排序)。
 3. **`ensure_for_len` 关兜底**:等调度器在真机长跑把 `ops.ensure_evicted` 压到 0 后,
    把兜底改成 `debug_assert` + 告警(消灭第三套判据的最后一块)。
-4. 状态腿池缩容 / 盘层 / 准入 Queue 定时器 / 对账口进服务面 —— 沿用 §20 挂账。
+4. 状态快照域池缩容 / 盘层 / 准入 Queue 定时器 / 对账口进服务面 —— 沿用 §20 挂账。
 
-### 30.7 同会话第二刀:状态腿出序归一(§30.6-② 收口)· 2026-10-19
+### 30.7 同会话第二刀:状态快照域出序归一(§30.6-② 收口)· 2026-10-19
 
 **病**:`exec/spec.rs::snap_ensure_slot` 的 victim 选择在 engine 池里自带
 `rank(Transient/Durable) + 池内 last_use` —— 与 store 的容量调度各一套规范;
@@ -2480,7 +2480,7 @@ GPU + Host + Disk plan_gpu_host_disk     GPU → Host → Disk → Drop
 **改法(判据仍在 store,物理映射留 engine)**:
 
 ```text
-Rel::snap_victim_order(protect) -> Vec<SnapKey>
+StoreCore::snap_victim_order(protect) -> Vec<SnapKey>
   = state.evict_candidates(protect).filter(tier == Gpu)
   → hooks::order_candidates(同 plan_capacity 的:事实档 + EvictPolicy)
   → 快照键序
@@ -2513,7 +2513,7 @@ StatePool::snap_pick_slot(key, order)   // engine 只做映射
 |---|---|---|
 | 请求成功率 | **22/22**(2.63–2.88s) | 无 500、无崩 |
 | `store.node.idle` | **29** | H5 空转整理在跑 |
-| `store.snap.out` / `.bytes` | **19 / 3.03 GB** | 状态腿执行臂真沉(本刀新增能力) |
+| `store.snap.out` / `.bytes` | **19 / 3.03 GB** | 状态快照域执行臂真沉(本刀新增能力) |
 | `state.snap_gpu` / `snap_host` | 4 槽 637MB / 6 条 955MB | 池满 ⇒ 溢出到宿主 |
 | `store.hook.out` / `kv.host_blocks` | 258 / 258 | KV 链级下沉(既有路径) |
 | `store.node.pressure` | 197 | N6 在跑(见下 ⚠️A) |
@@ -2528,7 +2528,7 @@ StatePool::snap_pick_slot(key, order)   // engine 只做映射
 `MoveEvent` ⇒ "片和 < 登记整块"是**常态口径**,不是记账失败(设计卷 §12.13 的
 两本账粒度差)。判据修正:
 
-- `LedgerBook` 新增 `partial_moves` 计数(片级换层**跳过**;层账以腿自报
+- `LedgerBook` 新增 `partial_moves` 计数(片级换层**跳过**;层账以账房自报
   `kv.host_blocks` 为准);`hook_fail` **恢复为真失败信号**;
 - 日志限流(首条 + 每 1024 条);报告面 `/debug/vram → events.partial_moves`;
 - 复验:同一档 22 请求后 **`hook_fail=0` / `partial_moves=4352`** ✅。
@@ -2567,14 +2567,14 @@ StatePool::snap_pick_slot(key, order)   // engine 只做映射
 ```toml
 [pool]
 ram_pool_size = 2048   # 宿主 KV 分片(MiB;0 = 关层)
-snap_host_mb  = 1024   # 宿主状态腿分片
+snap_host_mb  = 1024   # 宿主状态快照域分片
 disk_pool_size = 4096   # 磁盘 KV 分片(S6;0 = 关层)
-snap_disk_mb  = 2048   # 磁盘状态腿分片
-disk_pool_dir      = "/var/lib/owl/kv"   # 内容目录(空 = 关层;两腿子目录 kv/ 与 snap/)
+snap_disk_mb  = 2048   # 磁盘状态快照域分片
+disk_pool_dir      = "/var/lib/owl/kv"   # 内容目录(空 = 关层;两域子目录 kv/ 与 snap/)
 ```
 
 **唯一算式仍在 store**(`tier_budget_of(host_mb, snap_host_mb, disk_mb, snap_disk_mb)`)——
-boot 造账与 `Rel::open` 的交叉校验同源(§12.13);分片之和超总账 = **响亮拒**。
+boot 造账与 `StoreCore::open` 的交叉校验同源(§12.13);分片之和超总账 = **响亮拒**。
 
 ### 31.2 `DiskTier`(**store 零 I/O**)
 
@@ -2618,7 +2618,7 @@ adopt(entries)         启动扫描后**回填账**(大小不符/超预算/重�
 **`host_relief`**:本轮若出过「宿主 → 磁盘」票 ⇒ **不出 Drop、不 deny** ——
 设备缺口留一拍(下一拍宿主有位,轮一继续接)。真丢弃只在"宿主+磁盘都动不了"时发生。
 
-> **2026-10-29 补注**:代码里是**两个**标记 —— `host_relief`(KV 腿,轮零/轮1.5 整链搬盘)
+> **2026-10-29 补注**:代码里是**两个**标记 —— `host_relief`(KV 块账房,轮零/轮1.5 整链搬盘)
 > 与 `host_relief_host`(快照腿,轮1.5 的 Durable 快照搬盘);Drop 与 deny 两道门都要求
 > **两者皆假**(`hooks.rs` 508-513 / 594)。原文只写了前者。
 
@@ -2627,10 +2627,10 @@ adopt(entries)         启动扫描后**回填账**(大小不符/超预算/重�
 ### 31.4 启动回加载(账先回来,内容惰性读)
 
 ```text
-boot: attach_disk(disk_pool_dir, kv_bytes, snap_bytes)   ← 两腿分片(超总账 = 拒)
+boot: attach_disk(disk_pool_dir, kv_bytes, snap_bytes)   ← 两域分片(超总账 = 拒)
       scan_dir_sync::<ChainHash>(kv/) + ::<SnapKey>(snap/)
       adopt_disk(kv_entries, snap_entries)          ← 回填账(不搬内容)
-      状态腿:set_tier(key, Tier::Disk)(层账精确到盘)
+      状态快照域:set_tier(key, Tier::Disk)(层账精确到盘)
 日志: 磁盘层:配额 X MiB(KV / 快照)· 目录 · 回填 KV a/n 快照 b/m 条 · 隔离 …
 ```
 
@@ -2653,22 +2653,22 @@ boot: attach_disk(disk_pool_dir, kv_bytes, snap_bytes)   ← 两腿分片(超总
 2. **盘层驱逐序接 `EvictPolicy`**:现在盘内是纯 LRU(`last_use`);与 KV/快照同策略可后续统一。
 3. **盘层的启动审计**:`adopt` 只校验大小;内容哈希/校验和(可选,代价 = 读全盘)。
 4. **跨进程复用**:目录独占(同一目录给两个引擎 = 互相扫到对方块)—— 需要锁文件/租约。
-5. KV 腿的盘层在层账里仍记 `Tier::Host`(`locate` 二值);磁盘条目数在 `DiskStats` 单独报。
+5. KV 块账房的盘层在层账里仍记 `Tier::Host`(`locate` 二值);磁盘条目数在 `DiskStats` 单独报。
    `Entry.slot` 升三值(加 `on_disk`)可让层账更精确 —— 改动面大,按需再做。
 
 ### 31.7 跨重启复用的语义裁决(2026-10-19 同日实测后)
 
-**状态腿 ✅ 可跨重启复用**:`SnapKey` = 边界块的**内容身份**,独立可恢复 ⇒
+**状态快照域 ✅ 可跨重启复用**:`SnapKey` = 边界块的**内容身份**,独立可恢复 ⇒
 `adopt_disk` 为盘上快照**重建 `StateStore` 账**(tier = Disk;`durability` 盘上没存 ⇒
 保守记 `Durable`)⇒ 重启后 `probe` 直接看得见(`RecallMode::Exact`),第一次需要时
 `fill_snap_from_disk` 读回。门:`disk_adopt_on_boot_restores_ledger`
 (第一次进程落盘 → drop → 第二次进程同目录 ⇒ 账回填、层账 = Disk、**内容未预读**)。
 
-**KV 腿 ❌ 不跨重启复用(本版)**:块的身份是**父链哈希** —— 盘上文件名只有块身份,
+**KV 块账房 ❌ 不跨重启复用(本版)**:块的身份是**父链哈希** —— 盘上文件名只有块身份,
 恢复不出"哪些 token 对应哪些块"(树需要父链与逐块指纹)。⇒ boot 见 KV 盘目录残留 =
 **清掉并 WARN**(占配额还骗自己"有缓存"比删掉更糟)。
 
-**⚠️ 单腿不可达(2026-10-19 真机定谳)**:`RecallHit::mode()` 要求 **KV 腿在场**才能
+**⚠️ 单腿不可达(2026-10-19 真机定谳)**:`RecallHit::mode()` 要求 **KV 块账房在场**才能
 给出 `ContextOnly`/`Exact` —— 只有快照腿(`None, Some(_)`)是 `Miss`。而索引重建需要
 KV 树(见下)⇒ **本版的快照回填"账上可见、实际选不中"**(内容不丢,但复用要等 S6.1)。
 真机实测(shutdown/restart 同目录):`回填 KV 0/0 快照 6/6 条` + `state.snaps = 6` +
@@ -2697,7 +2697,7 @@ KV 树(见下)⇒ **本版的快照回填"账上可见、实际选不中"**(内�
 | `ChainIndex`(魔数 + 页宽 + token 序列;编解码/截断;**只增不删**) | `store/src/disk_index.rs`(新) |
 | 树的无槽登记(`insert_offloaded`;`TreeUpdate.inserted` 升 `Option<u32>`) | `kv/tree.rs`、`kv/mod.rs` |
 | `KvStore::host_chain_candidates`(叶为锚 + **整链在宿主**) | `kv/mod.rs` |
-| `Rel::adopt_disk_chains`(逐块重算身份 + 按内容在场截断 + 记 `kept`) | `store/src/rel.rs` |
+| `StoreCore::adopt_disk_chains`(逐块重算身份 + 按内容在场截断 + 记 `kept`) | `store/src/store_core.rs` |
 | 索引写(turn 收口一次,`kv-<tail>.idx`,同 tail 幂等) | `engine/src/{running.rs,exec/turn_end.rs}` |
 | boot:内容入账 → 索引解码 → 重建树 → **孤儿内容清理** | `engine/src/engine.rs` |
 | 票**链级**化:轮 1.5 出 span=整链,engine 按 `chain_blocks` 逐块搬盘 | `hooks.rs`、`running.rs` |
@@ -2759,7 +2759,7 @@ engine **59**(+ `disk_chain_index_enables_cross_restart_reuse`:turn 写索引 �
 [store]
 disk_pool_dir            = "/var/lib/owl/kv"   # 盘层目录(空 = 关层)
 disk_pool_size       = 2048                 # KV 盘分片(S6;0 = 关层)
-snap_disk_mb        = 1024                 # 状态腿盘分片(锚点快照要它)
+snap_disk_mb        = 1024                 # 状态快照域盘分片(锚点快照要它)
 # 主动 checkpoint 自动运行；单次 64 MiB / 最小间隔 5s 是引擎内部策略。
 # 它只限制后台复制量，**不是**准入/压力卸载的门槛。
 ```
@@ -2788,7 +2788,7 @@ turn 收口(release_turn_table 之前;会话 tokens 还在)
 
 **为什么 ④ 需要新出口**:旧的 `plan_offload_blocks` 只对 `refs == 1`(缓存独占)出票;
 活跃 session 的块 `refs == 2` 会被记 `LiveRefs` 跳过 —— 而 checkpoint 的对象**正是**
-活跃块。⇒ `leg::plan_read_blocks` 去掉这条策略,并新增 `SkipWhy::NotOnDevice`。
+活跃块。⇒ `kv_block_store::plan_read_blocks` 去掉这条策略,并新增 `SkipWhy::NotOnDevice`。
 
 **为什么 ⑥ 只搬 Durable**:链尾那张是生成段的 `Transient`(`plan_snap_offload` 会
 响亮拒:"链一推进就被取代"),能当锚点的是 prefill 段每 `SNAP_EVERY` 个 chunk 一张的
@@ -2820,7 +2820,7 @@ turn 收口(release_turn_table 之前;会话 tokens 还在)
 | 2 盘层驱逐序接 `EvictPolicy` | 仍未做(盘内纯 LRU) |
 | 3 盘层启动审计(哈希/校验和) | 仍未做 |
 | 4 跨进程复用(锁文件/租约) | 仍未做 |
-| 5 **KV 腿 `locate` 二值** | **确认仍成立**:`KvStore::locate` = `slot.is_some()?Gpu:Host` ⇒ `Carrier::Disk` 分支**不可达**,盘上块被报 `Host`。checkpoint 因此**显式问 `disk.contains()`** 再判前缀(见 §31.10.3 ③)。升三值仍是挂账(改动面:树条目 + 四处调用点)。 |
+| 5 **KV 块账房 `locate` 二值** | **确认仍成立**:`KvStore::locate` = `slot.is_some()?Gpu:Host` ⇒ `Carrier::Disk` 分支**不可达**,盘上块被报 `Host`。checkpoint 因此**显式问 `disk.contains()`** 再判前缀(见 §31.10.3 ③)。升三值仍是挂账(改动面:树条目 + 四处调用点)。 |
 
 #### 31.10.7 遗留
 
@@ -2869,7 +2869,7 @@ turn 收口(release_turn_table 之前;会话 tokens 还在)
 | `StateStore`:`SnapEntry` 加 `session`/`depth`;`register_snap_owned` + `snap_session` | `state.rs` |
 | **会话档**排序(事实档 Transient 之后):**全局深度降序** → 同层按会话冷热 → 同 (会话,深度) 内才交给 `EvictPolicy` | `hooks.rs::order_candidates` |
 | engine 写入口:turn 收口 `register_chain_owned(..., sid)`;prefill 边界 `register_snap_owned(..., sid, fed/page)`;增量登记 `set_owner` | `exec/{turn_end.rs,spec.rs}` |
-| 诊断面:`/debug/vram → state.evict_order`(前 8 条:key/session/depth/transient) | `rel.rs::snap_evict_preview` + `debug.rs` |
+| 诊断面:`/debug/vram → state.evict_order`(前 8 条:key/session/depth/transient) | `store_core.rs::snap_evict_preview` + `debug.rs` |
 
 **`NO_SESSION = u64::MAX`**:会话 id 0 是**合法 id**(临时会话从 0 起号)⇒ 不能用 0 表示
 "无主";无归属的候选排在所有会话之后。
@@ -3134,7 +3134,7 @@ out_span ≤ need + 64        （禁止 4690 页整链票）
 ## 33. HostPressure 每请求配额（并发 1..8 的设计 · 2026-10-27）
 
 > **状态**：已实施（2026-10-27）。
-> 前序：§14 钩子框架 / §30 两腿统一调度 / §33 之前的 `HostPressure`（host 满 →
+> 前序：§14 钩子框架 / §30 两域统一调度 / §33 之前的 `HostPressure`（host 满 →
 > 只出 `Sink::Disk`、长链只搬 root 前缀、单次 cap 64）。
 > 本节解决“**一个请求一次能搬多少宿主**”，不是“一个 turn 累计搬多少”。
 
@@ -3236,7 +3236,7 @@ KV：约 32 MiB
 快照：约 2.4 GiB
 ```
 
-所以配额必须分腿：
+所以配额必须分域：
 
 ```toml
 [runtime]
@@ -3244,12 +3244,12 @@ host_pressure_request_slots = 16   # KV 宿主槽/请求
 host_pressure_request_snaps = 1    # 快照条数/请求
 ```
 
-> 16 / 1 是首版缺省；按真机宿主体量和盘带宽可调。0 = 该腿不限额（仅诊断/实验，
+> 16 / 1 是首版缺省；按真机宿主体量和盘带宽可调。0 = 该账域不限额（仅诊断/实验，
 > 不推荐生产）。
 
 ### 33.5 数据模型
 
-#### 33.5.1 `Need` 分腿
+#### 33.5.1 `Need` 分域
 
 当前：
 
@@ -3268,7 +3268,7 @@ pub struct Need {
 pub struct Need {
     /// KV 设备槽目标（原有）
     pub slots: usize,
-    /// 状态腿设备字节目标（原有）
+    /// 状态快照域设备字节目标（原有）
     pub snap_bytes: usize,
     /// HostPressure：KV 宿主前缀块数目标
     pub host_kv_slots: usize,
@@ -3309,7 +3309,7 @@ StoreHook::host_pressure(kv_slots, snap_slots)
 
 `host_disk_only = need.host_kv_slots > 0 || need.host_snap_slots > 0`。
 
-#### KV 腿
+#### KV 块账房
 
 - 只从宿主 KV 链候选出票；
 - 每张票的 `span` = **从 root 起的前缀块数**；
@@ -3323,7 +3323,7 @@ take = min(chain_span, host_kv_goal - got_host_kv)
 - 不产生 `Sink::Host`（跳过 GPU→Host）；
 - 不进入轮二 Drop。
 
-#### 状态腿
+#### 状态快照域
 
 - 只从宿主快照候选出票；
 - 每张 `Snap { sink: Disk }` 消耗 1 条快照配额；
@@ -3335,14 +3335,14 @@ take = min(chain_span, host_kv_goal - got_host_kv)
 ```text
 got_host_kv < host_kv_goal
 或 got_host_snap < host_snap_goal
-⇒ deny（响亮，带两腿缺口）
+⇒ deny（响亮，带两域缺口）
 ```
 
 盘满/没候选 = deny；不许静默 Drop 或转回 GPU→Host。
 
 ### 33.7 engine 目标计算
 
-`PressureSignals` 已有分腿字段（§33 前置实现）：
+`PressureSignals` 已有分域字段（§33 前置实现）：
 
 ```text
 host_kv_enabled / host_snap_enabled
@@ -3439,7 +3439,7 @@ interval_ms   = 空转两次之间至少隔多久（节流）
 2. **plan_capacity**
    - 宿主 2 块链 + `host_kv_slots=1` ⇒ 只出 `span=1` Disk 票；
    - 宿主 3 条快照 + `host_snap_slots=1` ⇒ 只出 1 张 `Snap{Disk}`；
-   - 两腿同时低 ⇒ 两张票互不折算；
+   - 两域同时低 ⇒ 两张票互不折算；
    - 无盘位 ⇒ deny，不出 Drop。
 
 3. **engine**
@@ -3467,12 +3467,12 @@ crates/shared/src/config/mod.rs     runtime.host_pressure_request_slots/snaps
 crates/engine/src/engine.rs         EngineKnobs 两字段 + from_config
 crates/engine/src/mem/store_hook.rs     Maintain::HostPressure { kv, snap }
 crates/store/src/hooks.rs           Need.host_kv_slots / host_snap_slots
-crates/store/src/hooks.rs           plan_capacity 分腿 host goal
+crates/store/src/hooks.rs           plan_capacity 分域 host goal
 crates/engine/src/running.rs        pressure_need / idle_tick / relieve_pressure
 crates/engine/src/sched/housekeeping.rs   （可选）每次请求上限的指标/日志
 profiles/full.toml                  两个新键
 crates/engine/src/tests.rs          目标裁剪 + 长链前缀 + 快照条数门
-crates/store/src/rel.rs             两腿 HostPressure plan 门
+crates/store/src/store_core.rs             两域 HostPressure plan 门
 ```
 
 ### 33.13 一句话
@@ -3484,7 +3484,7 @@ crates/store/src/rel.rs             两腿 HostPressure plan 门
 
 **已落地**：
 
-- `Need` 分腿：
+- `Need` 分域：
   - `host_kv_slots`（KV root 前缀块数）
   - `host_snap_slots`（快照条数）
   - `Need::host(kv, snap)`
@@ -3494,11 +3494,11 @@ crates/store/src/rel.rs             两腿 HostPressure plan 门
   - `host_kv_goal` / `host_snap_goal` 分开；
   - KV 票按 `min(chain_span, remaining_kv)` 取 root 前缀；
   - 快照票按 `remaining_snap` 计数；
-  - 两腿都不产生 GPU→Host/Drop。
+  - 两域都不产生 GPU→Host/Drop。
 - engine：
-  - `PressureSignals` 分腿总/余量；
+  - `PressureSignals` 分域总/余量；
   - `host_pressure_targets` 产 `(planned_kv, planned_snap)`；
-  - `clamp_host_pressure` 按每请求配额分腿裁剪；
+  - `clamp_host_pressure` 按每请求配额分域裁剪；
   - `pressure_need` / `idle_tick` 返回 `(slots, host_kv, host_snap)`；
   - `relieve_pressure` 返回 `(freed, kv_slots, host_kv, host_snap)`。
 - 配置：
@@ -3507,7 +3507,7 @@ crates/store/src/rel.rs             两腿 HostPressure plan 门
   host_pressure_request_slots = 16   # KV/请求
   host_pressure_request_snaps = 1    # 快照/请求
   ```
-  0 = 该腿不设每请求上限（KV 仍受绝对 cap 64）。
+  0 = 该账域不设每请求上限（KV 仍受绝对 cap 64）。
 
 **门（全绿）**：
 
@@ -3522,10 +3522,10 @@ OWL_CPU_MOCK=1 cargo test -p owl-engine \
 
 新增/更新门：
 
-- `store::rel::tests::host_pressure_skips_gpu_to_host_and_emits_disk_only`
-- `store::rel::tests::host_pressure_spills_only_the_prefix_needed_to_meet_quota`
-- `store::rel::tests::host_pressure_limits_snapshot_tickets_independently`
-- `store::rel::tests::host_pressure_keeps_kv_and_snapshot_goals_independent`
+- `store::store_core::tests::host_pressure_skips_gpu_to_host_and_emits_disk_only`
+- `store::store_core::tests::host_pressure_spills_only_the_prefix_needed_to_meet_quota`
+- `store::store_core::tests::host_pressure_limits_snapshot_tickets_independently`
+- `store::store_core::tests::host_pressure_keeps_kv_and_snapshot_goals_independent`
 - `running::pressure_tests::host_pressure_uses_independent_low_watermark_and_disk_room`
 - `running::pressure_tests::request_quota_clamps_kv_and_snapshot_independently`
 - `config::auto_pool_tests::idle_and_pressure_defaults_are_conservative`
@@ -3541,7 +3541,7 @@ OWL_CPU_MOCK=1 cargo test -p owl-engine \
 
 ### 34.1 问题
 
-`Rel::leg_accounting()` 此前把 GDN 行统一记为：
+`StoreCore::kv_block_accounting()` 此前把 GDN 行统一记为：
 
 ```text
 AssetKind::Row · Owner::System
@@ -3579,7 +3579,7 @@ engine：
 state.borrow_row(Owner::Turn(turn.id))
 ```
 
-`Rel::leg_accounting()`：
+`StoreCore::kv_block_accounting()`：
 
 ```text
 按 row_owners 分组 → OwnerRow { owner: Turn(t), kind: Row, bytes: n×row_bytes }
@@ -3591,12 +3591,12 @@ state.borrow_row(Owner::Turn(turn.id))
 
 ```text
 cargo test -p owl-engine --lib gdn_row_is_owned_by_the_active_turn
-cargo test -p owl-store --lib report_surfaces_both_legs_and_faces
+cargo test -p owl-store --lib report_surfaces_both_domains_and_faces
 ```
 
 - engine：活跃 turn 借行后，`store_report().tiers.owners` 必须有
   `Owner::Turn(tid) + AssetKind::Row`，`entries == 1`；
-- store：`Rel::report()` 按 `Turn(7)` 归因，字节 = `row_bytes`，归还后清账。
+- store：`StoreCore::report()` 按 `Turn(7)` 归因，字节 = `row_bytes`，归还后清账。
 
 **结果**：
 
@@ -3625,17 +3625,17 @@ cargo check -p server PASS
 **准入只读 `ActiveFloor`**：
 
 ```rust
-Rel::reserved_slots() = reservations.reserved_slots_of(ActiveFloor)
+StoreCore::reserved_slots() = reservations.reserved_slots_of(ActiveFloor)
 ```
 
 Row/Snap/Load/Temp 不会污染 `sched_policy::StoreFacts.reserved_pages`。
 
 ### 35.2 接线
 
-- `Rel::reserve_row(turn)`：`start_one` 借 GDN 行后发 1 行票；
-- `Rel::reserve_load(turn, blocks)`：`store_load` 按回灌块数发票并 `consume`；
-- `Rel::reserve_temp(turn, slots, bytes)`：同一次回灌的周转票；
-- `Rel::reserve_snap(turn)`：`store_state_slot` 每次取槽发 1 条票并 `consume`；
+- `StoreCore::reserve_row(turn)`：`start_one` 借 GDN 行后发 1 行票；
+- `StoreCore::reserve_load(turn, blocks)`：`store_load` 按回灌块数发票并 `consume`；
+- `StoreCore::reserve_temp(turn, slots, bytes)`：同一次回灌的周转票；
+- `StoreCore::reserve_snap(turn)`：`store_state_slot` 每次取槽发 1 条票并 `consume`；
 - `Release` / `release_turn_grants` 统一归还五类票。
 
 `LoadRequest` 增加 `turn` 字段（原来只有 session），回灌票需要 turn 归属。
@@ -3667,7 +3667,7 @@ cargo test -p owl-engine --lib gdn_row_is_owned_by_the_active_turn
 
 - ledger：五种 kind 各自汇总，`reserved_slots()` 全量、`reserved_slots_of`
   分用途；KV 准入只读 ActiveFloor；
-- store：五类票同时存在时 `Rel::reserved_slots()==2`（只有 ActiveFloor）；
+- store：五类票同时存在时 `StoreCore::reserved_slots()==2`（只有 ActiveFloor）；
 - engine：活跃 turn 的 Row Grant 与 Row owner 同时在报告里。
 
 **结果**：
@@ -3712,7 +3712,7 @@ B 再轮换出去
 ```
 
 **已修正（同日）**：两会话都活跃时，`plan_capacity` 的 Drop 候选现在
-先过 `BlockLeg::device_leaf_is_cache(chain)`（设备叶 `refs == 1`）；
+先过 `KvBlockStore::device_leaf_is_cache(chain)`（设备叶 `refs == 1`）；
 活跃链 `refs > 1` 不再进 Drop 票。容量不足时 plan 直接 `deny`，不再出
 无效 Drop 票。门内断言：
 
@@ -3753,7 +3753,7 @@ cargo test -p owl-store --test store_e2e
       两边都成功 ⇒ 保留资产，不 drop
       任一边失败 ⇒ KV + GDN 成对 drop
 召回：先 GDN 快照就位，再 KV 回灌
-      任一腿失败 ⇒ 整个召回失败，不留下半截资产
+      任一个账域失败 ⇒ 整个召回失败，不留下半截资产
 ```
 
 过期锚点同时取：
@@ -3974,7 +3974,7 @@ re_register_adds_holder_and_bumps_generation
 
 **状态（2026-12-02）**：已落。`StateStore::drop_snap` 对非空 holder 返回
 `Busy`；新增 `drop_snap_force` 只给缓存淘汰路径（移除 holder 并返回）；
-`Rel::release_snap` / `Store::release_snap_for_session` 走“减引用，最后一个
+`StoreCore::release_snap` / `Store::release_snap_for_session` 走“减引用，最后一个
 holder 才物理出账”。session 快照清理、zero-reuse、admission 旧布局、
 reconcile、image-delete 全部改走 release；`drop_snap_asset_for_admit`
 只留作无主/force 兜底。
@@ -4119,7 +4119,7 @@ GDN_TRITON_BUILD=0 cargo check -p owl-engine  通过
 
 **状态（2026-12-02）**：已落。
 
-- `SnapDropPlan` + `Rel::plan_drop_snap`（零副作用）/ `commit_drop_snap`
+- `SnapDropPlan` + `StoreCore::plan_drop_snap`（零副作用）/ `commit_drop_snap`
   （复核 tier、holder 只减不增）。
 - `drop_snap_asset` 改走 plan/commit；共享/Turn pin 在 plan 阶段 `Busy`。
 - engine `drop_snap_asset_for_admit`：
@@ -4132,7 +4132,7 @@ GDN_TRITON_BUILD=0 cargo check -p owl-engine  通过
 - 新增三层对账：
   ```text
   StateStore::snapshot_tiers()
-  Rel::check_snapshot_invariants()       // Host/Disk 内容是否与 state 一致
+  StoreCore::check_snapshot_invariants()       // Host/Disk 内容是否与 state 一致
   Memory::check_snapshot_invariants()    // + rank0/rank1 pool slot 对账
   ```
   `complete` / `abandon_active` 调 `audit_snapshot_invariants`：不一致
@@ -4362,11 +4362,11 @@ host 4096MiB / disk 8192MiB / snap 8 / concurrency 2 / image_evict）。
 
 ```text
 crates/store/src/state.rs                 SnapEntry / holders / drop_snap
-crates/store/src/rel/snapshot.rs           register/rekey/drop 门面
-crates/store/src/rel/state.rs              release / admit / onload / offload
-crates/store/src/rel/disk.rs               disk holder 过滤
+crates/store/src/store_core/snapshot.rs           register/rekey/drop 门面
+crates/store/src/store_core/state.rs              release / admit / onload / offload
+crates/store/src/store_core/disk.rs               disk holder 过滤
 crates/store/src/hooks.rs                  evict_candidates → Sink 约束
-crates/store/src/session/facade/snap.rs    session 语义口
+crates/store/src/session/snap_layout.rs   会话级快照布局组合
 
 crates/engine/src/running/memory/eviction.rs      release_session_snapshots
 crates/engine/src/running/memory/snapshot.rs      reconcile / displace / drop 顺序
@@ -4529,14 +4529,14 @@ prune_branch_ref(BranchId)
   -> 只释放这个 branch 的尾枝引用
 ```
 
-命名：`KvStore`/`Rel` 已有 `prune_branch(ChainHash)`（旧按链尾），所以分支版
+命名：`KvStore`/`StoreCore` 已有 `prune_branch(ChainHash)`（旧按链尾），所以分支版
 落名为 `prune_branch_ref`；`Store` 的同名口也只接受非活跃分支，避免把
 legacy 当前执行链单边抽掉。
 
 - `KvStore::prune_branch_ref`：分支身份参与停止判据；
-- `KvStore::prune_session_branches` / `BlockLeg::prune_session_branches`：
+- `KvStore::prune_session_branches` / `KvBlockStore::prune_session_branches`：
   遍历该 session 的分支（B2 的 `prune_session` 糖，旧按叶扫描口保留）；
-- `BlockLeg` 在 prune 后同步清宿主副本（与旧 `prune_branch` 同款）；
+- `KvBlockStore` 在 prune 后同步清宿主副本（与旧 `prune_branch` 同款）；
 - `Store::prune_branch_ref`：只允许非活跃分支；成功后把
   `BranchState.leaf` 同步到剩余尾（全清 = 0），快照布局留给 B3/B4。
 
@@ -4566,9 +4566,9 @@ cargo test -p owl-store --lib     276 passed
   所有 session 过滤（`session_live` / victim / `session_snap_keys` /
   `session_persistent_snap_at` / detach）改为 **Branch ∪ Session 并集**；
 - 生产路径：`Store::register_snap_captured` 从会话账取 active branch，调用
-  `Rel::register_snap_captured_branch`；`reclassify_snap_for_session` 同样
+  `StoreCore::register_snap_captured_branch`；`reclassify_snap_for_session` 同样
   优先走分支；`Store::release_snap_for_branch` 可精确释放一个分支；
-- 会话级释放保留：`Rel::release_snap_for_session` 一次摘掉该会话的
+- 会话级释放保留：`StoreCore::release_snap_for_session` 一次摘掉该会话的
   Session + 全部分支，最后一个 holder 才物理出账（兼容旧 engine 淘汰路径）；
 - `snap_drop_allowed` 的软 holder 集合扩为 Session/Branch；共享快照
   （≥2 holder）和 Turn pin 仍不可 Drop。
@@ -4625,8 +4625,8 @@ cargo test -p owl-store --lib     287 passed
 - 普通整枝 Drop 加入共享叶护栏：`prune_branch(ChainHash)` 遇
   `branches_at_leaf.len() > 1` 立即停；
 - 新增 `drop_leaf_unowned(tail)`：只有叶上**没有任何 branch 尾引用**且
-  槽 `refs == 1` 才允许 Drop（`KvStore` / `BlockLeg` / `Rel`）；有引用/活跃 = `Ok(false)`，账不变；
-- `BlockLeg` Drop 同步清宿主副本；
+  槽 `refs == 1` 才允许 Drop（`KvStore` / `KvBlockStore` / `StoreCore`）；有引用/活跃 = `Ok(false)`，账不变；
+- `KvBlockStore` Drop 同步清宿主副本；
 - 树型压力门在 store 层组合验证：
 
 ```text
@@ -4729,7 +4729,7 @@ EvictCandidate.branches 与分支专用测试
 `commit_session_prefix` 不再写分支尾；`reset_session_for_rebuild` 直接
 `rebase()` + `detach_session_snaps`。对外 OpenAI 协议不变（仍只看 `messages`）。
 
-回归：`cargo test -p owl-store` = **261 lib + 5 snap_leg + 18 store_e2e**
+回归：`cargo test -p owl-store` = **261 lib + 5 snap_state + 18 store_e2e**
 （分支账专项测试随功能删除；A7 长跑待真机复跑）。
 
 ### 40.2 D2：`book_lock` 与 `AllocLedger` 改为可失败

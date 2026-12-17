@@ -184,8 +184,8 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             let snap_slots = self.boot.cfg.knobs.snap_device_slots.max(1);
             let total_chunks = prompt_len.div_ceil(chunk).max(1);
             let every = crate::exec::phases::anchor_every(total_chunks, snap_slots);
-            let cadence = self.boot.cfg.knobs.snap_density_pages == 0
-                && prefill_bnd.is_multiple_of(every);
+            let cadence =
+                self.boot.cfg.knobs.snap_density_pages == 0 && prefill_bnd.is_multiple_of(every);
             let snap_keep = last_boundary || cadence || msg_snap || evict_snap || img_end_snap;
             // **索引采集节奏**：与 `coverage_analyze` 的完整召回同拍 ——
             // 廉价边界只攒身份/页号，不触发 D2H；下次完整召回前一次补齐。
@@ -382,14 +382,8 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             )? {
                 let hs = self.pp_read_hs(&inf.blocks, inf.t).await?;
                 // D2H 已排空 COMPUTE(= 首段全算完) ⇒ 此刻回收首段残块才安全。
-                self.drain_prefill_stale(
-                    chunk.turn,
-                    chunk.base,
-                    "prefill_pp_first",
-                    Some(0),
-                    &[],
-                )
-                .await?;
+                self.drain_prefill_stale(chunk.turn, chunk.base, "prefill_pp_first", Some(0), &[])
+                    .await?;
                 self.device.pp_ready = Some(crate::running::PpPipe {
                     hs,
                     t: inf.t,
@@ -434,8 +428,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             mrec("pp.pf.stage0", t_s0.elapsed());
             if tail0.is_some() {
                 return Err(ModelError::EngineInvariant {
-                    what: "prefill 乒乓:首段(无 head)不该产出 tail(采样面与段声明不一致)"
-                        .into(),
+                    what: "prefill 乒乓:首段(无 head)不该产出 tail(采样面与段声明不一致)".into(),
                 });
             }
         }
@@ -489,7 +482,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             positions: chunk.positions,
             gdn_slot: chunk.gdn_slot,
             bank: Some(&mut self.memory.bank), // 末段账房（M5，同上）
-            sel: None,  // peer:诊断账只在主 rank
+            sel: None,                         // peer:诊断账只在主 rank
             past_view: chunk.past_view.clone(),
             q_needed: chunk.q_needed,
             vlm,
@@ -577,7 +570,13 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             )
             .map_err(|e| ModelError::Msg(format!("pp p2p: wait_msg: {e}")))?;
             let _t_wr = std::time::Instant::now();
-            self.device.dev.graphs.session.face_mut().launch(msg).await?;
+            self.device
+                .dev
+                .graphs
+                .session
+                .face_mut()
+                .launch(msg)
+                .await?;
             mrec("pp.p2p.waitrel", _t_wr.elapsed());
         }
         // ② 首段：入队（出口 = 4 条流）
@@ -626,12 +625,17 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         {
             let dsts: Vec<_> = self.p2p().ready_own[slot].clone();
             let flags = self.p2p().ready_flags_own.clone();
-            let copies: Vec<(owl_iface::contract::Bytes, usize, owl_iface::contract::Bytes, usize, usize)> =
-                hc_blocks
-                    .iter()
-                    .enumerate()
-                    .map(|(s, b)| (b.clone(), 0usize, dsts[s].clone(), 0usize, nbytes))
-                    .collect();
+            let copies: Vec<(
+                owl_iface::contract::Bytes,
+                usize,
+                owl_iface::contract::Bytes,
+                usize,
+                usize,
+            )> = hc_blocks
+                .iter()
+                .enumerate()
+                .map(|(s, b)| (b.clone(), 0usize, dsts[s].clone(), 0usize, nbytes))
+                .collect();
             let msg = owl_kernels::client::handoff::publish_msg(&flags, slot, seq)
                 .map_err(|e| ModelError::Msg(format!("pp p2p: publish_msg: {e}")))?;
             let face = self.device.dev.graphs.session.face_mut();
@@ -687,17 +691,29 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             for (face, tag) in [(true, "first"), (false, "last")] {
                 let blk = {
                     let p = self.p2p();
-                    if face { p.err_first.clone() } else { p.err_last.clone() }
+                    if face {
+                        p.err_first.clone()
+                    } else {
+                        p.err_last.clone()
+                    }
                 };
                 let mut v = [0u8; 4];
                 let r = if face {
-                    self.device.dev.graphs.session.face_mut().dtoh_at(&blk, 0, &mut v).await
+                    self.device
+                        .dev
+                        .graphs
+                        .session
+                        .face_mut()
+                        .dtoh_at(&blk, 0, &mut v)
+                        .await
                 } else {
                     self.device
                         .peer
                         .as_mut()
                         .map(|p| p.graphs.session.face_mut())
-                        .ok_or_else(|| ModelError::EngineInvariant { what: "缺末段".into() })?
+                        .ok_or_else(|| ModelError::EngineInvariant {
+                            what: "缺末段".into(),
+                        })?
                         .dtoh_at(&blk, 0, &mut v)
                         .await
                 };
@@ -727,13 +743,13 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         id: (u64, u64, usize),
         is_last: bool,
     ) -> Result<Option<crate::exec::prefill_chunk::PrefillTail>> {
-        let prev = self
-            .device
-            .pp_pending
-            .pop_front()
-            .ok_or_else(|| ModelError::EngineInvariant {
-                what: "prefill_pp_p2p: 滞后队列空（不应发生）".into(),
-            })?;
+        let prev =
+            self.device
+                .pp_pending
+                .pop_front()
+                .ok_or_else(|| ModelError::EngineInvariant {
+                    what: "prefill_pp_p2p: 滞后队列空（不应发生）".into(),
+                })?;
         if (prev.turn, prev.sid, prev.gdn_slot) != id {
             return Err(ModelError::EngineInvariant {
                 what: format!(
@@ -803,7 +819,13 @@ impl<D: DeviceClient> crate::running::Engine<D> {
     /// 判据：`base == 0` 说明这是新一轮的**首个 chunk** ⇒ 上一轮没走到末块
     /// （中断/错误），块已随 `Release(Abort)` 归还 ⇒ 载荷无消费者，丢弃并告警。
     /// `base > 0` 还换身份 = 真错。
-    fn pp_ident(&self, got: (u64, u64, usize), want: (u64, u64, usize), base: usize, slot: &str) -> Result<bool> {
+    fn pp_ident(
+        &self,
+        got: (u64, u64, usize),
+        want: (u64, u64, usize),
+        base: usize,
+        slot: &str,
+    ) -> Result<bool> {
         if got == want {
             return Ok(true);
         }
@@ -941,7 +963,6 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             );
         }
     }
-
 
     /// prefill chunk 执行(设备侧;块已在决策面切好)
     ///
@@ -1133,13 +1154,13 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             if self.memory.host.has_pending_out() {
                 let page = self.device.page1();
                 let grow = chunk_ids.len().div_ceil(page).max(1);
-                if self.memory.leg_stats().slots_free < grow {
+                if self.memory.kv_block_stats().slots_free < grow {
                     owl_shared::counter_inc!("select.rec.drain_for_slots");
                     self.memory.drain_pending_out().await?;
                 }
             }
             let grant = self.ingress.grant_of_session(sid)?;
-            // **P0-4**：消费本 turn 的准入 Grant（sessions+rel 的复合口在 Store）。
+            // **P0-4**：消费本 turn 的准入 Grant（sessions+core 的复合口在 Store）。
             self.memory.ensure_for_len(sid, grant, need)?;
         }
         // ── 主机侧事实(唯一取值点;两 rank 共用)────────────────────────

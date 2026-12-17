@@ -42,7 +42,7 @@ floor(ctx)   = 133597 tok ≈ 4175 页
 
 - `TurnFacts.cached_tokens`；`need_pages`/`cap_for` 只算
   `prompt − cached + max_new`；
-- `admission_gate` 的 `rel.check` 传 `new_ctx = ctx − cached`；
+- `admission_gate` 的 `core.check` 传 `new_ctx = ctx − cached`；
 - `cached_hit` 再按实际 `block_table` 长度封顶（表已释放时归零）。
 
 ## 块回收规则

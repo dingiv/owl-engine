@@ -1,14 +1,10 @@
-//! `Rel` 的磁盘腿（KV / 快照的 attach、adopt、spill/fill/evict 计划与账）。
+//! `StoreCore` 的磁盘层（KV / 快照的 attach、adopt、spill/fill/evict 计划与账）。
 //!
 //! 数据搬运仍由 engine 按这里的 `plan_*` 执行；本模块只认盘层账与描述类型。
 
 use super::*;
 
-impl Rel {
-    /// KV 盘层是否有该链内容。
-    pub fn kv_disk_contains(&self, key: ChainHash) -> bool {
-        self.disk.kv_disk_contains(key)
-    }
+impl StoreCore {
 
     /// **宿主树账对账**：无设备绑定的条目必须真有 Host 或 Disk 内容。
     ///
@@ -16,19 +12,14 @@ impl Rel {
     /// 宿主副本缺失）。返回清掉的条目数。
     pub fn reconcile_host_presence(&mut self) -> StoreResult<usize> {
         let mut missing = 0usize;
-        for h in self.leg.unbound_keys() {
-            if self.leg.host_contains(h) || self.kv_disk_contains(h) {
+        for h in self.kv_blocks.unbound_keys() {
+            if self.kv_blocks.host_contains(h) || self.disk.kv_disk_contains(h) {
                 continue;
             }
-            let _ = self.leg.drop_entry(h)?;
+            let _ = self.kv_blocks.drop_entry(h)?;
             missing += 1;
         }
         Ok(missing)
-    }
-
-    /// KV 盘层单块字节（未接线 = `None`）。
-    pub fn kv_disk_block_bytes(&self) -> Option<usize> {
-        self.disk.kv_disk_block_bytes()
     }
 
     /// **规划一次 KV checkpoint**：由 `tokens + tags` 重算内容链，跳过盘上
@@ -37,7 +28,7 @@ impl Rel {
     ///
     /// - 盘上-only 块 `slot=None` 但**不在 host**：显式走 `carrier_of` 判成
     ///   `Disk`，绝不再落进 host 分支（`KvStore::locate` 的二值口径在这里
-    ///   被门面校正）；
+    ///   由跨域查询校正）；
     /// - 遇到洞（既不在设备也不在宿主）/盘上已有块/配额到顶即停，**不跳块**；
     /// - 返回 `None` = 没有可写内容（全在盘、配额 0、或前缀断在根）。
     pub fn plan_checkpoint_kv(
@@ -46,16 +37,16 @@ impl Rel {
         tags: &[crate::kv::BlockTag],
         quota_bytes: usize,
     ) -> StoreResult<Option<KvCheckpointPlan>> {
-        if quota_bytes == 0 || !self.disk_enabled() {
+        if quota_bytes == 0 || !self.disk.disk_enabled() {
             return Ok(None);
         }
-        let Some(block_bytes) = self.kv_disk_block_bytes() else {
+        let Some(block_bytes) = self.disk.kv_disk_block_bytes() else {
             return Ok(None);
         };
         if block_bytes == 0 {
             return Ok(None);
         }
-        let page = self.leg.block_tokens().max(1);
+        let page = self.kv_blocks.block_tokens().max(1);
         let full = tokens.len() / page;
         if full == 0 {
             return Ok(None);
@@ -68,7 +59,7 @@ impl Rel {
             chain.push(parent);
         }
         let mut start = 0usize;
-        while start < chain.len() && self.kv_disk_contains(chain[start]) {
+        while start < chain.len() && self.disk.kv_disk_contains(chain[start]) {
             start += 1;
         }
         if start >= chain.len() {
@@ -81,13 +72,13 @@ impl Rel {
             if dev.len() + host.len() >= max_blocks {
                 break;
             }
-            if self.kv_disk_contains(*h) {
+            if self.disk.kv_disk_contains(*h) {
                 break; // 连续前缀断在盘上已有块（理论上 start 已越过）
             }
             match self.carrier_of(*h) {
                 Ok(Carrier::Device(_)) => dev.push(*h),
                 Ok(Carrier::Host) => {
-                    if self.host_block(*h).is_none() {
+                    if self.kv_blocks.host_block(*h).is_none() {
                         break; // 账说宿主、内容不在 ⇒ 不准跳洞
                     }
                     host.push(*h);
@@ -108,41 +99,6 @@ impl Rel {
         }))
     }
 
-    /// KV 盘层空闲槽数（未接线 = 0）。
-    pub fn kv_disk_free_slots(&self) -> StoreResult<usize> {
-        self.disk.kv_disk_free_slots()
-    }
-
-    /// KV 盘层配额字节（0 = 未接线）。
-    pub fn kv_disk_budget_bytes(&self) -> usize {
-        self.disk.kv_disk_budget_bytes()
-    }
-
-    /// KV 盘层根目录。
-    pub fn kv_disk_root(&self) -> Option<&std::path::Path> {
-        self.disk.kv_disk_root()
-    }
-
-    /// KV 盘层内容路径。
-    pub fn kv_disk_path_of(&self, key: ChainHash) -> Option<&std::path::Path> {
-        self.disk.kv_disk_path_of(key)
-    }
-
-    /// KV 盘层驻留条数。
-    pub fn kv_disk_resident_count(&self) -> usize {
-        self.disk.kv_disk_resident_count()
-    }
-
-    /// KV 盘层驻留键。
-    pub fn kv_disk_resident_keys(&self) -> Vec<ChainHash> {
-        self.disk.kv_disk_resident_keys()
-    }
-
-    /// 制定 KV 溢写计划（未接线 = 结构化错）。
-    pub fn kv_disk_plan_spill(&self, key: ChainHash) -> StoreResult<SpillPlanOf<ChainHash>> {
-        self.disk.kv_disk_plan_spill(key)
-    }
-
     /// KV 溢写记账。
     ///
     /// **顺带同步树上的盘层标记**（`Entry::on_disk`）：`slot = None` 的条目
@@ -150,29 +106,15 @@ impl Rel {
     /// 区分"宿主副本缺失"（账漂）与"本来就只有盘副本"（正常收尾）。
     pub fn kv_disk_commit_spill(&mut self, plan: &SpillPlanOf<ChainHash>) -> StoreResult<()> {
         self.disk.kv_disk_commit_spill(plan)?;
-        self.leg.set_disk_backed(plan.key, true);
+        self.kv_blocks.set_disk_backed(plan.key, true);
         Ok(())
-    }
-
-    /// 制定 KV 回填计划。
-    pub fn kv_disk_plan_fill(&self, key: ChainHash) -> StoreResult<FillPlanOf<ChainHash>> {
-        self.disk.kv_disk_plan_fill(key)
     }
 
     /// KV 回填记账（盘副本仍在 ⇒ 树上的盘层标记保持）。
     pub fn kv_disk_commit_fill(&mut self, key: ChainHash) -> StoreResult<()> {
         self.disk.kv_disk_commit_fill(key)?;
-        self.leg.set_disk_backed(key, true);
+        self.kv_blocks.set_disk_backed(key, true);
         Ok(())
-    }
-
-    /// KV 盘层逐出计划（未接线 = 空计划）。
-    pub fn kv_disk_plan_evict(
-        &self,
-        need_bytes: usize,
-        protect: &[ChainHash],
-    ) -> DiskEvictPlanOf<ChainHash> {
-        self.disk.kv_disk_plan_evict(need_bytes, protect)
     }
 
     /// **session 感知的 KV 盘层逐出计划**：先避开活跃 session，不够才动活跃面。
@@ -188,7 +130,7 @@ impl Rel {
         let Some(d) = self.disk.kv.as_ref() else {
             return DiskEvictPlanOf::default();
         };
-        let is_active = |k: &ChainHash| active_sessions.contains(&self.leg.session_of(*k));
+        let is_active = |k: &ChainHash| active_sessions.contains(&self.kv_blocks.session_of(*k));
         // 严格排除活跃会话：不够就短计划（调用方不得把活跃盘块当“最后来源”）。
         d.plan_evict_where(need_bytes, protect, |k| !is_active(k))
     }
@@ -202,25 +144,20 @@ impl Rel {
     ///
     /// 调用点 = engine 的安全点（turn 收口 / 空转），不在 plan 路径上。
     pub fn settle_disk_orphans(&mut self) -> StoreResult<usize> {
-        let orphans = self.leg.take_disk_orphans();
+        let orphans = self.kv_blocks.take_disk_orphans();
         if orphans.is_empty() {
             return Ok(0);
         }
         let mut dropped = 0usize;
         for key in orphans {
             // 盘上可能已被别的路径先逐掉（幂等）：仍然尝试一次 commit。
-            if let Some(path) = self.kv_disk_path_of(key) {
+            if let Some(path) = self.disk.kv_disk_path_of(key) {
                 self.disk.push_unlink(path.to_path_buf());
             }
             self.kv_disk_commit_evict(&[key]);
             dropped += 1;
         }
         Ok(dropped)
-    }
-
-    /// 取走「已出账、待 engine 删除」的盘文件路径。
-    pub fn take_disk_unlinks(&mut self) -> Vec<std::path::PathBuf> {
-        self.disk.take_unlinks()
     }
 
     /// KV 盘层逐出记账/删账（返回释放字节；未接线 = 0）。
@@ -230,34 +167,24 @@ impl Rel {
     pub fn kv_disk_commit_evict(&mut self, keys: &[ChainHash]) -> usize {
         let freed = self.disk.kv_disk_commit_evict(keys);
         for k in keys {
-            self.leg.set_disk_backed(*k, false);
+            self.kv_blocks.set_disk_backed(*k, false);
         }
         freed
     }
 
-    /// KV 盘层触达。
-    pub fn kv_disk_touch(&mut self, key: ChainHash) -> StoreResult<()> {
-        self.disk.kv_disk_touch(key)
-    }
-
-    /// 状态腿盘层是否**可用**（接盘 + 已注册快照布局 + 总池未关）。
+    /// 状态快照域盘层是否**可用**（接盘 + 已注册快照布局 + 总池未关）。
     pub fn snap_disk_enabled(&self) -> bool {
         self.snapshot.bytes > 0 && self.disk.snap.as_ref().is_some_and(|d| !d.is_disabled())
     }
 
-    /// 状态腿盘层是否有该快照内容。
-    pub fn snap_disk_contains(&self, key: SnapKey) -> bool {
-        self.disk.snap_disk_contains(key)
-    }
-
-    /// 状态腿盘层单块字节（未接线 / 未注册快照布局 = `None`）。
+    /// 状态快照域盘层单块字节（未接线 / 未注册快照布局 = `None`）。
     pub fn snap_disk_block_bytes(&self) -> Option<usize> {
         self.snap_disk_enabled()
             .then(|| self.disk.snap.as_ref().map(|d| d.block_bytes()))
             .flatten()
     }
 
-    /// 状态腿盘层空闲槽数（未接线 / 未注册快照布局 = 0）。
+    /// 状态快照域盘层空闲槽数（未接线 / 未注册快照布局 = 0）。
     pub fn snap_disk_free_slots(&self) -> StoreResult<usize> {
         if !self.snap_disk_enabled() {
             return Ok(0);
@@ -266,11 +193,6 @@ impl Rel {
             Some(d) => d.free_slots(),
             None => Ok(0),
         }
-    }
-
-    /// 状态腿盘层配额字节（0 = 未接线）。
-    pub fn snap_disk_budget_bytes(&self) -> usize {
-        self.disk.snap_disk_budget_bytes()
     }
 
     /// **boot 缩容计划**（策略在 store，engine 只执行文件删除）。
@@ -286,11 +208,11 @@ impl Rel {
         snaps: &[crate::boot_trim::DiskResident<crate::SnapKey>],
     ) -> StoreResult<crate::boot_trim::BootDiskTrimPlan> {
         let kv_block_bytes = self
-            .kv_disk_block_bytes()
+            .disk.kv_disk_block_bytes()
             .ok_or_else(|| StoreError::Invariant("boot 缩容:KV 盘层未接线(无单块字节)".into()))?;
-        // 快照腿可以**未接线**（只开 KV 盘层的小档）：此时盘上不应有快照。
-        // 旧实现无条件 Invariant ⇒ 只接 KV 腿的档位在 boot 直接失败（2026-12-04
-        // 引擎回归门抓到）。盘上确有快照却无腿 = 真账不平，仍响亮拒。
+        // 状态快照域可以**未接线**（只开 KV 盘层的小档）：此时盘上不应有快照。
+        // 旧实现无条件 Invariant ⇒ 只接 KV 块账房的档位在 boot 直接失败（2026-12-04
+        // 引擎回归门抓到）。盘上确有快照却无账域记录 = 真账不平，仍响亮拒。
         let snap_block_bytes = match self.snap_disk_block_bytes() {
             Some(b) => b,
             None if snaps.is_empty() => 1, // 占位：本拍不参与快照计算
@@ -306,74 +228,26 @@ impl Rel {
             kv,
             snaps,
             crate::boot_trim::BootDiskGeometry {
-                page_tokens: self.leg.block_tokens(),
+                page_tokens: self.kv_blocks.block_tokens(),
                 kv_block_bytes,
                 snap_block_bytes,
-                budget_bytes: self.kv_disk_budget_bytes(),
+                budget_bytes: self.disk.kv_disk_budget_bytes(),
             },
         )
-    }
-
-    /// 状态腿盘层根目录。
-    pub fn snap_disk_root(&self) -> Option<&std::path::Path> {
-        self.disk.snap_disk_root()
-    }
-
-    /// 状态腿盘层内容路径。
-    pub fn snap_disk_path_of(&self, key: SnapKey) -> Option<&std::path::Path> {
-        self.disk.snap_disk_path_of(key)
-    }
-
-    /// 状态腿盘层驻留条数。
-    pub fn snap_disk_resident_count(&self) -> usize {
-        self.disk.snap_disk_resident_count()
-    }
-
-    /// 状态腿盘层驻留键。
-    pub fn snap_disk_resident_keys(&self) -> Vec<SnapKey> {
-        self.disk.snap_disk_resident_keys()
     }
 
     /// 制定快照溢写计划（未接线 / 未注册快照布局 = 结构化错）。
     pub fn snap_disk_plan_spill(&self, key: SnapKey) -> StoreResult<SpillPlanOf<SnapKey>> {
         if !self.snap_disk_enabled() {
             return Err(StoreError::Invariant(
-                "状态腿盘层未启用(需磁盘总池 + 已注册快照布局)".into(),
+                "状态快照域盘层未启用(需磁盘总池 + 已注册快照布局)".into(),
             ));
         }
         self.disk
             .snap
             .as_ref()
-            .ok_or_else(|| StoreError::Invariant("状态腿盘层未接线".into()))?
+            .ok_or_else(|| StoreError::Invariant("状态快照域盘层未接线".into()))?
             .plan_spill(key)
-    }
-
-    /// 快照溢写记账。
-    pub fn snap_disk_commit_spill(&mut self, plan: &SpillPlanOf<SnapKey>) -> StoreResult<()> {
-        self.disk
-            .snap
-            .as_mut()
-            .ok_or_else(|| StoreError::Invariant("状态腿盘层未接线".into()))?
-            .commit_spill(plan)
-    }
-
-    /// 制定快照回填计划。
-    pub fn snap_disk_plan_fill(&self, key: SnapKey) -> StoreResult<FillPlanOf<SnapKey>> {
-        self.disk.snap_disk_plan_fill(key)
-    }
-
-    /// 快照回填记账。
-    pub fn snap_disk_commit_fill(&mut self, key: SnapKey) -> StoreResult<()> {
-        self.disk.snap_disk_commit_fill(key)
-    }
-
-    /// 快照盘层逐出计划（未接线 = 空计划）。
-    pub fn snap_disk_plan_evict(
-        &self,
-        need_bytes: usize,
-        protect: &[SnapKey],
-    ) -> DiskEvictPlanOf<SnapKey> {
-        self.disk.snap_disk_plan_evict(need_bytes, protect)
     }
 
     /// **快照专用盘层逐出计划**：与 GPU/Host 同一份快照策略
@@ -462,22 +336,17 @@ impl Rel {
         Ok(freed)
     }
 
-    /// 快照盘层触达。
-    pub fn snap_disk_touch(&mut self, key: SnapKey) -> StoreResult<()> {
-        self.disk.snap_disk_touch(key)
-    }
-
     /// **接线磁盘层**(boot 一次;S6)。
     ///
-    /// - 目录布局:`root/kv/` + `root/snap/`(两腿分目录 —— 混放会让启动扫描
-    ///   与清理串腿);
+    /// - 目录布局:`root/kv/` + `root/snap/`(两个账域分目录 —— 混放会让启动扫描
+    ///   与清理串账域);
     /// - **一层一个总池**（2026-11-18 用户裁决）：KV 与快照共享
     ///   `inputs.disk_bytes`；不再用 `snap_disk_mb` 预切分片；
     /// - **盘块 = 一条链的宿主槽**（`world ×` 单页）：溢写取料口是 `host_take`
     ///   （整槽交出去），回填也落整槽 —— 用单平面字节会让 `plan_spill.bytes`
     ///   与内容长度不符（TP 下写 2 倍、读 1 倍 = 静默截断）；
     /// - 快照块 = `snap_bytes × world`（需先 `attach_snap_layout`；未注册时
-    ///   快照盘腿不可用）。
+    ///   快照盘层不可用）。
     pub fn attach_disk(&mut self, root: impl Into<std::path::PathBuf>) -> StoreResult<DiskAttach> {
         let total = self.gate.budget.tier_budget().disk_bytes;
         if total == 0 {
@@ -492,7 +361,7 @@ impl Rel {
             total,
             kv_root,
             snap_root,
-            self.leg.host_slot_bytes(),
+            self.kv_blocks.host_slot_bytes(),
             self.snapshot.bytes.saturating_mul(self.world),
         )
     }
@@ -508,7 +377,7 @@ impl Rel {
         out
     }
 
-    /// 状态腿:盘上的快照要重建 `StateStore` 账(否则重启后 `probe` 看不见它们
+    /// 状态快照域:盘上的快照要重建 `StateStore` 账(否则重启后 `probe` 看不见它们
     /// ⇒ 文件在却复用不了)。`SnapKey` 是块边界内容身份 ⇒ 键可独立恢复;
     /// `durability` 盘上没存 ⇒ 按 `Durable` 保守记(Transient 本来就不写盘)。
     fn adopt_disk_restore_snaps(&mut self) {
@@ -519,7 +388,7 @@ impl Rel {
         }
     }
 
-    /// **状态腿淘汰序预览**(诊断面;`/debug/vram` 用)。
+    /// **状态快照域淘汰序预览**(诊断面;`/debug/vram` 用)。
     ///
     /// 直接投影 [`Self::snap_victim_order`](与容量调度同一份判据)的前 `limit` 条,
     /// 带**会话归属**与**边界深度** —— 真机上可直接看"同会话深者先走"是否生效。
@@ -566,35 +435,6 @@ impl Rel {
         out
     }
 
-    /// **对账删除后回账 + 摘树**(KV 腿;2026-11-01)。
-    ///
-    /// 配额对账删掉的是**尾块**;树里那些条目(第一次重建时按"内容在场"建好)
-    /// 现在内容没了 —— 必须一起摘掉,否则 `match_prefix` 会匹配到不存在的块,
-    /// 回灌读盘时炸在 turn 里。返回 (出账字节, 摘掉的树条目数)。
-    pub fn disk_forget_paths(&mut self, paths: &[std::path::PathBuf]) -> (usize, usize) {
-        let mut keys = Vec::new();
-        for p in paths {
-            let stem = p
-                .file_stem()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_default();
-            if let Some(k) = <ChainHash as crate::disk::DiskKey>::parse_stem(&stem) {
-                keys.push(k);
-            }
-        }
-        let bytes = match self.disk.kv.as_mut() {
-            Some(d) => d.commit_evict(&keys),
-            None => 0,
-        };
-        let mut dropped = 0usize;
-        for k in &keys {
-            if self.leg.drop_chain(*k).unwrap_or(false) {
-                dropped += 1;
-            }
-        }
-        (bytes, dropped)
-    }
-
     /// 认领磁盘上的块链(跨重启召回入口):按盘上内容的哈希重建链记录。
     ///
     /// 只做记账与链挂接;**不**落盘、不动 KV 池(回灌由调用方按需触发)。
@@ -606,12 +446,12 @@ impl Rel {
         let Some(disk) = self.disk.kv.as_ref() else {
             return Ok(rep);
         };
-        let page = self.leg.block_tokens().max(1);
+        let page = self.kv_blocks.block_tokens().max(1);
         for idx in chains {
             if idx.block_tokens != page {
                 rep.skipped.push((
                     format!("{} 块", idx.blocks()),
-                    format!("索引页宽 {} ≠ 腿 {page}", idx.block_tokens),
+                    format!("索引页宽 {} ≠ 账房 {page}", idx.block_tokens),
                 ));
                 continue;
             }
@@ -652,12 +492,12 @@ impl Rel {
             }
             let prefix = idx.truncated(ok);
             let inserted = self
-                .leg
+                .kv_blocks
                 .register_chain_offloaded_tagged(&prefix.tokens, &prefix.tags)?;
             // 这些块的内容**就在盘上**（`disk.contains` 逐个校验过）⇒
             // 树上打盘层标记，删条目时才不会被误记成"宿主副本缺失"。
             for h in &inserted {
-                self.leg.set_disk_backed(*h, true);
+                self.kv_blocks.set_disk_backed(*h, true);
             }
             rep.chains += 1;
             rep.blocks += inserted.len();
@@ -667,53 +507,6 @@ impl Rel {
             }
         }
         Ok(rep)
-    }
-
-    /// 磁盘腿是否接线。
-    pub fn disk_enabled(&self) -> bool {
-        self.disk.disk_enabled()
-    }
-
-    /// **账上活内容的盘上路径**(磁盘清理白名单;绝不禁删)。
-    /// = 盘层 resident 的全部路径(账内内容),外加快照腿。
-    pub fn disk_live_paths(&self) -> std::collections::HashSet<std::path::PathBuf> {
-        self.disk.disk_live_paths()
-    }
-
-    /// **快照盘层账上路径**(清理白名单)。
-    pub fn snap_disk_live_paths(&self) -> std::collections::HashSet<std::path::PathBuf> {
-        self.disk.snap_disk_live_paths()
-    }
-
-    /// **盘层账上实占字节**(诊断;与物理实占对账用)。
-    pub fn disk_used_bytes(&self) -> usize {
-        self.disk.disk_used_bytes()
-    }
-
-    /// **快照盘层账上实占字节**(诊断)。
-    pub fn snap_disk_used_bytes(&self) -> usize {
-        self.disk.snap_disk_used_bytes()
-    }
-
-    /// **快照盘层的保护集**(boot 配额对账用):账上仍在(Disk/Host/Gpu 任一)
-    /// 的快照文件路径 —— 它们还能当复用锚点,对账时排最后删。
-    pub fn snap_disk_protected_paths(&self) -> std::collections::HashSet<std::path::PathBuf> {
-        let mut out = std::collections::HashSet::new();
-        let Some(d) = self.disk.snap.as_ref() else {
-            return out;
-        };
-        for k in d.resident_keys() {
-            // **必须在**"KV 前缀里还有这块"的前提下才算活锚点(2026-11-01):
-            // 配额对账把 KV 截到前 N 块后,落在 N 之后的锚点**没有 KV 内容可配**
-            // ⇒ 留着也没用(实测:留下的是尾端锚点 ⇒ `reuse_face` 一路回退到 0)。
-            let boundary_alive = self.carrier_of(k.boundary()).is_ok();
-            if boundary_alive && self.snapshot.state.locate(k).is_some() {
-                if let Some(p) = d.path_of(k) {
-                    out.insert(p.to_path_buf());
-                }
-            }
-        }
-        out
     }
 
     /// **磁盘层的会话归属汇总**（KV 链 + 快照；纯 host，零 I/O）。
@@ -726,7 +519,7 @@ impl Rel {
         if let Some(d) = self.disk.kv.as_ref() {
             let block_bytes = d.block_bytes();
             for key in d.resident_keys() {
-                let session = self.leg.session_of(key);
+                let session = self.kv_blocks.session_of(key);
                 let e = by_session.entry(session).or_insert(DiskSessionUsage {
                     session,
                     ..DiskSessionUsage::default()

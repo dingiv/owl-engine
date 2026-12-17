@@ -1,7 +1,7 @@
 //! 会话注册表与会话资产投影。
 //!
 //! 从 `session.rs` 拆出：`SessionTable` 只负责会话身份、LRU/内容匹配；
-//! 不持有 Store，也不做跨腿生命周期编排。公开路径保持不变。
+//! 不持有 Store，也不做跨账域生命周期编排。公开路径保持不变。
 
 use super::{AgentSession, Result};
 
@@ -135,16 +135,6 @@ impl SessionTable {
             .and_then(|s| s.msg_snap_keys.iter().rev().find_map(|k| *k))
     }
 
-    /// **最近会话最后一个持久快照的 (token offset, key)**。
-    ///
-    /// 关停刷盘用：KV 只能刷到这张快照的边界；超出部分的 KV 没有 GDN
-    /// 状态可组合，刷了也是不可复用的垃圾。
-    pub fn latest_persistent_snap_at(&self) -> Option<(usize, crate::SnapKey)> {
-        self.sessions
-            .values()
-            .max_by_key(|s| s.last_use)
-            .and_then(|s| s.persistent_snap_at())
-    }
 
     /// 指定会话的最后一个持久快照 `(token offset, key)`。
     pub fn persistent_snap_at(&self, id: u64) -> Option<(usize, crate::SnapKey)> {

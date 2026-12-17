@@ -17,7 +17,7 @@
 //!
 //! # 与 A 轴的关系(裁决⑩:不改 A 的接口)
 //!
-//! 本模块**不碰** `Rel`/`BlockLeg`/槽池:它输出的是**计划**([`ViewPlan`]),
+//! 本模块**不碰** `StoreCore`/`KvBlockStore`/槽池:它输出的是**计划**([`ViewPlan`]),
 //! 执行(页表写、re-RoPE、gather/scatter 搬运)仍归 engine —— 与 store 卷 §21
 //! 的「store 不做 I/O,engine 编排」同一条律。
 

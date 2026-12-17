@@ -57,15 +57,11 @@ impl SnapKey {
         self.0
     }
 
-    /// 内层内容身份(索引/键共用;`SnapKey` 只是「块边界」的标注)。
-    pub fn into_chain(self) -> ChainHash {
-        self.0
-    }
 }
 
-/// 前缀身份(关系层的键)= 前缀链尾块的内容身份。
+/// 前缀身份(StoreCore 组合核心的键)= 前缀链尾块的内容身份。
 ///
-/// 两条腿各认它的一个投影:`KvStore` 认 [`Self::chain`](块链能不能命中);
+/// 两个账域各认它的一个投影:`KvStore` 认 [`Self::chain`](块链能不能命中);
 /// `StateStore` 认 [`Self::snap_key`](这块边界上有没有状态快照)。
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct PrefixId {
@@ -79,7 +75,7 @@ impl PrefixId {
         Self { chain }
     }
 
-    /// 快照腿的键(同一身份的两个投影 —— 关系层的核心映射)。
+    /// 快照账域的键(同一身份的两个投影 —— StoreCore 组合核心的核心映射)。
     pub fn snap_key(&self) -> SnapKey {
         SnapKey::at_boundary(self.chain)
     }

@@ -35,24 +35,26 @@ name = "hemmingway-1.5"
 path = "../../models/cyankiwi/Hemmingway-1.5-AWQ-INT4"
 format = "awq"
 quant = "w4a8"
-head_quant = "off"
+# 与 27B 双 3080 生产档同形：F16 头装载期量化 rtn-int8-row（round −6.7%）。
+head_quant = "rtn-int8-row"
 embed_quant = "f16"
 
 [runtime]
 admission_on_full = "reject"
 ttft_on_expire = "warn"
-# fp8 KV 下自动池 cap ≈ 23 万 tok（262144 会超预算）；FI 臂只吃 f16/fp8。
-max_context_length = 229376
+# 与 27B 双 3080 生产档同形（int8 池 + d6 + 12 快照槽 + slab 112）。
+# 自动池单请求可服务 ≈ 209876 tok；取 163840 留足瞬态（chunk 2048 = 45504 tok）。
+max_context_length = 163840
 max_generation_length = 32768
-max_concurrency = 1
+max_concurrency = 2
 prefill_chunk = 2048
 
 [sampling]
-# agent 场景不要 greedy：Hemmingway 是创作微调，greedy 下容易把
-# 同一组 tool_call 变成跨轮固定点（2026-12-02 实测 5 轮逐字重发）。
+# Hemmingway 模型卡 / vLLM 默认：T=1.0, topk=20, topp=0.95, rep_penalty=1.0。
+# 2026-12-02 立案：T=.7 + rep=1.05 偏离 vLLM 分布，会放大跨轮 tool_call 固定点。
 # 客户端显式 temperature=0 仍可逐请求回落。
 mode = "sampling"
-temp = 0.7
+temp = 1.0
 topk = 20
 topp = 0.95
 rep_penalty = 1.05
@@ -70,37 +72,42 @@ draft_ring_output_reserve = 32768
 tp_draft = true
 
 [store.kv]
-# 20G 卡的取舍：FI 解码臂（图档）只支持 f16/fp8 池 ⇒ 用 fp8（不是 int8 池）。
-# 代价是 KV 每 token 翻倍，262144 装不下，ctx 收到 229376。
+# 与 27B 双 3080 生产档一致：INT8 KV（per-token int8 + per-token V scale）。
+# FI 臂只支持 f16/fp8 池；int8 池下由 [kernel] 钉回 owlv2。
 kv_dtype = "int8"
 
 [store]
 vram_budget = 1.0
 vram_activation_reserve = 1024
 ram_pool_size = 13312
+# 盘池关闭：实测对长会话无收益，且 boot 每次同步扫描目录+解码索引重建链
+# （已积累 4 万文件/40GiB：暖缓存 +0.73s，冷缓存更慢）⇒ 不为对齐 27B 档启用。
 disk_pool_size = 0
 disk_pool_dir = ""
 
 [store.gdn]
-# 截图滑窗删除（image_evict）要靠连续 Tail 在设备槽；20G 卡给 4 格。
-snap_device_slots = 4
+# 与 27B 生产档同形：12 槽 / 单会话 30 张 / GPU 上限 8 / Tail 6 全在设备。
+# 旧 4 槽/2 Tail 会在 50k 级 agent 会话持续「快照槽挤兑」强制丢弃。
+snap_device_slots = 12
 snap_msg_delim = ""
-snap_session_cap = 8
-snap_session_device_cap = 0
-snap_tail_keep = 2
+snap_session_cap = 30
+snap_session_device_cap = 8
+snap_tail_keep = 6
 
 [vision]
 enabled = true
-# Hemmingway 本体是文本 GGUF（无 mmproj）：借同架构 Qwen3.8-27B 的视觉塔。
+# Hemmingway 本体是纯文本 AWQ 检查点（无 visual 段）：借同架构 Qwen3.8-27B 的视觉塔。
 path = "../models/cyankiwi/Qwen3.8-27B-Vision-SafeTensors"
 max_pixels = 1048576
 # 截图滑窗删除后保留位置洞，不重算旧图。
 image_evict = true
 
 [cuda]
-capture_slab_mb = 80
+# d6 图定尺（与 27B 生产档同形）：按图 slabbing 留足余量。
+capture_slab_mb = 112
 
 [kernel]
+# int8 池禁止 FI 臂（boot 响亮拒）；钉回 owlv2（与 27B 生产档同形）。
 decode_arm = "owlv2"
 verify_arm = "owlv2"
 prefill_shadow = false

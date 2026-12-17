@@ -43,7 +43,7 @@ HostTier::prewarm(target)   // 保证 free list 有 target 块已落页
 HostTier::free_buffers()    // 只数已预热的空转块（不等于预算余量）
 ```
 
-`Rel` 暴露 `prewarm_snap_host` / `snap_host_free_buffers`。
+`StoreCore` 暴露 `prewarm_snap_host` / `snap_host_free_buffers`。
 
 配置：
 
@@ -90,7 +90,7 @@ snap_session_cap=30 / snap_tail_keep=6 / snap_host_prewarm=12`。
 ### 3.1 boot
 
 ```text
-[INFO] 状态腿三层化:快照 12 槽 × 79626240B/条 · 共享宿主总池 13312.0MiB
+[INFO] 状态快照域三层化:快照 12 槽 × 79626240B/条 · 共享宿主总池 13312.0MiB
 [INFO] 快照宿主预热:目标 12 块 · 本次新建 12 块 · 151.9MiB/块
 ```
 
@@ -142,7 +142,7 @@ srv.swap.out.put p99 = 88ms（另有 5.8s 异常尾部）
 ## 5. 代码位置
 
 - `crates/store/src/host.rs`：`prefault` / `prewarm` / `free_buffers`
-- `crates/store/src/rel/state.rs`：`prewarm_snap_host` / `snap_host_free_buffers`
+- `crates/store/src/store_core/state.rs`：`prewarm_snap_host` / `snap_host_free_buffers`
 - `crates/engine/src/engine.rs`：配置映射、boot 预热、校验
 - `crates/engine/src/running.rs`：turn 收尾回补、热块优先、下沉耗时指标
 - `crates/shared/src/config/mod.rs`：`[store.gdn].snap_host_prewarm`

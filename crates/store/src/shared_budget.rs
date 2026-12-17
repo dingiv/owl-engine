@@ -1,17 +1,17 @@
-//! **跨腿共享的层预算**（host / disk）。
+//! **跨账域共享的层预算**（host / disk）。
 //!
 //! 2026-11-18 用户裁决：`ram_pool_size` / `disk_pool_size` 是**一层一个总池**，
 //! KV 与 GDN 快照共享，不再用 `snap_host_mb` / `snap_disk_mb` 预切分片。
 //!
 //! 形态律：
-//! - **单一总量**：`total_bytes` 由配置给一次；两条腿的物理占用都记在同一本账；
+//! - **单一总量**：`total_bytes` 由配置给一次；两个账域的物理占用都记在同一本账；
 //! - **显式拒绝**：`try_reserve` 越界返回 `false`，调用方转成 `Exhausted`；
 //! - **可观测**：`used_bytes` / `available_bytes` 是报告与诊断的唯一真源；
 //! - **不静默**：`release` 发现账目下溢时返回 `Invariant`（调用方必须上抛或
 //!   在 Drop 路径记录 WARN，不许悄悄归零）。
 //!
 //! 本模块只做字节账，不认识 KV / 快照，也不做驱逐策略 —— 驱逐仍由 store 的
-//! `plan_*` / `Rel` 统一出序，engine 执行 I/O。
+//! `plan_*` / `StoreCore` 统一出序，engine 执行 I/O。
 
 use std::sync::{Arc, Mutex};
 
@@ -41,7 +41,7 @@ impl SharedTierBudget {
         self.total_bytes
     }
 
-    /// 已用字节（两腿合计；含驻留、空转缓冲、在飞借台与已取出未归还的块）。
+    /// 已用字节（两个账域合计；含驻留、空转缓冲、在飞借台与已取出未归还的块）。
     pub fn used_bytes(&self) -> usize {
         self.used_bytes
     }

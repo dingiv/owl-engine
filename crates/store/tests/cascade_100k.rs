@@ -6,7 +6,7 @@
 //! 不碰真实显存/磁盘；只验证 store 的级联判决。
 
 use owl_store::{
-    plan_capacity, BlockClass, BlockLeg, CachePolicy, ChainHash, DiskTier, HostBlock, LegConfig,
+    plan_capacity, BlockClass, KvBlockStore, CachePolicy, ChainHash, DiskTier, HostBlock, KvBlockConfig,
     Need, NeedWhy, Room, Sink, StateStore,
 };
 
@@ -20,7 +20,7 @@ fn toks(base: u32) -> Vec<u32> {
     (base..base + PAGE_TOKENS as u32).collect()
 }
 
-fn add_chain(l: &mut BlockLeg, base: u32) -> ChainHash {
+fn add_chain(l: &mut KvBlockStore, base: u32) -> ChainHash {
     let mut table = Vec::new();
     l.ensure_for_len(&mut table, PAGE_TOKENS).expect("设备页");
     let t = toks(base);
@@ -32,7 +32,7 @@ fn add_chain(l: &mut BlockLeg, base: u32) -> ChainHash {
 #[test]
 #[ignore = "手工门：真实分配约 4 GiB 宿主缓冲；按需 --ignored 运行"]
 fn cascade_gpu_host_disk_drop_at_100k_tokens() {
-    let mut l = BlockLeg::open(LegConfig {
+    let mut l = KvBlockStore::open(KvBlockConfig {
         slots: PAGES,
         block_tokens: PAGE_TOKENS,
         block_bytes: BLOCK_BYTES,
@@ -41,7 +41,7 @@ fn cascade_gpu_host_disk_drop_at_100k_tokens() {
         class: BlockClass::KvPage,
         label: "cascade-100k",
     })
-    .expect("开腿");
+    .expect("构造块账房");
 
     // ① 设备满：100 条 1 页链。
     let a: Vec<ChainHash> = (0..PAGES)

@@ -384,7 +384,7 @@ vLLM 那边的重转核**至今没落地**（PR 仍 open、env 门仍在、RFC �
    **我们 v1 漏了这一步**，后果是：删中段并原地重转之后，内容树里**旧身份的条目仍在**，
    别的会话按旧 token 命中同一批槽 ⇒ 读到旋转过的 K ⇒ **静默错值**（真机实测：连开两个
    相同 prompt 的会话，第二个直接 logits 全 NaN，诊断面还崩了服务）。
-   修法 = `KvStore::drop_chain`（`Rel::drop_chain` 连带丢宿主副本），在 incref 之后、
+   修法 = `KvStore::drop_chain`（`StoreCore::drop_chain` 连带丢宿主副本），在 incref 之后、
    返回之前废弃被重转后缀块的旧身份；**旧链能命中的面止于删点末尾**（被删段自身的 K
    没被改写，仍然成立）。落成门 **G6b**。
 5. **先证后动（预检三段式）**：`Scheduler.evict_token_range()` 在**改任何状态之前**依次校验
@@ -517,8 +517,8 @@ vLLM 那边的重转核**至今没落地**（PR 仍 open、env 门仍在、RFC �
 | 服务面 | image part `owl_evict` → `TurnImage.evict`；**多图**（去掉单图硬拒） |
 | 识别/pad | `engine::img_evict`（纯函数：`pad_image_spans` / `unpad` / `detect_text_delete` / `rebuild_after_delete` / `positions_shift`） |
 | 引擎 | `submit` 识别+重建；`scheduler::plan_image_delete`（先证后动：位置自证 → 取链 → **G6 refs==1** → 快照可分 → 才 incref）；`exec::img_evict::execute_k_shift`（两 rank 对称，`R(−S)`） |
-| 记账 | `AgentSession::{img_spans,pads}`；`store::{Rel,StateStore}::rekey_snap` + `StatePool::snap_rekey`（层分派见 §5quater：设备/宿主/盘三层都重挂） |
-| **改写即失效** | `KvStore::drop_chain` / `Rel::drop_chain`：重转后**废弃被改后缀块的旧链身份**（vLLM `_maybe_evict_cached_block` 同义）。漏了它 = 别的会话按旧 token 命中同一批槽读旋转过的 K（真机：第二会话 logits 全 NaN，诊断面越界 panic 崩服务） |
+| 记账 | `AgentSession::{img_spans,pads}`；`store::{StoreCore,StateStore}::rekey_snap` + `StatePool::snap_rekey`（层分派见 §5quater：设备/宿主/盘三层都重挂） |
+| **改写即失效** | `KvStore::drop_chain` / `StoreCore::drop_chain`：重转后**废弃被改后缀块的旧链身份**（vLLM `_maybe_evict_cached_block` 同义）。漏了它 = 别的会话按旧 token 命中同一批槽读旋转过的 K（真机：第二会话 logits 全 NaN，诊断面越界 panic 崩服务） |
 | **显存回收**（2026-10-24 改判：**不主动删**） | 只摘**被原地重转**那几页的旧身份（`K` 已失真，旧身份命中 = 错值，正确性）；被删段与未复用的旧尾巴**内容没变 ⇒ 一个都不动**，它们与活链划清界限后成为**死枝**：`PrefixTree::remove` 把父块 children 归零 ⇒ 自动进 `leaf_lru` ⇒ 下一次容量驱逐按"叶 + 冷"自己收（store 门 `dead_branch_becomes_leaf_and_is_collected_first`）。⚠️ 旧口径（主动 `drop_chain` 整条后缀 + 丢删段快照，实测 `KvBlock 29 条/10MiB`、`Snap 4 条/77MiB`）已退役：那是绕过回收器的越权删除。 |
 | 残余开销（认账；**定谳见 §5octies**） | ① 标记图的预付款 `pad_before+pad_after` ≤62 tok/张（窗口 3 张 ≈93 tok）；② 被删图的 `pad_before` **≤31 tok**（期望 15.5）落在前缀里删不掉——页对齐的构造性代价，**token 口径、不产生专用块**；③ 旧链前缀条目保留（身份不变，可继续给别的会话用）。 |
 | 观测 | `RunningEngine::img_evict`（`absorbed` + `ImgEvictTrace{a,b,keep_blocks,shift,pages,rekeyed}`）+ counters |
@@ -570,7 +570,7 @@ vLLM 那边的重转核**至今没落地**（PR 仍 open、env 门仍在、RFC �
 `keep=0`（退回全量重算），`snap_max` 从 4 加到 16 也只是把崩点从第 7 轮推迟。
 修法 = `hooks::order_snap_victims`（`snap_victim_order` 专用）：**Transient 最前 +
 其余按新鲜度**；KV 块仍走原结构档。修复后 12 轮全部吸收（`snap_max=4` 也够，
-16 更从容）。门：`rel::tests::snap_victim_order_is_recency_based`（原
+16 更从容）。门：`store_core::tests::snap_victim_order_is_recency_based`（原
 `session_tail_first_eviction_order` 随之改判）。
 
 **仍在挂账**（与 §7 一致，按优先级）：
@@ -602,8 +602,8 @@ vLLM 那边的重转核**至今没落地**（PR 仍 open、env 门仍在、RFC �
 
 | 层 | 内容动作 | 账动作 | 落点 |
 |---|---|---|---|
-| Gpu | 零搬运（槽上内容就是它） | `rel.rekey_snap` + 两 rank `pool.snap_rekey` | `plan_image_delete` 同步 |
-| Host | 零搬运（`HostTier::rekey` 只挪驻留表条目） | `rel.rekey_snap`（内部先 host 后 state） | 同上 |
+| Gpu | 零搬运（槽上内容就是它） | `core.rekey_snap` + 两 rank `pool.snap_rekey` | `plan_image_delete` 同步 |
+| Host | 零搬运（`HostTier::rekey` 只挪驻留表条目） | `core.rekey_snap`（内部先 host 后 state） | 同上 |
 | Disk | 真 `rename`（文件名 = 键） | `plan_rekey_snap_disk` → `commit_rekey_snap_disk` | `execute_begin` **最前**（异步阻塞池） |
 
 - 分派律收在一处：`scheduler::snap_rekey_target(tier, dev_slot)`（纯函数，
@@ -621,7 +621,7 @@ vLLM 那边的重转核**至今没落地**（PR 仍 open、env 门仍在、RFC �
 
 门（store）：`host::rekey_moves_content_without_copy` /
 `disk::rekey_plans_paths_and_moves_the_account` /
-`rel::rekey_snap_moves_host_content_without_copy`（含"账说宿主、驻留表没有 ⇒
+`store_core::rekey_snap_moves_host_content_without_copy`（含"账说宿主、驻留表没有 ⇒
 拒且原样不动"）/ `state::rekey_snap_moves_account_without_copy`（宿主/盘层随
 账走）。**未真机**：多会话把尾巴挤到宿主再删图这条端到端路径仍待 27B 档
 （§7 挂账 1）顺带验。
@@ -813,7 +813,7 @@ block_bytes = n_full × 2(K,V) × (hkv ÷ TP) × hd × 32 × elem_bytes
 |---|---|
 | 候选集 | `KvStore::evict_candidates` = `tree.leaves()` **只取叶** − `protect`（活跃 turn / 正在搬运的链）。非叶永远不入候选 |
 | 排序 | `hooks::order_candidates`：① `Transient` 快照最前；② 其余按**会话**分组（组间 = 该会话最冷候选，**冷会话先、无主最后**），组内 = `EvictPolicy`（缺省 LRU） |
-| 触发 | 容量（`cache_cap = prefix_cache_share × 池`）/ 预算压力（`Rel::plan_need` → `plan_capacity` 出票 → engine 搬）/ 宿主/盘/快照池满。**没有"过了多久就删"的时钟**，LRU 只是相对顺序 |
+| 触发 | 容量（`cache_cap = prefix_cache_share × 池`）/ 预算压力（`StoreCore::plan_need` → `plan_capacity` 出票 → engine 搬）/ 宿主/盘/快照池满。**没有"过了多久就删"的时钟**，LRU 只是相对顺序 |
 | 语义 | 缓存淘汰只减**缓存那份绑定**（`decref`），**绝不把会话正在用的页抽走**；`refs==1` 是**下沉/搬盘**的约束，不是淘汰的约束 |
 
 **所以删除路径不需要任何标记**：被删段天然就是"最坏那一头"（旧链、`last_use` 旧），

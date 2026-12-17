@@ -2,7 +2,7 @@
 //!
 //! 本模块从 `Engine` 抽出的磁盘 I/O 编排：
 //! - 配额/计划/记账在 `owl-store`；这里只执行写盘/读盘/删文件；
-//! - 溢写/回填是**无状态自由函数**，调用方把 `&mut Rel` 传进来；
+//! - 溢写/回填是**无状态自由函数**，调用方把 `&mut StoreCore` 传进来；
 //! - 唯一跨调用状态 = [`PendingUnlinks`]（store 已出账、待 unlink 的路径）。
 //!
 //! 边界：`owl-store` 零 I/O（设计卷 §21）；真正文件操作在
@@ -211,7 +211,7 @@ pub(crate) async fn spill_device_table(
     Ok(())
 }
 
-/// **快照溢写**（状态腿宿主 → 磁盘）。语义同 [`Self::spill_kv`]。
+/// **快照溢写**（状态快照域宿主 → 磁盘）。语义同 [`Self::spill_kv`]。
 pub(crate) async fn spill_snap(
     store: &mut impl DiskLedger,
     pending: &mut PendingUnlinks,
@@ -266,8 +266,8 @@ pub(crate) async fn spill_snap(
                 // 盘池共享，但 KV 是跨重启恢复的唯一内容；快照只是可重算的
                 // 加速面。旧实现快照缺空间就删 KV 文件，导致重启时
                 // `盘对账:KV 物理 0 MiB / 快照 20GB`、每条链只恢复 42 块。
-                // 现在快照腿腾不够就让它 spill 失败（保留 Host 副本），
-                // 需要空间时由 KV 溢写腿反向逐快照。
+                // 现在状态快照域腾不够就让它 spill 失败（保留 Host 副本），
+                // 需要空间时由 KV 溢写路径反向逐快照。
                 if need > freed {
                     owl_shared::log_warn!(
                         "store",
@@ -527,9 +527,9 @@ async fn plan_spill_kv(
                 // 盘池共享时，旧实现每个新 KV 块先删一个旧 KV 块，优雅关停
                 // 写 767 块最后盘上 KV=0（重启只能恢复 42 块）。快照是可重算
                 // 加速面，KV 是跨重启恢复的唯一内容；这里把腾位全部交给
-                // 下面的快照跨腿块，KV 文件只增不减（直到快照也腾空）。
-                // **跨腿腾位**（P3）：盘池是 KV + 快照共享总账。KV 腿
-                // 自己腾不够时，允许逐冷快照；否则一条腿把池占满后，
+                // 下面的快照跨账域块，KV 文件只增不减（直到快照也腾空）。
+                // **跨账域腾位**（P3）：盘池是 KV + 快照共享总账。KV 块账房
+                // 自己腾不够时，允许逐冷快照；否则一个账域把池占满后，
                 // 另一条腿即使有可逐内容也只能报“盘满”。
                 let short = need.saturating_sub(freed);
                 if short > 0 {
@@ -545,7 +545,7 @@ async fn plan_spill_kv(
                                 freed = freed.saturating_add(n);
                                 owl_shared::log_info!(
                                     "store",
-                                    "磁盘跨腿腾位(KV 缺):删 {removed} 个文件 / 出账 {freed}B（含快照 {} 条）",
+                                    "磁盘跨账域腾位(KV 缺):删 {removed} 个文件 / 出账 {freed}B（含快照 {} 条）",
                                     keys.len()
                                 );
                                 owl_shared::metrics::with_metrics_store(|m| {
@@ -560,7 +560,7 @@ async fn plan_spill_kv(
                             Err(e) => {
                                 owl_shared::log_warn!(
                                     "store",
-                                    "磁盘跨腿腾位:快照出账失败（继续按现金额重试）: {e}"
+                                    "磁盘跨账域腾位:快照出账失败（继续按现金额重试）: {e}"
                                 );
                             }
                         }

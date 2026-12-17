@@ -112,7 +112,7 @@ impl TierBudget {
 
 /// **中层预算的唯一算式**(2026-10-19):boot 造账(`Engine::on`)与准入预算入参
 /// (`BudgetInputs.host_bytes`)必须**同源** —— 两处各算一遍必然漂,而漂了之后
-/// `Rel::open` 的交叉校验会把启动拒掉(好过静默两把尺)。
+/// `StoreCore::open` 的交叉校验会把启动拒掉(好过静默两把尺)。
 ///
 /// 口径(2026-11-18 用户裁决):`ram_pool_size` / `disk_pool_size` 是**一层一个总池**，
 /// KV 与 GDN 快照共享；不再有 `snap_host_mb` / `snap_disk_mb` 预切分片。
@@ -328,44 +328,6 @@ impl TierLedger {
         Ok(())
     }
 
-    /// **改归属**(tier/kind 不变,只换 owner;缺口 4 池清点用)。
-    ///
-    /// 判据:源 owner 必须在场且账够(不足 = 响亮拒);`cells`(tier,kind)不变
-    /// —— 同一层的同一类资产只是换了主。
-    pub fn reown(
-        &mut self,
-        from: Owner,
-        to: Owner,
-        tier: Tier,
-        kind: AssetKind,
-        bytes: usize,
-    ) -> StoreResult<()> {
-        if from == to {
-            return Ok(()); // 幂等
-        }
-        let src = self.owners.get_mut(&(from, tier, kind)).ok_or_else(|| {
-            StoreError::Invariant(format!(
-                "{} 在 {tier:?}/{kind:?} 无账可改归属(幽灵)",
-                from.label()
-            ))
-        })?;
-        if src.bytes < bytes || src.entries == 0 {
-            return Err(StoreError::Invariant(format!(
-                "{} 改归属超账:{tier:?}/{kind:?} {} < {bytes}",
-                from.label(),
-                src.bytes
-            )));
-        }
-        src.bytes -= bytes;
-        src.entries -= 1;
-        if src.bytes == 0 && src.entries == 0 {
-            self.owners.remove(&(from, tier, kind));
-        }
-        let dst = self.owners.entry((to, tier, kind)).or_default();
-        dst.bytes += bytes;
-        dst.entries += 1;
-        Ok(())
-    }
 
     /// **owner 维明细**(字节降序;`/debug/vram` 的原料)。
     /// 判据:同一 owner 的字节逐轮**单调爬坡** = 泄漏;持平 = 正常。
@@ -460,14 +422,14 @@ pub struct TierRow {
 pub struct TierReport {
     /// **互斥账行**(事件账 + store 语义账；可相加，GPU 和 = `gpu_used`)。
     pub cells: Vec<TierRow>,
-    /// **腿自报视图行**(KV/快照等逻辑面；可能落在 Pool 预留块内部，
+    /// **账房自报视图行**(KV/快照等逻辑面；可能落在 Pool 预留块内部，
     /// 不可与 `cells` 相加；同 key 的 cells 已扣除)。
     pub views: Vec<TierRow>,
     /// **owner 维明细**(字节降序;第 0 刀 —— 泄漏判据面)。
     pub owners: Vec<OwnerRow>,
-    /// GPU **互斥账**合计（不含腿视图）。
+    /// GPU **互斥账**合计（不含账域视图）。
     pub gpu_used: usize,
-    /// GPU **腿视图**合计（不可与 `gpu_used` 相加）。
+    /// GPU **账域视图**合计（不可与 `gpu_used` 相加）。
     pub gpu_views_bytes: usize,
     /// host 总占用（cells + views）。
     pub host_used: usize,
@@ -832,7 +794,7 @@ pub struct LedgerBook {
     /// **片级换层跳过**计数(2026-10-19 真机:KV 池一个物理块 = 多层片,
     /// `swap` 逐片发 ⇒ "片和 ≠ 登记整块"是**常态口径**,不是记账失败)。
     /// 与 `hook_fail` 分开:后者必须恒为 0(真失败信号),本计数只说明
-    /// "该资产的事件层账不适用(以腿自报为准)"。
+    /// "该资产的事件层账不适用(以账房自报为准)"。
     partial_moves: u64,
 }
 
@@ -852,7 +814,7 @@ impl LedgerBook {
         &self.tiers
     }
 
-    /// 三层账(可变;store 自查入口,如索引腿 `add_owned`)。
+    /// 三层账(可变;store 自查入口,如索引账域 `add_owned`)。
     pub fn tiers_mut(&mut self) -> &mut TierLedger {
         &mut self.tiers
     }
@@ -867,7 +829,7 @@ impl LedgerBook {
         self.partial_moves
     }
 
-    /// 当前出借条数(诊断面:与块账房/腿自报**互相校验**)。
+    /// 当前出借条数(诊断面:与块账房/账房自报**互相校验**)。
     pub fn open_count(&self) -> usize {
         self.open.len()
     }
@@ -1136,15 +1098,15 @@ impl LedgerBook {
             // **片级换层 = 口径不支持,不是失败**(2026-10-19 真机定谳):
             // KV 池一个物理块 = 多层片(`kv.k.<层>` × 每页字节),`swap` 按片发
             // ⇒ 片和 < 登记整块是**常态**。事件账按整块记 ⇒ 该资产的层归属
-            // **以腿自报为准**(`kv.host_blocks`);这里只计数(首条+每 1024 条一条日志)。
+            // **以账房自报为准**(`kv.host_blocks`);这里只计数(首条+每 1024 条一条日志)。
             // ⚠️ 真"半块搬运"(调用方切半)同样落这里 —— 判据是"片和 ≠ 登记",
-            // 无法与常态区分;靠腿自报与事件账的对账面兜底(§13.4)。
+            // 无法与常态区分;靠账房自报与事件账的对账面兜底(§13.4)。
             self.partial_moves = self.partial_moves.saturating_add(1);
             let n = self.partial_moves;
             if n == 1 || n.is_multiple_of(1024) {
                 owl_shared::log_debug!(
                     "store.ledger",
-                    "片级换层跳过(账按整块;腿自报层账为准,累计 {n}): id={} 片和={} 登记={} name={}",
+                    "片级换层跳过(账按整块;账房自报层账为准,累计 {n}): id={} 片和={} 登记={} name={}",
                     ev.id,
                     ev.bytes,
                     l.bytes,
@@ -1250,7 +1212,7 @@ impl owl_iface::handle::AllocLedger for LedgerEntry {
 /// **boot 接线**:账本单元 → `DeviceHandle` 的事件入口(`LedgerCell`)。
 ///
 /// 用途:`DeviceHandle::new(client, Some(ledger_entry(&cell)))`,
-/// 同时把 `cell` 交给 `Rel::open`(两边看**同一本账**)。
+/// 同时把 `cell` 交给 `StoreCore::open`(两边看**同一本账**)。
 pub fn ledger_entry(cell: &SharedLedger) -> owl_iface::handle::LedgerCell {
     std::sync::Arc::new(std::sync::Mutex::new(LedgerEntry { book: cell.clone() }))
 }

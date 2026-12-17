@@ -33,25 +33,25 @@ pub struct PressureSignals {
     pub pool_free_pages: usize,
     /// 主池总页数（水位的分母）。
     pub pool_total_pages: usize,
-    /// KV 宿主腿 + 状态腿的剩余槽（合计；用于判断是否还能下沉）。
+    /// KV 宿主层 + 状态快照域的剩余槽（合计；用于判断是否还能下沉）。
     pub host_free_slots: usize,
-    /// KV 宿主腿是否启用（`host_bytes > 0`）。
+    /// KV 宿主层是否启用（`host_bytes > 0`）。
     pub host_kv_enabled: bool,
-    /// 状态（快照）宿主腿是否启用。
+    /// 状态（快照）宿主层是否启用。
     pub host_snap_enabled: bool,
-    /// KV 宿主腿总槽数（水位分母）。
+    /// KV 宿主层总槽数（水位分母）。
     pub host_kv_total_slots: usize,
-    /// 状态宿主腿总槽数（水位分母）。
+    /// 状态宿主层总槽数（水位分母）。
     pub host_snap_total_slots: usize,
-    /// KV 宿主腿剩余槽。
+    /// KV 宿主层剩余槽。
     pub host_kv_free_slots: usize,
-    /// 状态宿主腿剩余槽。
+    /// 状态宿主层剩余槽。
     pub host_snap_free_slots: usize,
-    /// KV 盘腿 + 状态盘腿的剩余槽（合计）。
+    /// KV 盘层 + 状态快照盘层的剩余槽（合计）。
     pub disk_free_slots: usize,
-    /// KV 盘腿剩余槽（宿主腿下沉的去处）。
+    /// KV 盘层剩余槽（宿主层下沉的去处）。
     pub disk_kv_free_slots: usize,
-    /// 状态盘腿剩余槽。
+    /// 状态盘层剩余槽。
     pub disk_snap_free_slots: usize,
     /// 最紧一张卡的驱动 free（TP2 取两 rank 的 min）。
     pub driver_free_bytes: u64,
@@ -100,7 +100,7 @@ const POOL_LOW_PCT: usize = 12;
 /// 避免在阈值附近每拍抖动。
 const POOL_HIGH_PCT: usize = 25;
 
-/// 宿主腿低水位 / 目标水位（% of 该腿总槽）。与主池同口径：两条腿
+/// 宿主层低水位 / 目标水位（% of 该账域总槽）。与主池同口径：两个账域
 /// 各自的"再沉就写不下"点。
 const HOST_LOW_PCT: usize = 12;
 const HOST_HIGH_PCT: usize = 25;
@@ -154,12 +154,12 @@ impl PressurePolicy {
         Self::slots_at(total, POOL_HIGH_PCT).max(self.pool_low_slots(total))
     }
 
-    /// 宿主腿低水位（按该腿总槽数）。
+    /// 宿主层低水位（按该账域总槽数）。
     pub fn host_low_slots(&self, total: usize) -> usize {
         Self::slots_at(total, HOST_LOW_PCT)
     }
 
-    /// 宿主腿目标水位（触发后补到该值；≥ 低水位）。
+    /// 宿主层目标水位（触发后补到该值；≥ 低水位）。
     pub fn host_high_slots(&self, total: usize) -> usize {
         Self::slots_at(total, HOST_HIGH_PCT).max(self.host_low_slots(total))
     }
@@ -182,10 +182,10 @@ impl PressurePolicy {
         self.pool_high_slots(total).saturating_sub(free).min(cap)
     }
 
-    /// **宿主腿目标**（KV 前缀块数 / 快照条数；已含每请求配额与绝对上限）。
+    /// **宿主层目标**（KV 前缀块数 / 快照条数；已含每请求配额与绝对上限）。
     ///
-    /// 触发条件 = 该腿**启用 + 低于低水位 + 盘上有位置**；三条缺一即 0
-    /// （没启用的腿不搬、够用的腿不搬、无盘可落的腿搬了也是白搬）。
+    /// 触发条件 = 该账域**启用 + 低于低水位 + 盘上有位置**；三条缺一即 0
+    /// （没启用的账域不搬、够用的账域不搬、无盘可落的账域搬了也是白搬）。
     pub fn host_targets(&self, s: &PressureSignals) -> (usize, usize) {
         let kv = if s.host_kv_enabled
             && s.host_kv_free_slots < self.host_low_slots(s.host_kv_total_slots)
@@ -248,7 +248,7 @@ mod tests {
         assert_eq!(p.relief_pool_slots(4, 0), 1);
     }
 
-    /// 宿主两腿独立：各自低水位触发、各自补到高水位、各自受盘位约束。
+    /// 宿主两个账域独立：各自低水位触发、各自补到高水位、各自受盘位约束。
     #[test]
     fn host_pressure_uses_independent_low_watermark_and_disk_room() {
         let p = PressurePolicy::new();
@@ -267,16 +267,16 @@ mod tests {
         s.host_snap_total_slots = 10; // low = 1, high = 2
         s.host_snap_free_slots = 0;
         s.disk_snap_free_slots = 10;
-        assert_eq!(p.host_targets(&s), (0, 1), "状态腿独立 + 每请求 1 条");
+        assert_eq!(p.host_targets(&s), (0, 1), "状态快照域独立 + 每请求 1 条");
         s.disk_kv_free_slots = 0;
         assert_eq!(p.host_targets(&s), (0, 1), "KV 无盘位不影响快照");
         s.host_snap_free_slots = 2;
         assert_eq!(p.host_targets(&s), (0, 0));
     }
 
-    /// 关掉的腿不搬（host 层没开 = 目标恒 0）。
+    /// 关掉的账域不搬（host 层没开 = 目标恒 0）。
     #[test]
-    fn disabled_host_leg_never_moves() {
+    fn disabled_host_domain_never_moves() {
         let p = PressurePolicy::new();
         let mut s = PressureSignals::default();
         s.host_kv_total_slots = 100;

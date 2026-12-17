@@ -1,12 +1,12 @@
 use super::*;
 
 #[test]
-fn report_surfaces_both_legs_and_faces() {
-    let mut r = rel(2);
+fn report_surfaces_both_domains_and_faces() {
+    let mut r = core(2);
     let tokens = toks(32);
     let mut table = Vec::new();
-    r.ensure_for_len_unreserved(&mut table, 32).expect("块表");
-    r.register_chain(&tokens, &table).expect("登记");
+    r.kv_blocks.ensure_for_len(&mut table, 32).expect("块表");
+    r.kv_blocks.register_chain(&tokens, &table).expect("登记");
     r.gate.admission.admit(1, 0, 0).expect("活跃 turn");
     r.gate.admission.set_floor(1, 4 << 20).expect("实占");
     r.gate.admission.set_elastic(1, 1 << 20).expect("弹性");
@@ -30,21 +30,21 @@ fn report_surfaces_both_legs_and_faces() {
     assert_eq!(rep.elastic_bytes, 1 << 20);
     assert_eq!(rep.policy, "lru");
     assert_eq!(rep.state.rows_total, 2);
-    assert_eq!(rep.kv.cached_blocks, 1, "缓存面 1 块(腿报)");
+    assert_eq!(rep.kv.cached_blocks, 1, "缓存面 1 块(账房报告)");
     assert_eq!(rep.kv.gpu_bytes, BLOCK_BYTES, "设备绑定面 1 块");
     assert_eq!(rep.tiers.gpu_used, 0, "语义账不重复记 KV 块");
 }
 
 #[test]
-fn report_host_used_includes_leg_host_blocks() {
-    let mut r = rel(2);
+fn report_host_used_includes_kv_block_host_blocks() {
+    let mut r = core(2);
     let chain = ChainHash::new(7);
-    r.leg
+    r.kv_blocks
         .host_put(chain, crate::host::HostBlock::zeroed(BLOCK_BYTES))
         .expect("放一块进 host");
     let rep = r.report().expect("报告");
-    assert_eq!(rep.tiers.host_used, BLOCK_BYTES, "host 总账应含腿自报块");
-    assert_eq!(rep.host_resident_bytes, BLOCK_BYTES, "腿自报同源");
+    assert_eq!(rep.tiers.host_used, BLOCK_BYTES, "host 总账应含账房自报块");
+    assert_eq!(rep.host_resident_bytes, BLOCK_BYTES, "账房自报同源");
     assert!(
         rep.tiers.views.iter().any(|r| r.tier == Tier::Host
             && r.kind == AssetKind::KvBlock
@@ -58,7 +58,7 @@ fn report_host_used_includes_leg_host_blocks() {
 /// **B-0 门(store 侧)**:索引几何注册 + 登记入账(host/Index 行)+ 出账平衡。
 #[test]
 fn index_registers_into_the_ledger_and_balances() {
-    let mut r = rel(2);
+    let mut r = core(2);
     r.attach_index(2, 1, 2).expect("注册几何");
     assert_eq!(r.index_bytes(), 0);
     let b = ChainHash::new(42);

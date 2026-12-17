@@ -113,7 +113,7 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         }
         // ② 放开会话引用(只对双持块:decref 后 refs == 1 = 缓存独占)
         for (_, _, slot) in &sink {
-            if let Err(e) = self.memory.bank.decref(*slot) {
+            if let Err(e) = self.memory.bank.decref_slot(*slot) {
                 owl_shared::log_warn!("cov-probe", "下沉前 decref 槽 {slot} 失败:{e}(跳过该块)");
             }
         }
@@ -243,8 +243,8 @@ impl<D: DeviceClient> crate::running::Engine<D> {
             let hashes: Vec<ChainHash> = need.iter().map(|(_, h)| *h).collect();
             // **S6**:盘上的块先读回宿主(与 phases.rs 同一口)
             let t_host = std::time::Instant::now();
-            let rel = &mut self.memory.bank;
-            let _ = crate::mem::disk_runtime::ensure_host_resident(rel, &hashes).await?;
+            let bank = &mut self.memory.bank;
+            let _ = crate::mem::disk_runtime::ensure_host_resident(bank, &hashes).await?;
             rec_phase("select.rec.in_host", t_host);
             let t_plan = std::time::Instant::now();
             let (cs, slots, pieces, tbl) = {

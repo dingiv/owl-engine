@@ -73,6 +73,7 @@ pub struct MoeAuditSample {
 
 impl MoeAuditSample {
     /// 最小样本（只有 miss；无热度、无换页事件）—— 测试 / 非 paged 观测面用。
+    #[cfg(test)]
     pub fn miss_only(turn: u64, step: u64, layer: usize, miss: u32) -> Self {
         Self {
             turn,
@@ -405,6 +406,7 @@ impl MoeAudit {
     }
 
     /// 最近 `n` 条**有换入的**采样（粗粒度：哪几步在动）。
+    #[cfg(test)]
     pub fn recent_moves(&self, n: usize) -> Vec<&MoeAuditEvent> {
         self.ring
             .iter()
@@ -487,6 +489,7 @@ impl MoeAudit {
     }
 
     /// 每层累计换入次数（诊断面）。
+    #[cfg(test)]
     pub fn per_layer(&self) -> &[u64] {
         &self.per_layer_miss
     }
@@ -496,14 +499,6 @@ impl MoeAudit {
         &self.peak_miss
     }
 
-    /// 最近一次采样里某层的最热专家（`top_hot` 口径）。
-    pub fn last_hot(&self) -> &[(u32, u32)] {
-        // 保留旧出口：返回**最后一层**采样的 top（跨层口径见 `hottest`）。
-        self.ring
-            .back()
-            .map(|e| e.top_hot.as_slice())
-            .unwrap_or(&[])
-    }
 
     /// 累计入账的换页事件数。
     pub fn moves(&self) -> u64 {

@@ -209,7 +209,7 @@ python3 tools/fixture/snap_recall.py perf --sessions 3 --turns 8 --ctx-tokens 12
 ### 7.2 三处修复
 
 ```text
-① crates/store/src/rel/state.rs
+① crates/store/src/store_core/state.rs
    SnapDropPlan.forced + plan_drop_snap_forced()；commit_drop_snap 对 forced
    跳过 snap_drop_allowed / holder 子集复核（层一致性仍校验）。
    facade: Store::plan_drop_snap_forced()
@@ -306,7 +306,7 @@ crates/store/tests/store_scenarios.rs ← 计划面场景台账（S01–S12，�
 cargo test -p owl-store --lib                 304 passed
 cargo test -p owl-store --test store_e2e       19 passed
 cargo test -p owl-store --test store_scenarios 12 passed（S01–S12）
-cargo test -p owl-store --test snap_leg         5 passed
+cargo test -p owl-store --test snap_state         5 passed
 cargo clippy -p owl-store --all-targets         0 warning
 cargo test -p owl-engine --lib snap            13/13 全绿（见 §九的合并回归）
 ```

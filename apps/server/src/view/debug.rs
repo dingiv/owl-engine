@@ -347,7 +347,7 @@ pub fn vram_json(snap: &owl_engine::DiagSnapshot) -> Value {
         })
         .collect();
     // 互斥账本(2026-11-15 P0):所有桶逐 rank 闭合;`tiers.cells` 只留
-    // 事件账独占项,腿自报的 KvBlock/Snap 走 `tiers.views`(不可相加)。
+    // 事件账独占项,各账域自报的 KvBlock/Snap 走 `tiers.views`(不可相加)。
     let ledger_json = vram_ledger::json_from(&vram_ledger::build(snap));
     let tiers_json = vram_ledger::tiers_json(r);
     let pools: Vec<Value> = snap
@@ -639,13 +639,13 @@ pub fn vram_json(snap: &owl_engine::DiagSnapshot) -> Value {
                 "n_eff": snap.batch.n_eff,
             },
         },
-        // **事件账**(DeviceHandle 钩子的出借登记;第 3 刀)—— 与腿自报/块账房
+        // **事件账**(DeviceHandle 钩子的出借登记;第 3 刀)—— 与各账域自报/块账房
         // 互为**独立来源**:三者对不上就是 bug(不是"取其一"的问题)。
         "events": {
             "entries": r.events.entries,
             "bytes": r.events.bytes,
             "hook_fail": r.events.hook_fail,
-            // 片级换层跳过(口径不支持,不是失败;层账以腿自报为准)
+            // 片级换层跳过(口径不支持,不是失败;层账以各账域自报为准)
             "partial_moves": r.events.partial_moves,
             "rows": r.events.rows.iter().map(|e| json!({
                 "rank": e.rank,

@@ -13,36 +13,36 @@
 //!
 //! # 判据唯一(2026-10-19 收口;§30)
 //!
-//! 在本次收口之前,"谁该走"有三套规范:`hooks::plan`(只吃 KV 腿)、
-//! `Rel::plan_evict`(两腿合并,但**零调用点**)、`KvStore::ensure_for_len`(同步兜底)。
+//! 在本次收口之前,"谁该走"有三套规范:`hooks::plan`(只吃 KV 块账房)、
+//! `StoreCore::plan_evict`(两个账域合并,但**零调用点**)、`KvStore::ensure_for_len`(同步兜底)。
 //! 现在**唯一产地 = [`plan_capacity`]**,并且:
 //!
-//! - **两腿同堂但淘汰策略独立**:KV 链/叶候选走会话冷度 + 树形策略；GDN
+//! - **两个账域同堂但淘汰策略独立**:KV 链/叶候选走会话冷度 + 树形策略；GDN
 //!   快照候选走自己的 `Transient → History 均匀/稀疏 → Tail 旧边界先 → Fork`
 //!   策略，二者只在三层容量票上汇总，不共用出序算法；
-//! - **双目标**:`Need.slots`(KV 设备槽)与 `Need.snap_bytes`(状态腿设备字节)
+//! - **双目标**:`Need.slots`(KV 设备槽)与 `Need.snap_bytes`(状态快照域设备字节)
 //!   各自独立满足 —— KV 缺槽不能靠丢快照补,反之亦然;
 //! - **批次档位**:`Transient` 快照(生成段,逐出即丢、零代价)先于其它候选;
 //!   同档内才由策略对象排序(事实档 ≠ 策略)。
 //!
 //! 次序律(§12.3,唯一正确顺序):
 //! **① 先下沉**(宿主有位就搬,内容不丢)→ **② 再驱逐**(宿主满,真丢)→ **③ 仍不足 ⇒ 拒**
-//! (绝不动活跃面;抢占 = 另一个功能,S2b 的状态腿配合后再说)。
+//! (绝不动活跃面;抢占 = 另一个功能,S2b 的状态快照域配合后再说)。
 //!
 //! 两相之间状态可变 ⇒ `apply` **重验**:引用变了(`Busy`)只**跳过该条**,不是错误。
 
 use crate::error::StoreResult;
 use crate::id::{ChainHash, SnapKey};
-use crate::leg::BlockLeg;
-use crate::policy::{EvictCandidate, EvictPolicy, Leg};
+use crate::kv_block_store::KvBlockStore;
+use crate::policy::{EvictCandidate, EvictPolicy, ResourceDomain};
 use crate::state::{SnapDurability, StateStore};
 use crate::tier::Tier;
 
 /// 钩子需求(§12 需求侧的落点):**要几个设备槽/多少状态字节,为什么**。
 ///
-/// 两个字段是**两腿的独立目标**(§30.2):
+/// 两个字段是**两个账域的独立目标**(§30.2):
 /// - `slots` = KV 设备槽(32 token 页)要腾出的量;
-/// - `snap_bytes` = 状态腿(GDN 快照)要腾出的设备字节(0 = 不动快照);
+/// - `snap_bytes` = 状态快照域(GDN 快照)要腾出的设备字节(0 = 不动快照);
 /// - `host_kv_slots` = **KV 宿主前缀块数**(HostPressure;只出 `Sink::Disk` 票);
 /// - `host_snap_slots` = **快照宿主条数**(HostPressure;每张票 1 条)。
 ///
@@ -51,7 +51,7 @@ use crate::tier::Tier;
 /// 折成腾位目标 ⇒ 传"已扣过 free 的差额"会被再扣一次,腾位变 no-op)。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Need {
-    /// 需要的**空闲**设备槽数(KV 腿;单位 = 空闲槽,不是总量,也不是
+    /// 需要的**空闲**设备槽数(KV 块账房;单位 = 空闲槽,不是总量,也不是
     /// "要搬走的块数")。
     ///
     /// - `Admit`/`Grow`:本步要新占多少槽(缺口的**上界**);
@@ -60,7 +60,7 @@ pub struct Need {
     /// 两种读法单位一致(都是对"空闲槽"的期望),差别只在 `plan_capacity`
     /// 是否再减当前 `slots_free`;契约由 `grow_need_is_absolute_free_slots_not_deficit` 单测钉住。
     pub slots: usize,
-    /// 需要的**状态腿设备字节**(快照;0 = 不动状态腿)。
+    /// 需要的**状态快照域设备字节**(快照;0 = 不动状态快照域)。
     pub snap_bytes: usize,
     /// HostPressure:KV 宿主**从 root 起的前缀块数**。
     pub host_kv_slots: usize,
@@ -71,7 +71,7 @@ pub struct Need {
 }
 
 impl Need {
-    /// 构造(状态腿/宿主目标缺省 0 —— 绝大多数节点只动 KV 设备槽)。
+    /// 构造(状态快照域/宿主目标缺省 0 —— 绝大多数节点只动 KV 设备槽)。
     pub fn kv(slots: usize, why: NeedWhy) -> Self {
         Self {
             slots,
@@ -82,7 +82,7 @@ impl Need {
         }
     }
 
-    /// **宿主压力票**：KV 前缀 / 快照条数分腿给目标；只把宿主冷面挪去磁盘。
+    /// **宿主压力票**：KV 前缀 / 快照条数分域给目标；只把宿主冷面挪去磁盘。
     pub fn host(kv_slots: usize, snap_slots: usize) -> Self {
         Self {
             slots: 0,
@@ -93,7 +93,7 @@ impl Need {
         }
     }
 
-    /// 是否零需求(KV / 状态腿 / 两条宿主腿都不动)。
+    /// 是否零需求(KV / 状态快照域 / 两条宿主层都不动)。
     pub fn is_zero(&self) -> bool {
         self.slots == 0
             && self.snap_bytes == 0
@@ -132,17 +132,11 @@ pub enum Sink {
     Drop,
 }
 
-impl Sink {
-    /// 是否"内容不丢"(用户 2026-10-19 裁决:不急着丢)。
-    pub fn keeps_content(self) -> bool {
-        matches!(self, Sink::Host | Sink::Disk)
-    }
-}
 
-/// "谁该离开"的一条(**两腿同一种票**,§30.1)。
+/// "谁该离开"的一条(**两个账域同一种票**,§30.1)。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EvictOut {
-    /// KV 腿：Host 尾段下沉（`span` = 设备尾段块数）、Disk 根前缀、或 Drop 叶段。
+    /// KV 块账房：Host 尾段下沉（`span` = 设备尾段块数）、Disk 根前缀、或 Drop 叶段。
     Kv {
         /// 块身份(链级条目 = **链尾**)。
         chain: ChainHash,
@@ -156,7 +150,7 @@ pub enum EvictOut {
         ///   HostPressure 可只取前缀(盘上仍是 root 连续的可用前缀)。
         span: usize,
     },
-    /// 状态腿:快照(粒度 = 单张快照;`SnapKey` 是内容身份)。
+    /// 状态快照域:快照(粒度 = 单张快照;`SnapKey` 是内容身份)。
     Snap {
         /// 快照键。
         key: SnapKey,
@@ -173,7 +167,7 @@ impl EvictOut {
         }
     }
 
-    /// **KV 槽当量**(状态腿 = 0;两腿目标分开记账,不能互相折算)。
+    /// **KV 槽当量**(状态快照域 = 0;两个账域目标分开记账,不能互相折算)。
     pub fn kv_span(&self) -> usize {
         match self {
             EvictOut::Kv { span, .. } => *span,
@@ -181,12 +175,12 @@ impl EvictOut {
         }
     }
 
-    /// 状态腿票?(报告/打点口径)
+    /// 状态快照域票?(报告/打点口径)
     pub fn is_snap(&self) -> bool {
         matches!(self, EvictOut::Snap { .. })
     }
 
-    /// KV 票的链身份（状态腿 = `None`；逐票诊断用）。
+    /// KV 票的链身份（状态快照域 = `None`；逐票诊断用）。
     pub fn chain(&self) -> Option<ChainHash> {
         match self {
             EvictOut::Kv { chain, .. } => Some(*chain),
@@ -200,7 +194,7 @@ impl EvictOut {
 pub struct Verdict {
     /// 谁该离开(按序执行;`Busy` 的在 `apply` 里跳过)。
     pub out: Vec<EvictOut>,
-    /// 谁该进来(需物化的 **KV** 回灌清单;H4 用。状态腿回灌走 `snap_onload` 快路)。
+    /// 谁该进来(需物化的 **KV** 回灌清单;H4 用。状态快照域回灌走 `snap_onload` 快路)。
     pub in_: Vec<ChainHash>,
     /// 谁都不该动(**响亮拒**;含具体数字,§12.3 第③步)。
     pub deny: Option<String>,
@@ -234,22 +228,22 @@ pub struct Applied {
     pub skipped_busy: usize,
 }
 
-/// **各层可容纳量**(两腿 × 各层;§30.2)。
+/// **各层可容纳量**(两个账域 × 各层;§30.2)。
 ///
 /// ⚠️ **不实现 `Default`**（2026-11-13 API 收口）：全零 `Room` 会让
 /// `plan_capacity` 落到 `plan_gpu_only`（单池档）并静默 `Drop` —— 一个
 /// `..Default::default()` 就能把三层档降成单池。构造必须逐字段显式给。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Room {
-    /// 宿主层是否**配置为开启**（KV 腿或状态腿任一有预算；与“这一拍满没满”无关）。
+    /// 宿主层是否**配置为开启**（KV 块账房或状态快照域任一有预算；与“这一拍满没满”无关）。
     pub host_enabled: bool,
-    /// KV 腿宿主**还能装几个块**。
+    /// KV 块账房宿主**还能装几个块**。
     pub host_kv_slots: usize,
-    /// 状态腿宿主**还能装几张快照**。
+    /// 状态快照域宿主**还能装几张快照**。
     pub host_snap_slots: usize,
-    /// KV 腿磁盘**还能装几个块**(0 = 盘层关)。
+    /// KV 块账房磁盘**还能装几个块**(0 = 盘层关)。
     pub disk_kv_slots: usize,
-    /// 状态腿磁盘**还能装几张快照**(0 = 盘层关)。
+    /// 状态快照域磁盘**还能装几张快照**(0 = 盘层关)。
     pub disk_snap_slots: usize,
     /// 盘层是否**配置为开启**（与 `disk_*_slots = 0` 区分：满盘仍是三池档，
     /// 只是这一拍没有可写槽）。
@@ -274,7 +268,7 @@ fn host_tail_span(full: usize, remain: usize) -> usize {
 ///
 /// `evict_candidates` 只按**叶**过滤 protect；一张整枝 Drop 票可能跨过
 /// 被保护的复用前缀。计划器必须再用本函数把 span 截在保护块之前。
-fn protected_tail_span(kv: &BlockLeg, tail: ChainHash, protect: &[ChainHash]) -> usize {
+fn protected_tail_span(kv: &KvBlockStore, tail: ChainHash, protect: &[ChainHash]) -> usize {
     let mut n = 0usize;
     for h in kv.chain_blocks(tail).iter().rev() {
         if protect.contains(h) {
@@ -294,10 +288,10 @@ fn protected_tail_span(kv: &BlockLeg, tail: ChainHash, protect: &[ChainHash]) ->
 /// ```
 ///
 /// 层数由 `room.host_enabled` 与 `room.disk_enabled` 决定（宿主可能是
-/// 只有状态腿开、KV 腿关的档位）；**不是**由
+/// 只有状态快照域开、KV 块账房关的档位）；**不是**由
 /// “这一拍还有没有空槽”决定。满盘仍是三池档，只是这一拍没有 Disk 票。
 pub fn plan_capacity(
-    kv: &BlockLeg,
+    kv: &KvBlockStore,
     state: &StateStore,
     policy: &dyn EvictPolicy,
     need: Need,
@@ -311,7 +305,7 @@ pub fn plan_capacity(
 /// **唯一生产入口**。`active_sessions` 仅保留调用面兼容；不在淘汰层按
 /// 会话整包硬排除（见 `order_candidates_scoped`）。
 pub fn plan_capacity_scoped(
-    kv: &BlockLeg,
+    kv: &KvBlockStore,
     state: &StateStore,
     policy: &dyn EvictPolicy,
     need: Need,
@@ -384,7 +378,7 @@ fn sanitize_kv_tickets(v: &mut Verdict, budget: Option<usize>) {
 /// `Transient → History → Tail`。整枝塌缩的 `span` 与本拍缺口封顶，
 /// 避免过度承诺。
 pub fn plan_gpu_only(
-    kv: &BlockLeg,
+    kv: &KvBlockStore,
     state: &StateStore,
     policy: &dyn EvictPolicy,
     need: Need,
@@ -446,8 +440,8 @@ pub fn plan_gpu_only(
         if got_slots >= kv_goal && got_snap >= snap_goal {
             break;
         }
-        match c.leg {
-            Leg::Kv => {
+        match c.domain {
+            ResourceDomain::Kv => {
                 let Some(tail) = c.chain else { continue };
                 if got_slots >= kv_goal {
                     continue;
@@ -469,7 +463,7 @@ pub fn plan_gpu_only(
                 });
                 got_slots += span;
             }
-            Leg::State => {
+            ResourceDomain::State => {
                 let Some(key) = c.snap else { continue };
                 if got_snap >= snap_goal || !state.snap_drop_allowed(key) {
                     // A4：共享/Turn pin 不 Drop；单 Session 软 holder 允许无下一层时 Drop。
@@ -485,7 +479,7 @@ pub fn plan_gpu_only(
     }
     if got_slots < kv_goal || got_snap < snap_goal {
         v.deny = Some(format!(
-            "{} 判据：只有 GPU 池，KV 需求 {} 槽（自由 {}），状态腿需求 {} B；\
+            "{} 判据：只有 GPU 池，KV 需求 {} 槽（自由 {}），状态快照域需求 {} B；\
              可丢面凑出 {} 槽/{} B（短 {} 槽/{} B）",
             kv.label(),
             kv_goal,
@@ -501,9 +495,9 @@ pub fn plan_gpu_only(
 }
 
 /// **双池档：GPU + Host。** 设备缺口先 `GPU → Host`；宿主也装不下时才
-/// `Drop`。磁盘腿即使物理存在也不参与（`Room` 的盘槽被清零）。
+/// `Drop`。磁盘层即使物理存在也不参与（`Room` 的盘槽被清零）。
 pub fn plan_gpu_host(
-    kv: &BlockLeg,
+    kv: &KvBlockStore,
     state: &StateStore,
     policy: &dyn EvictPolicy,
     need: Need,
@@ -528,20 +522,20 @@ pub fn plan_gpu_host(
 ///
 /// # 判据(唯一产地)
 ///
-/// 1. **候选同表**:KV 链级下沉候选(§14.6)+ 状态腿快照候选 + (宿主满后)
+/// 1. **候选同表**:KV 链级下沉候选(§14.6)+ 状态快照域快照候选 + (宿主满后)
 ///    KV 叶级驱逐候选,全部转成 [`EvictCandidate`];
 /// 2. **策略出序**:`Transient` 快照先走(事实档),同档内 [`EvictPolicy::order`]
 ///    (含 LRFU/召回信号);
 /// 3. **先沉后逐**:轮一只出 `Sink::Host`(宿主有位且装得下);轮 1.5 把宿主
 ///    冷面溢写到 `Disk`;轮二对仍未满足的目标出 `Sink::Drop`(KV 按**叶**,
 ///    不动链头);
-/// 4. **双目标独立**:`slots`(KV 槽)与 `snap_bytes`(状态腿字节)分别判"够没够";
-/// 5. 仍不足 ⇒ `deny`(**响亮**,带两腿数字;不许动活跃面)。
+/// 4. **双目标独立**:`slots`(KV 槽)与 `snap_bytes`(状态快照域字节)分别判"够没够";
+/// 5. 仍不足 ⇒ `deny`(**响亮**,带两个账域数字;不许动活跃面)。
 ///
 /// `protect_chains` = 活跃 turn 的 KV 链 + 显式点名;`protect_snaps` = 点名保住的快照。
 /// 保护块带高权重（可 Host/Disk 降级）；Drop 由 `protected_tail_span` 截断。
 pub fn plan_gpu_host_disk(
-    kv: &BlockLeg,
+    kv: &KvBlockStore,
     state: &StateStore,
     policy: &dyn EvictPolicy,
     need: Need,
@@ -558,7 +552,7 @@ pub fn plan_gpu_host_disk(
         need.why,
         NeedWhy::Pressure | NeedWhy::Idle | NeedWhy::HostPressure
     );
-    // 非压力/空转:零缺口 ⇒ 不动任何人。状态腿/宿主目标只有压力/空转节点才给
+    // 非压力/空转:零缺口 ⇒ 不动任何人。状态快照域/宿主目标只有压力/空转节点才给
     // (`snap_bytes/host_*_slots > 0` 且非 force 属调用方错配 —— 仍按"要腾"处理,
     // 不静默忽略)。
     if !force
@@ -579,8 +573,8 @@ pub fn plan_gpu_host_disk(
         need.slots.saturating_sub(kv.slots_free())
     };
     let snap_goal = need.snap_bytes;
-    // HostPressure 只腾宿主:设备 leg 的两个目标归零,轮一不产生 GPU→Host 票。
-    // KV/快照分腿:两者的槽单位不同,不能合成一个 host_goal。
+    // HostPressure 只腾宿主:设备 kv_blocks 的两个目标归零,轮一不产生 GPU→Host 票。
+    // KV/快照分域:两者的槽单位不同,不能合成一个 host_goal。
     let host_disk_only = need.host_kv_slots > 0 || need.host_snap_slots > 0;
     let host_kv_goal = need.host_kv_slots;
     let host_snap_goal = need.host_snap_slots;
@@ -619,7 +613,7 @@ pub fn plan_gpu_host_disk(
         let want = (kv_goal - got_slots).max(1);
         for c in kv.chain_offload_candidates_soft(want) {
             cands.push(EvictCandidate {
-                leg: Leg::Kv,
+                domain: ResourceDomain::Kv,
                 tier: Tier::Gpu,
                 // 整链下沉腾出的设备字节(span 由 bytes/slot_bytes 还原)
                 bytes: c.dev_blocks * slot_bytes,
@@ -790,7 +784,7 @@ pub fn plan_gpu_host_disk(
         }
     }
 
-    // ── 轮零（状态腿）：宿主快照满且无盘 ⇒ 先淘汰更冷的宿主快照 ─────────
+    // ── 轮零（状态快照域）：宿主快照满且无盘 ⇒ 先淘汰更冷的宿主快照 ─────────
     //
     // 没有磁盘时，宿主快照满会让轮一完全不出 Host 票；轮二只从 GPU 快照
     // 里 Drop ⇒ 若宿主是更冷的 History、设备是 Tail，会先丢 Tail，违反
@@ -879,8 +873,8 @@ pub fn plan_gpu_host_disk(
         if got_slots >= kv_goal && got_snap >= snap_goal {
             break;
         }
-        match c.leg {
-            Leg::Kv => {
+        match c.domain {
+            ResourceDomain::Kv => {
                 let Some(tail) = c.chain else { continue };
                 if got_slots >= kv_goal {
                     continue;
@@ -904,7 +898,7 @@ pub fn plan_gpu_host_disk(
                 kv_host_room -= span;
                 got_slots += span;
             }
-            Leg::State => {
+            ResourceDomain::State => {
                 let Some(key) = c.snap else { continue };
                 if got_snap >= snap_goal || snap_host_room == 0 {
                     continue;
@@ -946,7 +940,7 @@ pub fn plan_gpu_host_disk(
                     continue;
                 }
                 cands15.push(EvictCandidate {
-                    leg: Leg::Kv,
+                    domain: ResourceDomain::Kv,
                     tier: Tier::Host,
                     // 用 span 编码"整链块数"(engine 按 `chain_blocks` 逐块搬)
                     bytes: span * slot_bytes,
@@ -981,8 +975,8 @@ pub fn plan_gpu_host_disk(
             if disk_kv == 0 && disk_snap == 0 {
                 break;
             }
-            match c.leg {
-                Leg::Kv => {
+            match c.domain {
+                ResourceDomain::Kv => {
                     let Some(tail) = c.chain else { continue };
                     let span = (c.bytes / slot_bytes).max(1);
                     if disk_kv == 0 || span > disk_kv {
@@ -1009,7 +1003,7 @@ pub fn plan_gpu_host_disk(
                     got_host_kv += take;
                     host_relief_host = true;
                 }
-                Leg::State => {
+                ResourceDomain::State => {
                     let Some(key) = c.snap else { continue };
                     if disk_snap == 0 {
                         continue;
@@ -1076,8 +1070,8 @@ pub fn plan_gpu_host_disk(
             if got_slots >= kv_goal && got_snap >= snap_goal {
                 break;
             }
-            match c.leg {
-                Leg::Kv => {
+            match c.domain {
+                ResourceDomain::Kv => {
                     let Some(tail) = c.chain else { continue };
                     if got_slots >= kv_goal {
                         continue;
@@ -1145,7 +1139,7 @@ pub fn plan_gpu_host_disk(
                     });
                     got_slots += span;
                 }
-                Leg::State => {
+                ResourceDomain::State => {
                     let Some(key) = c.snap else { continue };
                     if got_snap >= snap_goal || !state.snap_drop_allowed(key) {
                         // A4：共享/Turn pin 不 Drop；单 Session 软 holder 允许无下一层时 Drop。
@@ -1191,11 +1185,11 @@ pub fn plan_gpu_host_disk(
         || (!relief_has_next && (got_slots < kv_goal || got_snap < snap_goal))
     {
         let mut why = format!(
-            "{} 判据:KV 需求 {} 槽(自由 {}),状态腿需求 {} B,宿主需求 {} KV 块/{} 快照;\
+            "{} 判据:KV 需求 {} 槽(自由 {}),状态快照域需求 {} B,宿主需求 {} KV 块/{} 快照;\
              可搬面凑出 {} 槽/{} B/{} KV 宿主块/{} 宿主快照\
              (短 {} 槽/{} B/{} KV/{} 快照);\
              轮零余位 {} 槽/最小可沉链 {:?};轮二候选 {} 条(整枝 {}/逐块 {});\
-             宿主预算 KV {} B/{} 槽、状态腿 {} 张",
+             宿主预算 KV {} B/{} 槽、状态快照域 {} 张",
             kv.label(),
             kv_goal,
             kv.slots_free(),
@@ -1227,7 +1221,7 @@ pub fn plan_gpu_host_disk(
     Ok(v)
 }
 
-/// **同一会话组内只重排状态腿**（v4）：KV 候选位置不变，快照按
+/// **同一会话组内只重排状态快照域**（v4）：KV 候选位置不变，快照按
 /// `Transient → History → Tail`；History 保持 `policy.order` 的新鲜度序，
 /// Tail 按边界深度（最老先走）。目的 = host 下沉/溢盘时不要在 History
 /// 之前先搬 Tail。
@@ -1236,7 +1230,7 @@ fn order_state_in_session(group: &mut [EvictCandidate], state: &StateStore) {
     let idx: Vec<usize> = group
         .iter()
         .enumerate()
-        .filter(|(_, c)| c.leg == Leg::State)
+        .filter(|(_, c)| c.domain == ResourceDomain::State)
         .map(|(i, _)| i)
         .collect();
     if idx.len() < 2 {
@@ -1263,19 +1257,6 @@ fn order_state_in_session(group: &mut [EvictCandidate], state: &StateStore) {
     }
 }
 
-/// **按策略出序**(§30.1):事实档先分组,档内才交给策略对象。
-///
-/// 档 0 = 生成段快照(`Transient`:逐出即丢、零代价,先清理);
-/// 档 1 = 其余(KV 链/叶 + `Durable` 快照)—— 同档内由 [`EvictPolicy::order`]
-/// 决定(LRU / LRFU / 召回信号),这正是"策略是对象,不是分支"的落点。
-pub(crate) fn order_candidates(
-    policy: &dyn EvictPolicy,
-    cands: Vec<EvictCandidate>,
-    state: &StateStore,
-) -> StoreResult<Vec<EvictCandidate>> {
-    order_candidates_scoped(policy, cands, state, &[])
-}
-
 /// **KV 淘汰出序**：顺序只按候选的会话归属（冷热/保护权重）与策略算。
 ///
 /// `active_sessions` 仅是调用方会话事实，**不得作为整会话硬排除**：
@@ -1294,7 +1275,7 @@ pub(crate) fn order_candidates_scoped(
     let mut first: Vec<EvictCandidate> = Vec::new();
     let mut rest: Vec<EvictCandidate> = Vec::new();
     for c in cands {
-        let transient = c.leg == Leg::State
+        let transient = c.domain == ResourceDomain::State
             && c.snap
                 .map(|k| state.snap_durability(k) == Some(SnapDurability::Transient))
                 .unwrap_or(false);
@@ -1513,8 +1494,8 @@ pub(crate) fn order_snap_victims_scoped(
     Ok(out)
 }
 
-/// **混合腿候选**：KV 与快照各自用本腿淘汰策略出序，再拼成同一批票。
-/// 两腿目标（`Need.slots` / `Need.snap_bytes`）互相独立，不能把快照候选
+/// **混合域候选**：KV 与快照各自用本账域淘汰策略出序，再拼成同一批票。
+/// 两个账域目标（`Need.slots` / `Need.snap_bytes`）互相独立，不能把快照候选
 /// 交给 KV 的会话/树策略排序；`active_sessions` 参数不参与整包过滤。
 fn order_evict_candidates(
     policy: &dyn EvictPolicy,
@@ -1524,7 +1505,7 @@ fn order_evict_candidates(
 ) -> StoreResult<Vec<EvictCandidate>> {
     let (kv, snaps): (Vec<_>, Vec<_>) = cands
         .into_iter()
-        .partition(|c| c.leg == Leg::Kv);
+        .partition(|c| c.domain == ResourceDomain::Kv);
     let mut out = order_candidates_scoped(policy, kv, state, active_sessions)?;
     out.extend(order_snap_victims_scoped(
         policy,
@@ -1536,7 +1517,7 @@ fn order_evict_candidates(
 }
 
 // **自证(§30.4)**:判据唯一由本文件的 `plan_capacity` 承担 ——
-// `Rel::plan_need` 是唯一生产入口,`Rel::plan_evict`/旧 `hooks::plan` 已删除;
+// `StoreCore::plan_need` 是唯一生产入口,`StoreCore::plan_evict`/旧 `hooks::plan` 已删除;
 // `KvStore::ensure_for_len` 已改为**纯分配**(Phase 2,2026-10-25),
 // 不再逐缓存；`ops.ensure_evicted` 是回归门（应恒 0）。
 
@@ -1548,7 +1529,7 @@ mod tests {
 
     fn cand(session: u64, depth: usize, last_use: u64, chain: u64) -> EvictCandidate {
         EvictCandidate {
-            leg: Leg::Kv,
+            domain: ResourceDomain::Kv,
             tier: Tier::Gpu,
             bytes: 1,
             last_use,
@@ -1645,7 +1626,7 @@ mod tests {
             cand(1, 3, 5, 2),    // 很浅,但最冷(旧分叉)
             cand(1, 50, 200, 3), // 更深更新
         ];
-        let order = order_candidates(policy.as_ref(), cands, &state).expect("出序");
+        let order = order_candidates_scoped(policy.as_ref(), cands, &state, &[]).expect("出序");
         assert_eq!(
             order[0].chain,
             Some(ChainHash::new(2)),
@@ -1668,7 +1649,7 @@ mod tests {
             cand(7, 90, 1000, 2), // 同会话刚用过的活尾巴
             cand(9, 3, 500, 3),   // 真正更冷的会话
         ];
-        let order = order_candidates(policy.as_ref(), cands, &state).expect("出序");
+        let order = order_candidates_scoped(policy.as_ref(), cands, &state, &[]).expect("出序");
         assert_eq!(order[0].session, 9, "应按会话最近使用排，而不是最老前缀");
         assert_eq!(order[0].chain, Some(ChainHash::new(3)));
     }
@@ -1689,7 +1670,7 @@ mod tests {
         let mut hot = cand(7, 1, 5, 1);
         hot.protect_weight = crate::policy::PROTECT_WEIGHT;
         let cold = cand(7, 2, 10, 2);
-        let order = order_candidates(policy.as_ref(), vec![hot, cold], &state).expect("出序");
+        let order = order_candidates_scoped(policy.as_ref(), vec![hot, cold], &state, &[]).expect("出序");
         assert_eq!(order[0].chain, Some(ChainHash::new(2)), "普通缓存先走");
         assert_eq!(order[1].chain, Some(ChainHash::new(1)), "保护块排最后");
     }
@@ -1703,7 +1684,7 @@ mod tests {
         protected.protect_weight = crate::policy::PROTECT_WEIGHT;
         let normal = cand(9, 1, 10, 2);
         let order =
-            order_candidates(policy.as_ref(), vec![protected, normal], &state).expect("出序");
+            order_candidates_scoped(policy.as_ref(), vec![protected, normal], &state, &[]).expect("出序");
         assert_eq!(order[0].session, 9, "普通会话先走");
         assert_eq!(order[1].session, 7, "受保护会话排后");
     }
@@ -1718,7 +1699,7 @@ mod tests {
             cand(9, 2, 10, 2),   // 冷会话
             cand(7, 80, 950, 3),
         ];
-        let order = order_candidates(policy.as_ref(), cands, &state).expect("出序");
+        let order = order_candidates_scoped(policy.as_ref(), cands, &state, &[]).expect("出序");
         assert_eq!(order[0].chain, Some(ChainHash::new(2)), "冷会话先走");
     }
 
@@ -1728,10 +1709,10 @@ mod tests {
         let state = StateStore::new(1, 1);
         let policy = EvictPolicyKind::Lru.build();
         let mut hot = cand(7, 1, 900, 1);
-        hot.leg = Leg::State;
+        hot.domain = ResourceDomain::State;
         hot.snap = Some(SnapKey::at_boundary(ChainHash::new(11)));
         let mut cold = cand(9, 1, 10, 2);
-        cold.leg = Leg::State;
+        cold.domain = ResourceDomain::State;
         cold.snap = Some(SnapKey::at_boundary(ChainHash::new(12)));
         let order = order_snap_victims(policy.as_ref(), vec![hot, cold], &state).expect("出序");
         assert_eq!(
@@ -1741,7 +1722,7 @@ mod tests {
         );
     }
 
-    /// 混合腿出序：同一会话内 **History 先于更冷的 Tail** ——
+    /// 混合域出序：同一会话内 **History 先于更冷的 Tail** ——
     /// host 下沉/溢盘不能在 History 之前先搬 Tail。
     #[test]
     fn history_snapshot_goes_before_colder_tail() {
@@ -1769,7 +1750,7 @@ mod tests {
         );
         let cands = state.evict_candidates(&[]);
         let policy = EvictPolicyKind::Lru.build();
-        let order = order_candidates(policy.as_ref(), cands, &state).expect("出序");
+        let order = order_candidates_scoped(policy.as_ref(), cands, &state, &[]).expect("出序");
         assert_eq!(order[0].snap, Some(history), "History 先于更冷的 Tail");
         assert_eq!(order[1].snap, Some(tail));
 
@@ -1913,13 +1894,13 @@ mod tests {
         let state = StateStore::new(1, 1);
         let policy = EvictPolicyKind::Lru.build();
         let mut hot_old = cand(7, 1, 10, 1);
-        hot_old.leg = Leg::State;
+        hot_old.domain = ResourceDomain::State;
         hot_old.snap = Some(SnapKey::at_boundary(ChainHash::new(0x11)));
         let mut hot_new = cand(7, 90, 1000, 2);
-        hot_new.leg = Leg::State;
+        hot_new.domain = ResourceDomain::State;
         hot_new.snap = Some(SnapKey::at_boundary(ChainHash::new(0x12)));
         let mut cold = cand(9, 20, 500, 3);
-        cold.leg = Leg::State;
+        cold.domain = ResourceDomain::State;
         cold.snap = Some(SnapKey::at_boundary(ChainHash::new(0x13)));
         let order = order_snap_victims_scoped(
             policy.as_ref(),

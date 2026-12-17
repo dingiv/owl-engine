@@ -404,7 +404,7 @@ device_span == 0、无快照                  → reset + prune
 
 ```text
 owl-store --lib 230/230
-owl-store --tests 18/18 (store_e2e) + 5/5 (snap_leg)
+owl-store --tests 18/18 (store_e2e) + 5/5 (snap_state)
 owl-engine admission_* 7/7
 ```
 

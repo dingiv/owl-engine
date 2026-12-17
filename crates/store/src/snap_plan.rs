@@ -22,7 +22,7 @@
 
 use crate::state::SnapRole;
 
-/// 布局规划配置（来自 `[store.gdn]`；boot 注入 `Rel`，这里只是纯数据）。
+/// 布局规划配置（来自 `[store.gdn]`；boot 注入 `StoreCore`，这里只是纯数据）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SnapPlanCfg {
     /// 基础间距（页；0 = 关密度，只保留候选点与锚点）。
@@ -324,16 +324,6 @@ fn grid_points(step_pages: usize, page: usize, tail_at: usize) -> Vec<usize> {
         at = at.saturating_add(step);
     }
     out
-}
-
-fn union_count(a: &[usize], b: &[usize], c: &[usize]) -> usize {
-    let mut all: Vec<usize> = Vec::with_capacity(a.len() + b.len() + c.len());
-    all.extend_from_slice(a);
-    all.extend_from_slice(b);
-    all.extend_from_slice(c);
-    all.sort_unstable();
-    all.dedup();
-    all.len()
 }
 
 #[cfg(test)]

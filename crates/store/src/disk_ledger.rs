@@ -126,43 +126,43 @@ pub trait DiskLedger {
 
 impl DiskLedger for Store {
     fn disk_enabled(&self) -> bool {
-        Store::disk_enabled(self)
+        self.core.disk.disk_enabled()
     }
     fn snap_disk_enabled(&self) -> bool {
-        Store::snap_disk_enabled(self)
+        self.core.snap_disk_enabled()
     }
     fn disk_live_paths(&self) -> HashSet<PathBuf> {
-        Store::disk_live_paths(self)
+        self.core.disk.disk_live_paths()
     }
     fn snap_disk_live_paths(&self) -> HashSet<PathBuf> {
-        Store::snap_disk_live_paths(self)
+        self.core.disk.snap_disk_live_paths()
     }
     fn kv_disk_contains(&self, key: ChainHash) -> bool {
-        Store::kv_disk_contains(self, key)
+        self.core.disk.kv_disk_contains(key)
     }
     fn kv_disk_block_bytes(&self) -> Option<usize> {
-        Store::kv_disk_block_bytes(self)
+        self.core.disk.kv_disk_block_bytes()
     }
     fn kv_disk_budget_bytes(&self) -> usize {
-        Store::kv_disk_budget_bytes(self)
+        self.core.disk.kv_disk_budget_bytes()
     }
     fn disk_used_bytes(&self) -> usize {
-        Store::disk_used_bytes(self)
+        self.core.disk.disk_used_bytes()
     }
     fn kv_disk_root(&self) -> Option<&Path> {
-        Store::kv_disk_root(self)
+        self.core.disk.kv_disk_root()
     }
     fn kv_disk_plan_spill(&self, key: ChainHash) -> StoreResult<SpillPlanOf<ChainHash>> {
-        Store::kv_disk_plan_spill(self, key)
+        self.core.disk.kv_disk_plan_spill(key)
     }
     fn kv_disk_commit_spill(&mut self, plan: &SpillPlanOf<ChainHash>) -> StoreResult<()> {
-        Store::kv_disk_commit_spill(self, plan)
+        self.core.kv_disk_commit_spill(plan)
     }
     fn kv_disk_plan_fill(&self, key: ChainHash) -> StoreResult<FillPlanOf<ChainHash>> {
-        Store::kv_disk_plan_fill(self, key)
+        self.core.disk.kv_disk_plan_fill(key)
     }
     fn kv_disk_commit_fill(&mut self, key: ChainHash) -> StoreResult<()> {
-        Store::kv_disk_commit_fill(self, key)
+        self.core.kv_disk_commit_fill(key)
     }
     fn kv_disk_plan_evict_sessions(
         &self,
@@ -170,41 +170,41 @@ impl DiskLedger for Store {
         protect: &[ChainHash],
         active_sessions: &[u64],
     ) -> DiskEvictPlanOf<ChainHash> {
-        Store::kv_disk_plan_evict_sessions(self, need_bytes, protect, active_sessions)
+        self.core.kv_disk_plan_evict_sessions(need_bytes, protect, active_sessions)
     }
     fn kv_disk_commit_evict(&mut self, keys: &[ChainHash]) -> usize {
-        Store::kv_disk_commit_evict(self, keys)
+        self.core.kv_disk_commit_evict(keys)
     }
     fn kv_disk_touch(&mut self, key: ChainHash) -> StoreResult<()> {
-        Store::kv_disk_touch(self, key)
+        self.core.disk.kv_disk_touch(key)
     }
 
     fn snap_disk_contains(&self, key: SnapKey) -> bool {
-        Store::snap_disk_contains(self, key)
+        self.core.disk.snap_disk_contains(key)
     }
     fn snap_disk_block_bytes(&self) -> Option<usize> {
-        Store::snap_disk_block_bytes(self)
+        self.core.snap_disk_block_bytes()
     }
     fn snap_disk_budget_bytes(&self) -> usize {
-        Store::snap_disk_budget_bytes(self)
+        self.core.disk.snap_disk_budget_bytes()
     }
     fn snap_disk_used_bytes(&self) -> usize {
-        Store::snap_disk_used_bytes(self)
+        self.core.disk.snap_disk_used_bytes()
     }
     fn snap_disk_root(&self) -> Option<&Path> {
-        Store::snap_disk_root(self)
+        self.core.disk.snap_disk_root()
     }
     fn snap_disk_plan_spill(&self, key: SnapKey) -> StoreResult<SpillPlanOf<SnapKey>> {
-        Store::snap_disk_plan_spill(self, key)
+        self.core.snap_disk_plan_spill(key)
     }
     fn snap_disk_commit_spill(&mut self, plan: &SpillPlanOf<SnapKey>) -> StoreResult<()> {
-        Store::snap_disk_commit_spill(self, plan)
+        self.core.disk.snap_disk_commit_spill(plan)
     }
     fn snap_disk_plan_fill(&self, key: SnapKey) -> StoreResult<FillPlanOf<SnapKey>> {
-        Store::snap_disk_plan_fill(self, key)
+        self.core.disk.snap_disk_plan_fill(key)
     }
     fn snap_disk_commit_fill(&mut self, key: SnapKey) -> StoreResult<()> {
-        Store::snap_disk_commit_fill(self, key)
+        self.core.disk.snap_disk_commit_fill(key)
     }
     fn snap_disk_plan_evict_sessions(
         &self,
@@ -212,7 +212,7 @@ impl DiskLedger for Store {
         protect: &[SnapKey],
         active_sessions: &[u64],
     ) -> StoreResult<DiskEvictPlanOf<SnapKey>> {
-        Store::snap_disk_plan_evict_sessions(self, need_bytes, protect, active_sessions)
+        self.core.snap_disk_plan_evict_sessions(need_bytes, protect, active_sessions)
     }
     fn snap_disk_plan_evict_excluding_sessions(
         &self,
@@ -220,48 +220,48 @@ impl DiskLedger for Store {
         protect: &[SnapKey],
         exclude_sessions: &[u64],
     ) -> DiskEvictPlanOf<SnapKey> {
-        Store::snap_disk_plan_evict_excluding_sessions(self, need_bytes, protect, exclude_sessions)
+        self.core.snap_disk_plan_evict_excluding_sessions(need_bytes, protect, exclude_sessions)
     }
     fn snap_disk_commit_evict(&mut self, keys: &[SnapKey]) -> StoreResult<usize> {
-        Store::snap_disk_commit_evict(self, keys)
+        self.core.snap_disk_commit_evict(keys)
     }
     fn snap_disk_touch(&mut self, key: SnapKey) -> StoreResult<()> {
-        Store::snap_disk_touch(self, key)
+        self.core.disk.snap_disk_touch(key)
     }
 
     fn host_contains(&self, key: ChainHash) -> bool {
-        Store::host_contains(self, key)
+        self.core.kv_blocks.host_contains(key)
     }
     fn host_block(&self, key: ChainHash) -> Option<&HostBlock> {
-        Store::host_block(self, key)
+        self.core.kv_blocks.host_block(key)
     }
     fn host_take(&mut self, key: ChainHash) -> StoreResult<HostBlock> {
-        Store::host_take(self, key)
+        self.core.kv_blocks.host_take(key)
     }
     fn host_put(&mut self, key: ChainHash, buf: HostBlock) -> StoreResult<()> {
-        Store::host_put(self, key, buf)
+        self.core.kv_blocks.host_put(key, buf)
     }
     fn host_stage_reserve(&mut self, slots: usize, protect: &[ChainHash]) -> StoreResult<usize> {
-        Store::host_stage_reserve(self, slots, protect)
+        self.core.host_stage_reserve(slots, protect)
     }
     fn host_fill(&mut self, key: ChainHash, buf: HostBlock) -> StoreResult<()> {
-        Store::host_fill(self, key, buf)
+        self.core.host_fill(key, buf)
     }
     fn host_relief_blocks(&self) -> u64 {
-        Store::host_relief_blocks(self)
+        self.core.kv_blocks.host_relief_blocks()
     }
 
     fn snap_host_contains(&self, key: SnapKey) -> bool {
-        Store::snap_host_contains(self, key)
+        self.core.snapshot.host.contains(key)
     }
     fn snap_host_take(&mut self, key: SnapKey) -> StoreResult<HostBlock> {
-        Store::snap_host_take(self, key)
+        self.core.snapshot.host.take(key)
     }
     fn snap_host_put(&mut self, key: SnapKey, buf: HostBlock) -> StoreResult<()> {
-        Store::snap_host_put(self, key, buf)
+        self.core.snap_host_put(key, buf)
     }
     fn set_snap_tier(&mut self, key: SnapKey, tier: Tier) -> StoreResult<()> {
-        Store::set_snap_tier(self, key, tier)
+        self.core.snapshot.state.set_tier(key, tier)
     }
 
     fn tail_hash_tagged(
@@ -270,6 +270,6 @@ impl DiskLedger for Store {
         full_blocks: usize,
         tags: &[crate::BlockTag],
     ) -> Option<ChainHash> {
-        Store::tail_hash_tagged(self, tokens, full_blocks, tags)
+        self.core.kv_blocks.tail_hash_tagged(tokens, full_blocks, tags)
     }
 }

@@ -222,121 +222,12 @@ impl<D: DeviceClient> Engine<D> {
                 }
             }
         }
-        // 历史命中量**不直接当驻留量**；下面的 store_cached 才是准入依据。
-        let cached_hit = 0usize;
-        // 会话账只是“历史提示”；真正的可复用面由 store 的内容树/层账回答。
-        // 表在 turn 末已释放，但 store 仍可能命中 host/disk；
-        // 用空表把命中面归零，会让 admission 按全量 ctx 腾位，反而把刚释放
-        // 的缓存整链下沉到 host，下一拍再整链 swap-in（TTFT 异常）。
+        // **前缀复用估值唯一产地 = store**（`plan_request_prefix`）：
+        // engine 只提交 prompt/位置/图像/删除/会话忙闲事实；内容树命中、
+        // 删除轮下界、会话自身链下界、设备驻留量与准入预算口径全在 store。
         let page = self.device.page1();
-        // **只信本会话的 token 账**：store 的内容树是跨会话的，直接拿
-        // `match_prefix` 当 admission 的 cached_hit 会把别的会话（或
-        // leave-gap 的另一套位置）算成本轮已驻留，导致少腾槽/复用错链。
-        // 先取本会话 tokens 与本轮 prompt 的公共前缀，再用 store 命中面封顶。
-        let session_prefix = session
-            .and_then(|id| self.memory.session_opt(id))
-            .map(|s| {
-                s.tokens
-                    .iter()
-                    .zip(prompt_ids.iter())
-                    .take_while(|(a, b)| a == b)
-                    .count()
-            })
-            .unwrap_or(0);
-        let store_cached = if self.boot.cfg.knobs.prefix_cache
-            && self.device.paged()
-            && deletion.is_none()
-            && !positions_gap
-            && session_prefix > 0
-        {
-            let tags =
-                crate::img_evict::block_tags_pos(prompt_ids.len(), page, &img_spans, &positions);
-            let (hit, recall) = self.memory.match_prefix_tagged(&prompt_ids, &tags)?;
-            let (m, _dev) = self
-                .memory
-                .bank
-                .reuse_face(&hit, &recall, prompt_ids.len(), page);
-            m.saturating_mul(page)
-                .min(session_prefix)
-                .min(prompt_ids.len())
-        } else {
-            0
-        };
-        // **删除轮的复用面下界**（2026-11-15 真机定谳）：
-        //
-        // leave-gap 的复用决策在 `schedule` 之后才落地；submit 侧的守卫
-        // （`s.guard(&prompt_ids)`）对“旧 padded 序列 + 新 gapped 序列”必然
-        // 失配，`store_cached` 也因 `deletion.is_some()/positions_gap` 被跳过
-        // ⇒ `cached_hit=0` ⇒ **admission 按全量 ctx 预留**。真机签名（30k
-        // 会话、每轮删一张旧截图）：正常轮 1036 页，删图轮 **1952 页 / 复用 0**
-        // （多留 ~1GB），资源充足时也会逼出无谓的腾位/下沉。
-        //
-        // 这里只取**第一段删除之前**的旧前缀（删除检测已保证逐 token 相同），
-        // 用它在内容树里的**设备驻留块数**作下界：真正的复用面（含后缀页 +
-        // 快照恢复）只会 ≥ 它，所以 admission 不会少留；日志/usage 也不再
-        // 把删图轮报成 0。
-        let deletion_cached = match deletion.as_ref() {
-            Some(plan) => match plan.first() {
-                Some(first) => {
-                    let a = first.a;
-                    if a == 0 || !a.is_multiple_of(page) {
-                        0
-                    } else {
-                        let old_len = session
-                            .and_then(|id| self.memory.session_opt(id))
-                            .map(|s| s.tokens.len())
-                            .unwrap_or(0);
-                        let prefix_tags = session
-                            .and_then(|id| self.memory.session_opt(id))
-                            .filter(|s| {
-                                a <= s.tokens.len()
-                                    && a <= prompt_ids.len()
-                                    && s.tokens[..a] == prompt_ids[..a]
-                            })
-                            .map(|s| {
-                                (
-                                    s.tokens[..a].to_vec(),
-                                    crate::img_evict::block_tags_pos(
-                                        a,
-                                        page,
-                                        &s.img_spans,
-                                        &s.positions,
-                                    ),
-                                )
-                            });
-                        match prefix_tags {
-                            Some((prefix, tags)) => {
-                                let (hit, _) = self.memory.match_prefix_tagged(&prefix, &tags)?;
-                                let resident = hit
-                                    .slots
-                                    .iter()
-                                    .take(hit.matched_blocks)
-                                    .filter(|slot| slot.is_some())
-                                    .count();
-                                // 删除点之前的驻留下界 + 删除点之后的幸存段估算。
-                                // 后者是 leave-gap 真正可复用的主体；只报前半段会让
-                                // admission 把 30k+ 的幸存前缀当成“新增”并逐到 host。
-                                let deleted = plan
-                                    .ranges
-                                    .iter()
-                                    .map(|r| r.b.saturating_sub(r.a))
-                                    .sum::<usize>();
-                                let surviving =
-                                    old_len.saturating_sub(deleted).min(prompt_ids.len());
-                                resident.saturating_mul(page).min(a).max(surviving)
-                            }
-                            None => 0,
-                        }
-                    }
-                }
-                None => 0,
-            },
-            None => 0,
-        };
         // **同会话串行排队期（P4）**：本会话已有活跃/排队 turn ⇒ 会话仍在写，
         // 此刻的账（tokens / 内容树）是"未来态"——命中估计不可作预算依据。
-        // 记 0（保守 = 按全量预留）；真正的命中量在起跑定相后由 `CachedTokens`
-        // 帧校正（AGT-12），正确性不依赖这个估值。
         let session_busy = session.is_some_and(|id| {
             self.ingress
                 .active_slice()
@@ -344,75 +235,31 @@ impl<D: DeviceClient> Engine<D> {
                 .any(|a| a.session_id == id)
                 || self.ingress.queued_has_session(id)
         });
-        // **删除/位置洞轮的会话自身驻留下界**（2026-11-30）：
-        // `store_cached` 在 `deletion.is_some() || positions_gap` 时被跳过，
-        // 而 `deletion_cached` 只覆盖“识别到删除”的形态。GUI agent 的
-        // 2/3 图滑窗如果检测没命中，admission 会按全量 ctx 预留，随后把
-        // **唯一 idle 会话**当 LRU 腾位对象 —— 正好丢掉待复用的前缀。
-        // 这里从会话自己的 `block_hashes + carrier` 取一段连续驻留下界；
-        // 它不替代真正的 leave-gap 判定，只保证 admission 不低报。
-        let session_local_cached = if !session_busy
-            && self.boot.cfg.knobs.prefix_cache
-            && self.device.paged()
-            && session_prefix > 0
-            && (positions_gap || deletion.is_some())
-        {
-            match session {
-                Some(sid) => {
-                    let tags = crate::img_evict::block_tags_pos(
-                        prompt_ids.len(),
-                        page,
-                        &img_spans,
-                        &positions,
-                    );
-                    let session_tags = self
-                        .memory
-                        .session_opt(sid)
-                        .map(|s| {
-                            crate::img_evict::block_tags_pos(
-                                s.tokens.len(),
-                                page,
-                                &s.img_spans,
-                                &s.positions,
-                            )
-                        })
-                        .unwrap_or_default();
-                    let local = self.memory.bank.session_prefix_hit(
-                        sid,
-                        &prompt_ids,
-                        &tags,
-                        &session_tags,
-                        &positions,
-                        positions_gap,
-                        page,
-                        0,
-                    )?;
-                    // 命中块还要过 `reuse_face` 的“边界有快照”裁剪；
-                    // 只报 matched_blocks 会把“无恢复点”的轮次高估。
-                    let (m, _dev) = self.memory.bank.reuse_face(
-                        &local.hit,
-                        &local.recall,
-                        prompt_ids.len(),
-                        page,
-                    );
-                    m.saturating_mul(page).min(session_prefix)
-                }
-                None => 0,
-            }
-        } else {
-            0
-        };
-        let cached_hit = if session_busy {
-            // 保守初值：准入前 `sched::refresh_queued_cached_hit` 会按共享
-            // 前缀树重算（在飞 prefill 已发布时，同前缀请求不再按全量预留）。
-            0
-        } else {
-            cached_hit
-                .max(store_cached)
-                .max(deletion_cached)
-                .max(session_local_cached)
-                .min(prompt_ids.len())
-        };
+        let deletion_fact = deletion.as_ref().map(|plan| owl_store::RequestDeletionFact {
+            first_a: plan.first().map(|f| f.a),
+            total_tokens: plan
+                .ranges
+                .iter()
+                .map(|r| r.b.saturating_sub(r.a))
+                .sum(),
+        });
+        let prefix_plan = self
+            .memory
+            .bank
+            .plan_request_prefix(&owl_store::RequestPrefixFacts {
+                page,
+                prefix_cache: self.boot.cfg.knobs.prefix_cache,
+                session,
+                prompt_ids: &prompt_ids,
+                img_spans: &img_spans,
+                positions: &positions,
+                positions_gap,
+                deletion: deletion_fact,
+                session_busy,
+            })?;
+        let session_prefix = prefix_plan.session_prefix;
+        let cached_hit = prefix_plan.cached;
+        let resident_cached = prefix_plan.resident_cached;
         // 预算(会话感知):base = max(prompt, cached,命中增量段时前缀仍占槽)
         // 不足 ⇒ **先收缩生成长度**(不是直接拒):agent 客户端(pi)每轮重发
         // 系统提示 + 工具 schema + 历史,工作区 `AGENTS.md`+skills 一注入
@@ -513,32 +360,24 @@ impl<D: DeviceClient> Engine<D> {
             None
         };
         let (active_facts, queued_facts) = self.ingress.protect_turn_facts_for_store();
-        let protected: Vec<owl_store::SnapKey> = self
-            .memory
-            .bank
-            .protected_snaps_for_drop(&active_facts, &queued_facts, session_id)
-            .into_iter()
-            .collect();
         // **树形布局（账本唯一产地）**：分叉/密度/降级/锚点缺口/旧键沿用/
-        // 键回填/reclassify/布局外旧键出票全部在 store。
-        let layout = self
-            .memory
-            .bank
-            .plan_turn_snap_layout(
-                session_id,
-                &owl_store::TurnSnapLayoutInput {
-                    page,
-                    tail_at: prompt_end,
-                    matched: matched_at,
-                    candidates: &candidates,
-                    working: None,
-                    old_tail: carry_tail,
-                    reuse_anchor: None,
-                    protected: &protected,
-                    offset_carry: snap_reconcile && session_prefix > 0,
-                    carry_until: session_prefix,
-                },
-            )?;
+        // 键回填/reclassify/保护面/布局外旧键出票全部在 store。
+        let layout = self.memory.bank.plan_turn_snap_layout(
+            session_id,
+            &owl_store::TurnSnapLayoutInput {
+                page,
+                tail_at: prompt_end,
+                matched: matched_at,
+                candidates: &candidates,
+                working: None,
+                old_tail: carry_tail,
+                reuse_anchor: None,
+                active: &active_facts,
+                queued: &queued_facts,
+                offset_carry: snap_reconcile && session_prefix > 0,
+                carry_until: session_prefix,
+            },
+        )?;
         if layout.degraded {
             owl_shared::metrics::with_metrics_store(|m| {
                 m.counter_add("store.snap.density_degraded", 1, file!(), line!());
@@ -569,7 +408,12 @@ impl<D: DeviceClient> Engine<D> {
         }
         if layout.reclassified > 0 || layout.reclass_miss > 0 || evicted > 0 {
             owl_shared::metrics::with_metrics_store(|m| {
-                m.counter_add("snap.reclassify", layout.reclassified as u64, file!(), line!());
+                m.counter_add(
+                    "snap.reclassify",
+                    layout.reclassified as u64,
+                    file!(),
+                    line!(),
+                );
                 m.counter_add(
                     "snap.reclassify.miss",
                     layout.reclass_miss as u64,
@@ -602,6 +446,7 @@ impl<D: DeviceClient> Engine<D> {
             deletion,
             opts,
             cached: cached_hit,
+            resident_cached,
             submitted_ms: now_ms(),
         });
 
@@ -619,51 +464,6 @@ impl<D: DeviceClient> Engine<D> {
         }
         let page = self.device.page1();
         let busy = self.ingress.busy_session_ids();
-        let hit = self.memory.bank.match_session_prefix(prompt, page, &busy);
-        if hit.is_none() {
-            owl_shared::log_debug!(
-                "session",
-                "内容身份无命中: prompt={} tok / 空闲会话 {} 个（逐条否决见上）",
-                prompt.len(),
-                self.memory
-                    .bank
-                    .session_assets()
-                    .iter()
-                    .filter(|s| !busy.contains(&s.id))
-                    .count()
-            );
-        }
-        if let Some((id, matched)) = hit {
-            // **前缀命中 ≠ 同一对话**（2026-12-17 定谳：跨客户端串状态）
-            //
-            // 无键请求按"最长公共前缀"猜会话。两条**不同**对话共享长头
-            // （同一个 chat 模板 / 同一段 system 提示 / 同一批工具声明）时，
-            // 这里会把本 turn 绑到**别人的会话**上 —— 连带它的 GDN 行、快照、
-            // 草稿链（spec draft ring）一起被复用 ⇒ 输出里出现另一个客户端的
-            // 文本。现场：pi 会话（system=编码助手）被绑到 gear agent 的会话
-            // （system 含 gear 身份），模型于是答"我是 gear-bilibili-daily"。
-            //
-            // 判据：候选会话的 history 必须是本 prompt 的**逐 token 前缀**
-            // （`guard`）。失配 ⇒ 拒绝绑会话（当新会话处理），KV 块级复用仍由
-            // store 的内容树按块身份各自决定，不受影响。
-            let hist_ok = self
-                .memory
-                .session_opt(id)
-                .map(|s| s.guard(prompt))
-                .unwrap_or(false);
-            if hist_ok {
-                owl_shared::log_debug!(
-                    "session",
-                    "内容身份命中：session={id:#x} 公共前缀 {matched} tok（无键请求）"
-                );
-                return Some(id);
-            }
-            owl_shared::log_warn!(
-                "session",
-                "内容身份候选 session={id:#x}（公共前缀 {matched} tok）与本 prompt 历史失配 \
-                 ⇒ 不绑该会话（防跨客户端串 GDN/草稿链/快照）"
-            );
-        }
         // **图像内容变化时的身份兜底**（2026-12-01）：GUI agent 每轮换截图，
         // 图像前的文本相同、图像后的文本因占位符相同而“看起来也相同”，
         // 真正的分叉落在图像后的模板/工具文本 ⇒ 严格 token 前缀匹配失败，
@@ -674,20 +474,47 @@ impl<D: DeviceClient> Engine<D> {
         // 系统提示撞车。图像 KV 的正确性由块身份里的 `img_tag` 守住。
         let ranges = self.prompt_image_ranges(prompt);
         let projected = strip_ranges(prompt, &ranges);
-        if projected.is_empty() {
-            return None;
-        }
-        let hit = self
+        // 会话身份判定（最长前缀 + 历史守卫 + 文本投影兜底）唯一产地 = store。
+        let lookup = self
             .memory
             .bank
-            .match_session_prefix_text_only(&projected, page, &busy);
-        if let Some((id, matched)) = hit {
-            owl_shared::log_info!(
+            .resolve_idle_session(prompt, page, &busy, Some(&projected));
+        if let Some((id, matched)) = lookup.guard_failed {
+            owl_shared::log_warn!(
                 "session",
-                "图像化身份命中：session={id:#x} 文本投影公共前缀 {matched} tok（无键请求）"
+                "内容身份候选 session={id:#x}（公共前缀 {matched} tok）与本 prompt 历史失配 \
+                 ⇒ 不绑该会话（防跨客户端串 GDN/草稿链/快照）"
             );
         }
-        hit.map(|(id, _)| id)
+        match lookup.hit {
+            Some(hit) if hit.via_text_only => {
+                owl_shared::log_info!(
+                    "session",
+                    "图像化身份命中：session={:#x} 文本投影公共前缀 {} tok（无键请求）",
+                    hit.session,
+                    hit.matched
+                );
+                Some(hit.session)
+            }
+            Some(hit) => {
+                owl_shared::log_debug!(
+                    "session",
+                    "内容身份命中：session={:#x} 公共前缀 {} tok（无键请求）",
+                    hit.session,
+                    hit.matched
+                );
+                Some(hit.session)
+            }
+            None => {
+                owl_shared::log_debug!(
+                    "session",
+                    "内容身份无命中: prompt={} tok / 空闲会话 {} 个（逐条否决见上）",
+                    prompt.len(),
+                    lookup.idle_sessions
+                );
+                None
+            }
+        }
     }
 
     /// prompt 里每个图像项的完整 token 区间（含可选 vision_start/end）。

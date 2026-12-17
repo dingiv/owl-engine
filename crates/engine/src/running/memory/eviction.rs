@@ -14,25 +14,13 @@ struct SwapBatch {
 }
 
 impl Memory {
-    /// **KV 三层账摘要**（DEBUG 日志用；纯读，不搬内容）。
-    pub(super) fn kv_ledger_brief(&self) -> String {
-        let k = self.bank.kv_stats();
-        format!(
-            "free={} tree={} host={} disk={} evicted={}",
-            k.slots_free,
-            k.cached_blocks,
-            k.host_blocks,
-            self.bank.kv_disk_resident_count(),
-            k.evicted
-        )
-    }
     /// **准入兜底：淘汰最冷空闲会话**（2026-11-22 用户裁决）。
     ///
     /// 单请求只要 `ctx < max_context_length`，就不能因为 idle 会话的
     /// `session_held` 历史被拒；先按 LRU 关掉最冷空闲会话并逐掉其缓存独占块
     /// （内容真丢），把设备页还给池，再让调用方重判。活跃/排队会话不参与。
     ///
-    /// 返回 `true` = 确实淘汰了会话（调用方必须重新 `rel.check`）。
+    /// 返回 `true` = 确实淘汰了会话（调用方必须重新 `bank.check`）。
     /// **宿主满时先把冷宿主 KV 溢写到磁盘，再给设备→宿主腾位。**
     ///
     /// 旧路径在 `plan_kv_offload_blocks` 的 `Exhausted` 兜底里直接
@@ -55,7 +43,7 @@ impl Memory {
         if free0 >= need {
             return Ok(0);
         }
-        let ledger0 = self.kv_ledger_brief();
+        let ledger0 = self.bank.kv_ledger_brief();
         let active_sessions = ingress.active_session_ids();
 
         // 统一计划由 store 出（快照先、KV 后；engine 只执行 I/O）。
@@ -95,8 +83,8 @@ impl Memory {
                 if self.bank.host_free_slots()? >= need {
                     break;
                 }
-                let rel = &mut self.bank;
-                match crate::mem::disk_runtime::spill_kv(rel, chain, &active_sessions).await {
+                let bank = &mut self.bank;
+                match crate::mem::disk_runtime::spill_kv(bank, chain, &active_sessions).await {
                     Ok(true) => kv_spilled += 1,
                     // 不在宿主 / 盘满腾不出：候选按冷序，后续同样无位，停止。
                     Ok(false) => break,
@@ -111,7 +99,7 @@ impl Memory {
                 "kv-move",
                 "host-spill-before-offload need={need} free0={free0} snap={snap_spilled} kv={kv_spilled} | {} -> {}",
                 ledger0,
-                self.kv_ledger_brief()
+                self.bank.kv_ledger_brief()
             );
             owl_shared::metrics::with_metrics_store(|m| {
                 m.counter_add(
@@ -216,7 +204,7 @@ impl Memory {
         let incoming: Vec<owl_store::ChainHash> = protect
             .iter()
             .copied()
-            .filter(|h| self.bank.host_contains(*h))
+            .filter(|h| self.bank.kv_host_contains(*h))
             .collect();
         let n = out.len().min(incoming.len()).min(limit);
         if n == 0 {
@@ -346,7 +334,7 @@ impl Memory {
     fn commit_swap_batch(bank: &mut owl_store::Store, batch: SwapBatch) -> Result<()> {
         let incoming: Vec<owl_store::ChainHash> =
             batch.plan.incoming.iter().map(|(h, _)| *h).collect();
-        bank.commit_swap_kv(&batch.plan.out, &incoming, batch.out_table, batch.in_table)?;
+        bank.commit_swap(&batch.plan.out, &incoming, batch.out_table, batch.in_table)?;
         Ok(())
     }
 
@@ -364,7 +352,7 @@ impl Memory {
         max_blocks: Option<usize>,
         protect: &[owl_store::ChainHash],
     ) -> Result<usize> {
-        let ledger0 = self.kv_ledger_brief();
+        let ledger0 = self.bank.kv_ledger_brief();
         let hashes: Vec<owl_store::ChainHash> = match self.bank.session_opt(session_id) {
             Some(s) if !s.block_hashes.is_empty() => s.block_hashes.clone(),
             _ => return Ok(0),
@@ -389,12 +377,9 @@ impl Memory {
         };
         // 保护链由 store 按当前 turn 事实生成；engine 不枚举/固定 block。
         let (active_facts, queued_facts) = ingress.protect_turn_facts_for_store();
-        let protect_eff = self.bank.protected_chains_for_turns(
-            protect,
-            &active_facts,
-            &queued_facts,
-            &[],
-        );
+        let protect_eff =
+            self.bank
+                .protected_chains_for_turns(protect, &active_facts, &queued_facts, &[]);
         let protect = protect_eff.as_slice();
         // 宿主满时先落盘，别让 plan 的 Exhausted 兜底把冷 KV 直接 drop。
         let _ = self
@@ -481,7 +466,7 @@ impl Memory {
             plan_blocks,
             n,
             ledger0,
-            self.kv_ledger_brief()
+            self.bank.kv_ledger_brief()
         );
         Ok(n)
     }
@@ -558,7 +543,7 @@ impl Memory {
     ) -> Result<()> {
         let keys = self.bank.session_snap_keys(session_id);
         for key in keys {
-            match self.bank.state_locate(key) {
+            match self.bank.snap_locate(key) {
                 Some(owl_store::Tier::Gpu) => {
                     if self.bank.snap_durability(key) == Some(owl_store::SnapDurability::Transient)
                     {
@@ -654,7 +639,7 @@ impl Memory {
             if protect.contains(&key) {
                 continue;
             }
-            if self.bank.state_locate(key).is_none() {
+            if self.bank.snap_locate(key).is_none() {
                 // 布局键可能已被前一次下沉/替换出账；幂等跳过，不能
                 // 因“已经不在账”把整个 KV 尾回收卡死。
                 continue;
@@ -679,7 +664,7 @@ impl Memory {
             if protect.contains(&key) {
                 continue;
             }
-            if self.bank.state_locate(key).is_none() {
+            if self.bank.snap_locate(key).is_none() {
                 continue;
             }
             self.release_snap_for_session(device, session_id, key)?;
@@ -711,19 +696,15 @@ impl Memory {
         if !hk.note_idle_pump() {
             return Ok(None);
         }
-        let p = owl_store::PressurePolicy::new();
         let signals = self.pressure_signals(device, boot)?;
-        let slots = p.idle_pool_slots(signals.pool_total_pages, signals.pool_free_pages);
-        let (mut host_kv, mut host_snap) = p.host_targets(&signals);
-        if host_kv > 0 || host_snap > 0 {
-            if hk.host_pressure_due(p.host_interval()) {
+        let host_due = hk.host_pressure_due(self.bank.host_pressure_interval());
+        let targets = self.bank.idle_targets(&signals, host_due);
+        if let Some((_, host_kv, host_snap)) = targets {
+            if host_kv > 0 || host_snap > 0 {
                 hk.mark_host_pressure();
-            } else {
-                host_kv = 0;
-                host_snap = 0;
             }
         }
-        Ok((slots > 0 || host_kv > 0 || host_snap > 0).then_some((slots, host_kv, host_snap)))
+        Ok(targets)
     }
 
     /// **保留快照锚点，只回收锚点之后的 KV 尾巴/分支**（T4）。
@@ -1134,7 +1115,15 @@ impl Memory {
             let short = want_free.saturating_sub(free);
             let Some(rank) = self
                 .bank
-                .rank_cold_sessions(&busy, if protect_session == 0 { None } else { Some(protect_session) }, page)
+                .rank_cold_sessions(
+                    &busy,
+                    if protect_session == 0 {
+                        None
+                    } else {
+                        Some(protect_session)
+                    },
+                    page,
+                )
                 .into_iter()
                 .next()
             else {
@@ -1142,10 +1131,16 @@ impl Memory {
             };
             let victim = rank.session;
             busy.insert(victim);
-            let n = self
+            match self
                 .offload_idle_session_prefix(device, ingress, victim, Some(short), &protect_chains)
-                .await?;
-            moved += n;
+                .await
+            {
+                Ok(n) => moved += n,
+                Err(e) => owl_shared::log_warn!(
+                    "store",
+                    "idle 尾段下沉失败(session={victim:#x},继续下一位): {e}"
+                ),
+            }
         }
         Ok(moved)
     }
@@ -1171,76 +1166,20 @@ impl Memory {
         if want_free <= free {
             return Ok(false);
         }
-        // **先下沉 idle 前缀，再考虑淘汰**：A 的 242K 链仍可复用，
-        // 直接 close 会把 A3 变成冷灌。offload 失败才退回旧淘汰臂。
-        {
-            let mut busy: std::collections::HashSet<u64> = ingress
-                .turns
-                .active
-                .iter()
-                .map(|a| a.session_id)
-                .chain(ingress.queued_session_ids())
-                .collect();
-            // **请求者自己的会话不能被自己腾位回收**：删除轮/位置洞轮的
-            // cached 估值可能偏低，若把它当 idle LRU victim，正好把待复用
-            // 前缀整链丢掉 ⇒ 下一轮 cold prefill。
-            if protect_session != 0 {
-                busy.insert(protect_session);
-            }
-            let protect_chains = self
-                .bank
-                .session_opt(protect_session)
-                .map(|s| s.block_hashes.clone())
-                .unwrap_or_default();
-            loop {
-                let short = want_free.saturating_sub(self.bank.slots_free());
-                if short == 0 {
-                    return Ok(false);
-                }
-                let Some(rank) = self
-                    .bank
-                    .rank_cold_sessions(
-                        &busy,
-                        if protect_session == 0 { None } else { Some(protect_session) },
-                        page,
-                    )
-                    .into_iter()
-                    .next()
-                else {
-                    break;
-                };
-                let victim = rank.session;
-                busy.insert(victim);
-                match self
-                    .offload_idle_session_prefix(
-                        device,
-                        ingress,
-                        victim,
-                        Some(short),
-                        &protect_chains,
-                    )
-                    .await
-                {
-                    Ok(n) if n > 0 => {
-                        self.sync_pool_account(ingress)?;
-                        if self.bank.slots_free() >= want_free {
-                            owl_shared::log_warn!(
-                                "store",
-                                "准入兜底:idle 尾段下沉 session={victim:#x} 搬 {} 页（free {free}→{}）",
-                                n,
-                                self.bank.slots_free()
-                            );
-                            return Ok(true);
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(e) => {
-                        owl_shared::log_warn!(
-                            "store",
-                            "idle 尾段下沉失败(session={victim:#x},继续): {e}"
-                        );
-                    }
-                }
+        // **先下沉 idle 前缀，再考虑淘汰**：有界尾段下沉与 store_load 的
+        // 精确补缺共用同一实现 (`offload_idle_tails_until`)，不再各写一套 loop。
+        let moved = self
+            .offload_idle_tails_until(device, ingress, want_free, protect_session)
+            .await?;
+        if moved > 0 {
+            self.sync_pool_account(ingress)?;
+            if self.bank.slots_free() >= want_free {
+                owl_shared::log_warn!(
+                    "store",
+                    "准入兜底:idle 尾段下沉搬 {moved} 页（free {free}→{}，目标 {want_free}）",
+                    self.bank.slots_free()
+                );
+                return Ok(true);
             }
         }
         let (n, pages) = self
@@ -1299,7 +1238,11 @@ impl Memory {
                 .bank
                 .rank_cold_sessions(
                     &busy,
-                    if protect_session == 0 { None } else { Some(protect_session) },
+                    if protect_session == 0 {
+                        None
+                    } else {
+                        Some(protect_session)
+                    },
                     page,
                 )
                 .into_iter()

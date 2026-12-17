@@ -34,7 +34,7 @@ boot:   图档 plan(FI_CUDA_GRAPH=1) → 捕获 decode 图 1 张(+可选桶图) 
 `padded=42 = 2·SM/hkv`（producer grid cap）；`int_bytes` 恒定 ⇒ **表布局/偏移恒定 ⇒
 一张图可服务任意 ctx，只需换表内容**。这就是 ninfer 的"envelope 上界定形"。
 
-### 2.2 过供给（表按大上界 / 运行期真 ctx）：**T=1 精确，T=8 会错**（`fi_prefill_probe` 新腿
+### 2.2 过供给（表按大上界 / 运行期真 ctx）：**T=1 精确，T=8 会错**（`fi_prefill_probe` 新账域
 `FI_PF_PLAN_CTX`）
 
 | 组 | T=1 | T=8 |

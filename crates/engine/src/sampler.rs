@@ -109,7 +109,7 @@ fn uniform(state: &mut u64) -> f32 {
 }
 
 /// logits → 目标分布（**与 [`sample`] 同一套变换**：repeat-penalty →
-/// temperature → top-k → softmax → top-p 重均摊）。返回降序 `(token, prob)`。
+/// temperature → top-k → softmax → top-p 重归一）。返回降序 `(token, prob)`。
 ///
 /// 仅保留有正质量的截断集（top-k/top-p 之后 ≤ topk 项）；`temp <= 0` 返回
 /// 单点 one-hot。投机拒绝采样需要这个稀疏表示：目标分布 p 的支撑最多
@@ -192,7 +192,8 @@ pub fn distribution(logits: &mut [f32], cfg: &SamplerCfg, history: &[u32]) -> Ve
         *v /= sum;
     }
 
-    // ── top-p 截断:降序累积,含跨过 topp 的那个 token(vLLM 同语义)──
+    // ── top-p 截断:降序累积,含跨过 topp 的那个 token(vLLM/HF 同语义)──
+    // 尾部 token 置零后，**保留集按比例重归一**（不是把尾部质量均匀摊回）。
     cand.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
     let mut cum = 0f32;
     let mut cut = cand.len();
@@ -203,11 +204,14 @@ pub fn distribution(logits: &mut [f32], cfg: &SamplerCfg, history: &[u32]) -> Ve
             break;
         }
     }
-    let tail: f32 = cand[cut..].iter().map(|(p, _)| p).sum();
-    let spread = tail / cut as f32;
+    let keep_mass: f32 = cand[..cut].iter().map(|(p, _)| *p).sum();
     let keep = &mut cand[..cut];
-    for (p, _) in keep.iter_mut() {
-        *p += spread; // 截断质量重均摊到保留集(和恒 1)
+    if keep_mass.is_finite() && keep_mass > 0.0 {
+        for (p, _) in keep.iter_mut() {
+            *p /= keep_mass;
+        }
+    } else if let Some((p, _)) = keep.first_mut() {
+        *p = 1.0;
     }
     keep.iter().map(|(p, t)| (*t, *p)).collect()
 }
@@ -294,7 +298,12 @@ pub fn sample(logits: &mut [f32], cfg: &SamplerCfg, rng: &mut u64, history: &[u3
             return *idx;
         }
     }
-    keep.last().map(|(idx, _)| *idx).unwrap_or(0)
+    // 兜底取 argmax：sum 的 f32 舍入误差可能让 u ≥ acc，取末位会抽到
+    // 概率最小的候选（与 `sample_sparse` / `sample_from_candidates` 同律）。
+    keep.iter()
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(idx, _)| *idx)
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -626,6 +635,31 @@ mod tests {
         let mut l = base();
         sample(&mut l, &off, &mut 7, &[5, 5, 5]);
         assert_eq!(l[5], 8.0, "rep_penalty=1.0 不得改动 logits");
+    }
+
+    /// top-p 截断后保留集按比例重归一（vLLM/HF 同语义），不是均匀摊尾。
+    #[test]
+    fn topp_renormalizes_kept_mass_proportionally() {
+        // softmax([2,1,0]) = [0.6652, 0.2447, 0.0900]；topp=0.9 的 cut=2
+        // ⇒ 保留项按 1/(0.6652+0.2447) 重归一，尾部 0 质量不得摊回。
+        let mut logits = vec![2.0f32, 1.0, 0.0];
+        let cfg = SamplerCfg {
+            temp: 1.0,
+            topk: 3,
+            topp: 0.9,
+            rep_penalty: 1.0,
+        };
+        let dist = distribution(&mut logits, &cfg, &[]);
+        assert_eq!(dist.len(), 2, "尾部应被 top-p 截掉");
+        let p0 = 1.0 / (1.0 + (-1.0f32).exp());
+        let p1 = p0 * (-1.0f32).exp();
+        let z = p0 + p1;
+        assert_eq!(dist[0].0, 0);
+        assert_eq!(dist[1].0, 1);
+        assert!((dist[0].1 - p0 / z).abs() < 1e-5, "保留项比例必须保持");
+        assert!((dist[1].1 - p1 / z).abs() < 1e-5);
+        let total: f32 = dist.iter().map(|(_, p)| *p).sum();
+        assert!((total - 1.0).abs() < 1e-6, "重归一后质量和应为 1");
     }
 
     /// top-p 截断后采样集中于头部(尖峰分布 + 大词表)。

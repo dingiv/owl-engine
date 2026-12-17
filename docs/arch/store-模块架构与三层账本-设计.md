@@ -34,15 +34,15 @@ backend：CUDA / CPU 命令面
 
 ---
 
-## 二、结构：两腿独立 + 一层关系
+## 二、结构：两域独立 + 一层关系
 
 ```text
-Rel（关系层门面）
-├─ KV 腿：BlockLeg
+StoreCore（store 组合核心）
+├─ KV 块账房：KvBlockStore
 │   ├─ KvStore       槽池 SlotPool + 内容身份前缀树 PrefixTree
 │   ├─ HostTier<ChainHash>   宿主物理副本
 │   └─ 布局 / 计划 / 引用账
-├─ 状态腿：StateStore
+├─ 状态快照域：StateStore
 │   ├─ GDN 行（活跃 turn 借还）
 │   ├─ 快照 StateStore（SnapKey → 层 / holder / 角色）
 │   └─ SnapshotStore（state + host + disk + layout）
@@ -54,9 +54,9 @@ Rel（关系层门面）
     ├─ Reservation / Grant
     └─ EvictPolicy
 
-Store（engine 侧会话账门面）
-├─ SessionStore（SessionTable + MtpStore）
-└─ Rel
+Store（engine 侧会话账组合根）
+├─ SessionStore（SessionTable + MTP 块账房）
+└─ StoreCore
 ```
 
 ### 子域职责
@@ -64,12 +64,12 @@ Store（engine 侧会话账门面）
 | 子域 | 负责 | 不负责 |
 |---|---|---|
 | `SessionStore` | 会话身份、token 历史、块表、MTP 从属链 | 设备 I/O、前缀树 |
-| `BlockLeg` / `KvStore` | KV 身份、槽引用、前缀树、宿主物理 | 文件 I/O、模型层 |
+| `KvBlockStore` / `KvStore` | KV 身份、槽引用、前缀树、宿主物理 | 文件 I/O、模型层 |
 | `StateStore` | GDN 行、快照身份、holder、角色/温度 | 设备槽物理映射（engine） |
-| `SnapshotStore` | 快照账 + 快照宿主 + 快照盘布局 | 跨腿编排 |
+| `SnapshotStore` | 快照账 + 快照宿主 + 快照盘布局 | 跨域编排 |
 | `DiskStore` | KV/快照盘层预算、resident 账、adopt/spill/fill/evict 计划 | 真正读写文件 |
 | `AdmissionStore` | 预算、准入、Grant、驱逐策略 | 搬内容 |
-| `Rel` | 双腿关联、召回/下沉/换层计划、跨腿对账 | 直接碰设备/文件 |
+| `StoreCore` | 两域关联、召回/下沉/换层计划、跨域对账 | 直接碰设备/文件 |
 
 ---
 
@@ -105,10 +105,10 @@ snapshot.key.boundary() == KV block ChainHash
 
 ```rust
 // 快照 -> 对应 KV 边界在哪一层/哪个载体
-Rel::snap_kv_pair(key) -> StoreResult<Option<SnapKvPair>>
+StoreCore::snap_kv_pair(key) -> StoreResult<Option<SnapKvPair>>
 
 // KV 块 -> 有没有对应的 GDN 快照
-Rel::snap_for_kv(chain) -> Option<(SnapKey, Tier)>
+StoreCore::snap_for_kv(chain) -> Option<(SnapKey, Tier)>
 ```
 
 `SnapKvPair`：
@@ -167,7 +167,7 @@ entry {
 - `DiskTier` 有文件 ⇒ Disk；
 - 两边都没有 ⇒ 幽灵条目，必须清掉。
 
-`Rel::carrier_of(chain)` 是统一口径：
+`StoreCore::carrier_of(chain)` 是统一口径：
 
 ```text
 Device(slot) / Host / Disk
@@ -549,7 +549,7 @@ LRU。
 策略唯一产地是 `crates/store/src/boot_trim.rs::plan_boot_disk_trim`；
 `Store::plan_boot_disk_trim` 从盘层几何取页宽、KV/快照单块字节与预算
 （`BootDiskGeometry`）。engine 只扫描目录、交 `key + mtime`、按计划删除
-文件，不参与遍历/排序/淘汰决策。页宽与腿不一致的 `ChainIndex` 在 store
+文件，不参与遍历/排序/淘汰决策。页宽与账域不一致的 `ChainIndex` 在 store
 内被过滤，不能参与树/分叉判定（adopt 本来也会跳过它）。
 
 ### 9.4 graceful shutdown
@@ -580,7 +580,7 @@ Fatal/Panic 不做刷盘，避免在故障路径上叠加 I/O 风险。
 [kv-move] host-spill-before-offload
 [kv-move] admit-plan ...
 [kv-move] ensure-start ...
-[kv-move] rel-ensure / alloc-plan / leg-ensure
+[kv-move] core-ensure / alloc-plan / kv-block-ensure
 [snap-move] host-full:spill ...
 ```
 
@@ -672,20 +672,20 @@ A/B/C 主会话多数 99%+
 
 ```text
 crates/store/src/
-├─ rel.rs              关系门面 + 跨腿类型
-├─ rel/boot.rs         open / 几何 / MemoryPlan
-├─ rel/admin.rs        准入 / Grant / plan_need
-├─ rel/kv.rs           KV 前缀 / 计划 / 召回
-├─ rel/state.rs        GDN / 快照 / 配对 / 对账
-├─ rel/disk.rs         KV + 快照盘层 adopt/spill/fill/evict
-├─ rel/snapshot.rs     SnapshotStore
-├─ rel/disk_store.rs   DiskStore + DiskLedger
-├─ session.rs          Store 会话生命周期门面
+├─ store_core.rs              store 组合核心 + 跨域类型
+├─ store_core/boot.rs         open / 几何 / MemoryPlan
+├─ store_core/admin.rs        准入 / Grant / plan_need
+├─ store_core/kv.rs           KV 前缀 / 计划 / 召回
+├─ store_core/state.rs        GDN / 快照 / 配对 / 对账
+├─ store_core/disk.rs         KV + 快照盘层 adopt/spill/fill/evict
+├─ store_core/snapshot.rs     SnapshotStore
+├─ store_core/disk_store.rs   DiskStore + DiskLedger
+├─ session.rs          Store 会话生命周期组合根
 ├─ session/agent.rs    AgentSession
 ├─ session/table.rs    SessionTable
-├─ session/facade/     Store 的 core/disk/snap/session 语义口
+├─ session/           Store 组合根 / SessionStore / 跨账域 protect、snap_layout
 ├─ kv/                 SlotPool / PrefixTree / ChainCursor
-├─ leg.rs              BlockLeg + plan/commit 自由函数
+├─ kv_block_store.rs              KvBlockStore + plan/commit 自由函数
 ├─ host.rs             HostTier
 ├─ state.rs            StateStore 快照/行
 ├─ disk.rs             DiskTier
@@ -702,7 +702,7 @@ swap_all_ranks / dtoh / htod / 文件 read/write
   → store.commit_* 回账
 ```
 
-**任何 KV / GDN 内容迁移，都必须经过 `Rel` 的 plan/commit；不允许旁路。**
+**任何 KV / GDN 内容迁移，都必须经过 `StoreCore` 的 plan/commit；不允许旁路。**
 
 ---
 
@@ -710,7 +710,7 @@ swap_all_ranks / dtoh / htod / 文件 read/write
 
 1. 内容身份（`ChainHash`）是唯一身份，槽号/文件偏移只是载体。
 2. 快照身份是 KV 边界身份（`SnapKey::at_boundary`），正向/反向都可查。
-3. 一腿一账；跨腿关系在 `Rel`，不在 engine 里拼账。
+3. 一域一账；跨域关系在 `StoreCore`，不在 engine 里拼账。
 4. `plan_*` 零副作用；`commit_*` 只按实际结果改账。
 5. 迁移只允许 Device→Host→Disk；Drop 是最后一层。
 6. 部分卸载从链尾开始，按精确缺口，不整会话清空。

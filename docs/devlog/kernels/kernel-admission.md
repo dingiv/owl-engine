@@ -949,7 +949,7 @@ impl KernelPick {
 > **代际表** = `crates/kernels/src/arch.rs`(`Arch` / `Family` / `Caps` / `parse`),
 > **`build.rs` 用 `#[path]` 引入同一份文件** ⇒ 构建期与运行期不可能漂。
 > 运行期真值另有一条腿:`DeviceClient::device_arch()`(`COMPUTE_CAPABILITY_*` → `Arch::from_cc`)
-> 在 boot 期问一次写进 `EnvProvider::hw`;两腿由**装配期架构门**对齐(设备 sm ∉ 编译集 ⇒ 拒启)。
+> 在 boot 期问一次写进 `EnvProvider::hw`;两域由**装配期架构门**对齐(设备 sm ∉ 编译集 ⇒ 拒启)。
 > 新增代际 = 加枚举变体 / 写 `caps` / 让 `marlin` 与 `dispatch` 的**无通配 match** 表态。
 
 > **准入表(2026-10-27 用户裁决)**:分工 = **权重格式定算子族，代际只做门**。

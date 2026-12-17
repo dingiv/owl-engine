@@ -382,6 +382,8 @@ pub(crate) struct Turn {
     pub(crate) opts: TurnOpts,
     /// 提交时前缀命中量(usage `cached_tokens` 真源;AGT-12)
     pub(crate) cached: usize,
+    /// **设备驻留的前缀命中量**（仅准入预算用；Host/Disk 命中还需回灌占槽，不能省预留）
+    pub(crate) resident_cached: usize,
     /// **提交时刻**(单调毫秒;排队时长/`/debug/vram → queued[]` 的真源)
     pub(crate) submitted_ms: u64,
 }

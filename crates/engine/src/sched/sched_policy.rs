@@ -62,6 +62,7 @@
 //! ```
 
 use std::collections::{BTreeMap, BTreeSet};
+use owl_store::StoreFacts;
 
 // ===========================================================================
 // §1 静态几何（boot 派生一次；由引擎注入）
@@ -190,37 +191,6 @@ pub fn lazy_pending_keep(i: usize, m: usize, sink_blocks: usize, recent_lo: usiz
 // ===========================================================================
 // §2 外部注入的事实（只读快照）
 // ===========================================================================
-
-/// **store 的账**（唯一内存事实源；引擎每拍注入，不许自己反推）
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct StoreFacts {
-    /// 设备池空闲页（`nb − 已占`）
-    pub free_pages: usize,
-    /// 设备池里"可回收的缓存页"（非活跃、非预留；可被驱逐/下沉）
-    pub cache_pages: usize,
-    /// 准入账已预留页（store 侧 `ReservationLedger` 的**准入面批准总量**）
-    pub reserved_pages: usize,
-    /// 在册 turn 数（store 侧 grant 的 turn 去重；槽位策略用）
-    pub in_flight_turns: usize,
-    /// 宿主层空闲页（超卖档的下沉腿；不超卖档 = 0 也无妨）
-    pub host_free_pages: usize,
-    /// 宿主层**已驻留**页（超卖档；只作**同前缀复用**的可用性判据）。
-    ///
-    /// 为什么需要:超卖档的"要下沉多少页"(`TurnFacts::offload_pages`)按
-    /// **整条链 − 设备工作集**算；但前缀命中时这些块**已经在宿主持有同一份内容**
-    /// (同前缀 ⇒ 同块身份)。只看 `host_free` 会把它们**双算** ⇒ 第二个 255k
-    /// 追问被 `no_memory` 拒（2026-10-28 实测:首个 255k 请求成功、同文档追问 429）。
-    pub host_used_pages: usize,
-    /// 磁盘层空闲页（0 = 无磁盘腿）
-    pub disk_free_pages: usize,
-}
-
-impl StoreFacts {
-    /// 设备侧"可支配页" = 空闲 + 可回收缓存 − 保留（饱和减）
-    pub fn usable_pages(&self, reserve: usize) -> usize {
-        (self.free_pages + self.cache_pages).saturating_sub(reserve)
-    }
-}
 
 /// 一条 turn 的只读事实（队首或活跃；引擎注入）
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

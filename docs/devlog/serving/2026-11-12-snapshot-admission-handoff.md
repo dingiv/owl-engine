@@ -148,7 +148,7 @@ Transient (0) < Extra (1) < Binary(level) (2, -level) < Dense (3)
 | 位置 | 动作 |
 |---|---|
 | `crates/store/src/state.rs` | `StateStore::admit_snap(session, key, class, cap, reserve) -> Admit`（纯账，不搬内容） |
-| `crates/store/src/rel.rs` | `Rel::admit_snap(..)` 包一层；`Replace` 时先 `drop_snap_host` + `state.drop_snap` |
+| `crates/store/src/store_core.rs` | `StoreCore::admit_snap(..)` 包一层；`Replace` 时先 `drop_snap_host` + `state.drop_snap` |
 | `crates/engine/src/exec/spec.rs::capture_gdn_snap_tail` | 在 `snap_on` 前调用 admit；`Skip` 早退（不 `snap_ensure_slot`、不 `snap_dev`） |
 | `crates/engine/src/exec/spec.rs::capture_snap_at_boundary` | 同上；`Dense` 优先级最高，通常 Add/Replace Extra |
 | `crates/store/src/hooks.rs::order_candidates` | State 腿复用 `order_snap_victims` 的档位序 |
@@ -194,7 +194,7 @@ cap = 20
 ## 6. 下一步（按顺序）
 
 > **2026-11-12 更新**：1~6 已落地（worktree 未提交）——
-> `StateStore::admit_snap` + `Rel::admit_snap` / `drop_snap_asset`，
+> `StateStore::admit_snap` + `StoreCore::admit_snap` / `drop_snap_asset`，
 > `capture_snap_at_boundary` 早退/替换，`order_state_in_session`，
 > `[pool] snap_session_cap` / `snap_structural_reserve`（3080 档 20/4）。
 > **二刀**另补：L1 `msg_snap_keys` 跨轮沿用 + submit 重分类（旧 Dense 尾巴

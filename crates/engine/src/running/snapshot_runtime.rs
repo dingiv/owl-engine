@@ -222,12 +222,11 @@ impl<D: DeviceClient> crate::running::Engine<D> {
         Ok(captured)
     }
 
-    /// **为一次快照拍摄选设备槽**（Phase 3）：池满时的受害者下沉/丢弃
-    /// 全部在 `StoreHook::Acquire(State::Slot)` 内完成。
-    #[allow(dead_code)] // 快照准入的统一选槽入口（当前由调用方内联）
+    /// **测试专用快照选槽入口**：生产路直接走 `try_snap_ensure_slot`。
+    #[cfg(test)]
     pub(crate) async fn snap_ensure_slot(&mut self, key: owl_store::SnapKey) -> Result<u32> {
         let out = self
-            .store_hook(crate::store_hook::StoreHook::state_slot(key))
+            .store_hook(crate::store_hook::StoreHook::state_slot(key, false))
             .await?;
         out.state_slot.ok_or_else(|| ModelError::EngineInvariant {
             what: format!("Acquire(State::Slot) 未返回快照槽: {key:?}"),

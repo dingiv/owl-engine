@@ -1,7 +1,7 @@
 # KVMem 选择层(B 轴)—— 设计与施工
 
 > 立项 2026-10-17。**A 轴(容量层)已收官**(store 设计卷 §20-§28):内容身份命中 +
-> 三层搬运(设备/host/盘位留)+ 需求驱动保洁 + 准入判决 + 状态腿三层化 + 行借还。
+> 三层搬运(设备/host/盘位留)+ 需求驱动保洁 + 准入判决 + 状态快照域三层化 + 行借还。
 > **本卷 = B 轴(选择层)**:单卡 262k 的**唯一路径**(store 设计卷 §2.1 算术 / 裁决⑥)。
 >
 > **依据(论文精读,不凭印象)**:
@@ -142,7 +142,7 @@ gather/scatter 形态,见 §5-B3);账 = `TierLedger`(`Index` 作新 `AssetKind`)
 
 **接口边界(裁决⑩)**:本模块只出**计划**;执行(页表写 / re-RoPE / gather-scatter 搬运)
 仍归 engine —— 与 store 卷 §21「store 不做 I/O,engine 编排」同律。
-**A 轴的接口一件未动**(`Rel`/`BlockLeg`/槽池/`Admission` 零改动)。
+**A 轴的接口一件未动**(`StoreCore`/`KvBlockStore`/槽池/`Admission` 零改动)。
 
 **下一步(按 B 轴卷 §4)**:
 
@@ -160,7 +160,7 @@ gather/scatter 形态,见 §5-B3);账 = `TierLedger`(`Index` 作新 `AssetKind`)
 | 件 | 落点 | 门 |
 |---|---|---|
 | **Mean-K 采集器**(纯 host) | `MeanKCollector`(`select.rs`):`push_pre_rope`(RoPE 前 K,天然位置无关)/ `push_post_rope`(**逆 RoPE**:`x'=x·cos+y·sin; y'=−x·sin+y·cos`,半维形式)/ `finish()` → f16 条目;f64 累加(f16 只用于排序) | 单测:**逆 RoPE 往返**(打 RoPE 再逆 ⇒ 回原值,逐维 ≤1e-2)+ 均值 + 形状/越界/空块**响亮拒** |
-| **索引账** | `Rel::attach_index(dim, layers, kv_heads)` / `index_register` / `index_drop` / `index_bytes`;`AssetKind::Index`(host 层;可驱逐/可下沉) | 单测:登记入账(host/Index 行)+ 形状错**不进账** + 出账归零 |
+| **索引账** | `StoreCore::attach_index(dim, layers, kv_heads)` / `index_register` / `index_drop` / `index_bytes`;`AssetKind::Index`(host 层;可驱逐/可下沉) | 单测:登记入账(host/Index 行)+ 形状错**不进账** + 出账归零 |
 
 `owl-store` 全量 **71 + 2 + 2**。
 
@@ -201,7 +201,7 @@ gather/scatter 形态,见 §5-B3);账 = `TierLedger`(`Index` 作新 `AssetKind`)
 - 调用点 = `exec/spec.rs::capture_gdn_snap` 的**同一处**(同为"块边界 + 链尾身份"事件;
   一次算 key、一次推进游标 ⇒ 索引与 GDN 快照共享边界身份,不重复推进游标);
 - 键 = `owl_store::SnapKey::at_boundary(tail)` 的 `ChainHash`(`SnapKey` 内层);
-- 账 = `Rel::index_register`(已落,§8.1);
+- 账 = `StoreCore::index_register`(已落,§8.1);
 - 开关 = 新旋钮 `OWL_INDEX_PROBE`(缺省关;与 `OWL_OFFLOAD_PROBE` 同族)。
 
 ### 8.3 B-0 接线已落(回读形态;2026-10-17)—— 采集链路真机跑通
@@ -226,9 +226,9 @@ d ≥ 2h(rotary_dim 之外): 直通(不旋转)
 | 件 | 位置 |
 |---|---|
 | 旋钮 | `EngineKnobs.index_probe`(`OWL_INDEX_PROBE`,缺省关) |
-| boot | `rel.attach_index(hd, n_full_layers, hkv)`(几何与池交叉校验) |
+| boot | `core.attach_index(hd, n_full_layers, hkv)`(几何与池交叉校验) |
 | 采集 | `exec/spec.rs::collect_index_for_block(key, full_blocks)` —— 挂在 **`capture_gdn_snap` 同一处**(同一边界事件、同一链尾身份;`contains` 早退保幂等) |
-| 账 | `Rel::index_register` → `AssetKind::Index`(host 层) |
+| 账 | `StoreCore::index_register` → `AssetKind::Index`(host 层) |
 
 **门(已跑)**:
 | 档 | 结果 |
@@ -712,7 +712,7 @@ host 未驻留块的 `upload_span` 与 prefill 重叠(流水),之后进 B-4/B-5�
 
 ### 8.17 B-3e:stage-in(宿主 → 设备回灌)实测 + **恢复延迟定档**(2026-10-18)
 
-> **先摸清前置(重要修正)**:KV 腿的下沉/回灌**早已全接线**(`plan_offload`/`swap`/
+> **先摸清前置(重要修正)**:KV 块账房的下沉/回灌**早已全接线**(`plan_offload`/`swap`/
 > `commit_offload`/`plan_onload`/`commit_onload`,由 store 的 `Verdict` 与 prefill 段
 > 边界驱动)⇒ B-3e 不是"从零修通道",而是 **①量它的延迟定档 ②找出 G1(262k 单卡)的真前置**。
 
@@ -729,9 +729,9 @@ stage-in:**6 块 / 2.2MiB / 0.6ms(每块 384KiB · 3575MiB/s;全部走 prefill �
 ⇒ **优于论文 174ms@256K**,且这项工作还是**同步**做的(流水化后还能再藏)。
 ⇒ 结论:**恢复延迟不是瓶颈**(G1 的卡点另在别处,见 (2))。
 
-**(2)本刀最有价值的发现:两条腿在召回路径上**耦合**
+**(2)本刀最有价值的发现:两个账域在召回路径上**耦合**
 
-第一次跑 stage-in 账恒为 0:原因是**状态腿(快照)没开宿主层** ⇒ 压力把边界快照挤掉 ⇒
+第一次跑 stage-in 账恒为 0:原因是**状态快照域(快照)没开宿主层** ⇒ 压力把边界快照挤掉 ⇒
 `reuse_face` 找不到边界快照 ⇒ 复用面被裁到 0 ⇒ **整条前缀复用失败**(不是"回灌慢",
 而是"根本不回灌",退化成全量重算)。补上 `snap_host_mb` 后立刻正常。
 📌 **律**:KV 块能下沉 ≠ 这条路能用 —— **边界快照的在场性是复用的通行证**;
@@ -751,7 +751,7 @@ stage-in:**6 块 / 2.2MiB / 0.6ms(每块 384KiB · 3575MiB/s;全部走 prefill �
 
 | 处 | 代码 | 粗化 |
 |---|---|---|
-| **store 出票粒度** | `KvStore::chain_down_span`(`kv/mod.rs`):`if pool.refs(slot) != 1 { return None }` | ①下沉单位 = **整条链**(`plan_offload(leg, tail)` 走 root→tail,all-or-nothing)②**一个活跃引用否决整条链**(哪怕只 1 块被会话表持有) |
+| **store 出票粒度** | `KvStore::chain_down_span`(`kv/mod.rs`):`if pool.refs(slot) != 1 { return None }` | ①下沉单位 = **整条链**(`plan_offload(kv_blocks, tail)` 走 root→tail,all-or-nothing)②**一个活跃引用否决整条链**(哪怕只 1 块被会话表持有) |
 | **engine 取数面** | `prefill_chunk.rs`:`block_tables = bt_leaf_flat()`(整条会话链)+ 每 token `kv_lens` | prefill 的"过去"只能表达**全量链**,不能表达"选中子集" |
 
 ⇒ **B-3e-2 = 三处小改**(两处是在现成机制上开口子,不是重构):
@@ -774,10 +774,10 @@ stage-in:**6 块 / 2.2MiB / 0.6ms(每块 384KiB · 3575MiB/s;全部走 prefill �
 > 前置见 §8.17(3):挡住 262k 的是**我们自己的两处粗化**(出票粒度 + 取数面),不是物理约束。
 > 本项只动**出票粒度**这一处,小而独立、可单测(不依赖 GPU / engine)。
 
-**(1)新增 API(`crates/store/src/leg.rs`,与链级票并列)**
+**(1)新增 API(`crates/store/src/kv_block_store.rs`,与链级票并列)**
 
 ```rust
-pub fn plan_offload_blocks(leg: &mut BlockLeg, chains: &[ChainHash])
+pub fn plan_offload_blocks(kv_blocks: &mut KvBlockStore, chains: &[ChainHash])
     -> StoreResult<BlockOutPlan>          // 纯 host:算片 + 借宿主台(全无票 ⇒ 不借)
 pub struct BlockOutPlan {                 // blocks / pieces / table 与 OutPlan 同形
     pub skipped: Vec<(ChainHash, SkipWhy)>,
@@ -863,7 +863,7 @@ G3①    :plain ≡ dense **逐字**(探针全关零扰动)✓
 | 件 | 位置 | 要点 |
 |---|---|---|
 | `PrefixTree::insert_inc(parent0, blocks)` | `kv/tree.rs` | 从**已注册链尾**续挂新块:每块一次 `hash_block`(全 turn **O(n)**);与 `insert` 共用同一个 `insert_one` + `trim`(**单块插入语义只有一份实现**) |
-| `KvStore/BlockLeg::register_chain_inc` | `kv/mod.rs` / `leg.rs` | 与 `register_chain` 同记账(新块 +1 引用、被逐条目 -1 引用) |
+| `KvStore/KvBlockStore::register_chain_inc` | `kv/mod.rs` / `kv_block_store.rs` | 与 `register_chain` 同记账(新块 +1 引用、被逐条目 -1 引用) |
 
 **(2)engine 接线**:`capture_gdn_snap`(块边界事件,与索引采集/GDN 快照同处)在
 `select_partial` 档调 `register_chain_inc(parent0 = 推进前链尾, 本次新增整块 + 真槽)`
@@ -902,7 +902,7 @@ G1(单卡 262k)的**结构性前置已齐**,剩的是 27B 真机验证(B-5)。
 | `EvictPolicy::note_recall(&[ChainHash])` | **召回信号面**(缺省 = 无操作 ⇒ 旧策略行为**逐字不变**) |
 | `LrfuPolicy(lambda)` | `KS(b) ← λ·KS(b) + (1−λ)·hit(b)`,`hit` = 被召回点选中;出序 = KS 升序 |
 | `EvictPolicyKind{Lru, Lrfu(λ)}` | boot 参数对象(§A2"策略是对象,不是分支");`build()` 造策略 |
-| `Rel::note_recall / evict_policy_name` | 门面(引擎只经门面碰策略面) |
+| `StoreCore::note_recall / evict_policy_name` | 门面(引擎只经门面碰策略面) |
 
 **懒衰减**(关键实现点):不逐步扫全表,按 `KS_last·λ^(now−t_last)` 惰性折算 ⇒ 每操作
 O(1)、排序时按需折算;时间戳**只读**、**步进由 `order` 推进**(每次出序 = 一步)——
@@ -910,14 +910,14 @@ O(1)、排序时按需折算;时间戳**只读**、**步进由 `order` 推进**(
 
 **(2)引擎接线**:`EngineKnobs.evict_policy`(`OWL_EVICT_POLICY=lru|lrfu|lrfu:λ`;
 **坏值 = 响亮拒 + exit 2**,与准入姿态同律);boot 装配一次
-(`b.rel.set_evict_policy(kind.build())`);召回点选完块即 `rel.note_recall(&set.blocks)`
+(`b.core.set_evict_policy(kind.build())`);召回点选完块即 `core.note_recall(&set.blocks)`
 (LRU 下是空操作 ⇒ 默认路径零影响)。
 
 **(3)单测(store,纯逻辑)**
 1. **B-4 门**:"被注意力选中 20 次的冷块" vs "从没被选中的温块" ⇒ LRFU 把温块排前面
    (先沉它);**同场景 LRU 的序正相反** —— 这就是要修的病,一句话可证;
 2. **懒衰减 ≡ 逐步衰减**(λ=0.5 空转 4 步:惰性值 == `λ^4·(1−λ)`,1e-12);
-3. 无 `chain` 的候选(状态腿)→ 按 `last_use` 兜底;λ 越界取缺省且不 panic;
+3. 无 `chain` 的候选(状态快照域)→ 按 `last_use` 兜底;λ 越界取缺省且不 panic;
    `LruPolicy.note_recall` 编译期证明是空操作。
 
 **(4)第 ① 项(预算在线调节)立案 —— 附一条**节奏**洞察**:ActKV 的置信度驱动预算需要
@@ -1260,7 +1260,7 @@ store: 资源耗尽:target 链:KV 块池耗尽:需 218 块,空闲 64,table=0 —
 
 ⇒ **"设备只留工作集、全量 KV 在宿主"第一次在 27B 上成立并省下了显存**(此前只省访问面)。
 
-**(8)一条新读数:超卖档把压力推给了**状态腿**
+**(8)一条新读数:超卖档把压力推给了**状态快照域**
 
 低显存档下 GDN 快照腿会频繁撞自己的分片上限,响亮打点(不崩):
 
@@ -1887,7 +1887,7 @@ nb ≥ max_active_turns × (ceil(workspace_per_req/32) + ceil(chunk/32))
 ```text
 权重/底价 19.2 + fixed_after ~0.85 + 池 3.0 + 激活面(chunk 512,峰 ~0.7) + 守卫 0.13 ≈ 23.9 GiB
 设备池 98304 tok(3 GiB)⇒ 超卖 2.7×;KV 总量 262144 tok × 32 KiB = 8 GiB
-  ⇒ 非驻留块**全部**落在宿主 KV 腿 ⇒ ram_pool_size = 9216(实测:6 GiB 在 196k 处
+  ⇒ 非驻留块**全部**落在宿主 KV 块账房 ⇒ ram_pool_size = 9216(实测:6 GiB 在 196k 处
      下沉 6090 块 = 6.09 GiB ⇒ 守卫拒发;262k 需 ~8160 块 = 8.0 GiB)
 平面:prefill_chunk = 512 + recall_every = 1(实测 1.4× 于 chunk 128;`every=4` 快但**输出跑题**)
 ```
@@ -1952,7 +1952,7 @@ nb ≥ max_active_turns × (ceil(workspace_per_req/32) + ceil(chunk/32))
 | 面 | 修前 | 修后 |
 |---|---|---|
 | 类型 | `TurnFloor::Bytes(usize)` | `TurnFloor::Pages(usize)`(缺省仍是 `Strict`) |
-| 页宽来源 | 地板不知道页宽 ⇒ 拿 `ctx_tokens × kv/token` 直接乘 | `BudgetInputs::page_tokens`(**与 KV 腿几何交叉校验**) |
+| 页宽来源 | 地板不知道页宽 ⇒ 拿 `ctx_tokens × kv/token` 直接乘 | `BudgetInputs::page_tokens`(**与 KV 块账房几何交叉校验**) |
 | 与池下限 | 两把尺(地板按字节,池下限/链增长按 `div_ceil(seq/page)`) | **同一把尺**:`floor_pages = min(n, ceil(ctx/page))`,字节只在报告面派生 |
 | 显式配置 | `dense_floor_mib` → `Bytes(mib<<20)`(**boot 前**换算) | 只存 **MiB 事实**;页数在装配期按池页宽**向上取整**(`dense_floor_with_mib`) |
 | 缺省地板 | 装配期填 `Bytes(ws_bytes)` | 装配期填 `Pages(ws_pages)`(与池下限/召回预算同一套页数) |
@@ -1978,7 +1978,7 @@ nb ≥ max_active_turns × (ceil(workspace_per_req/32) + ceil(chunk/32))
 | `owl-store --lib`(含新增 `floor_is_page_granular_and_capped` / `decompose_rejects_zero_page_width`) | **81/81**(修前 79) |
 | `owl-shared --lib`(含新增 `evict_policy_parses_lambda`) | **69/69** |
 | `owl-engine --lib`(含新增两条装配期单测) | **47/47** |
-| `Rel::open` 页宽交叉校验 | 新腿:腿 `block_tokens ≠ inputs.page_tokens` = **拒**(原只有每 token 字节一条) |
+| `StoreCore::open` 页宽交叉校验 | 新账域:腿 `block_tokens ≠ inputs.page_tokens` = **拒**(原只有每 token 字节一条) |
 | `store_admission_gate`(CPU mock 5 门) | **5/5** |
 | `gpu_08b_chunk_invariance_gate` | `max\|Δmass\|=0.0002` · 漂移 **0/96**(读数与修前同) |
 | `gpu_08b_select_decode_probe` | 视图步 26 · 回退 0 · 覆盖 94.5% · 物化 75.0%(与修前同) |
@@ -2047,7 +2047,7 @@ git stash pop         ⇒ 视图步 1 · 输出 2 字 · FAILED
 | `workspace_per_req` | 1024 tok = 32 页 | **8192 tok = 256 页**(常驻 256 块 = 保底 6 + top-k 250) |
 | 池下限算式 | `1 × (32 + 8) = 40 页 ≤ 1024` ✓ | `1 × (256 + 4) = **260 页** ≤ 1024` ✓(用掉四分之一) |
 | 准入地板 | 32 页 = 32 MiB/turn | **256 页 = 256 MiB/turn** |
-| 宿主 KV 腿 | (ctx−池) × 32 KiB = 3072 MiB | **不变**(非驻留上界只由 ctx−池 决定,与 ws 无关) |
+| 宿主 KV 块账房 | (ctx−池) × 32 KiB = 3072 MiB | **不变**(非驻留上界只由 ctx−池 决定,与 ws 无关) |
 
 实测(`OWL_SELECT_27B=1 OWL_E2E_ONLY=27b_select`,~26k tok prompt):
 

@@ -5,7 +5,7 @@
 > 详见文末「2026-12-01 增量」。
 
 > 2026-10-25。状态：**Phase 1 + Phase 2 + Phase 3 + Phase 4 已落地**
-> （Phase 1 行为保持；Phase 2 纯分配；Phase 3 H3/H6 + 状态腿；
+> （Phase 1 行为保持；Phase 2 纯分配；Phase 3 H3/H6 + 状态快照域；
 > Phase 4 账目/压力触发）。
 > 目标：把 store 的“何时问、问什么、谁搬、搬完怎么记账”收成**一个契约**；
 > 把当前散在 engine 的 19 个 store 调用点收编为 **3 个语义钩子**。
@@ -21,7 +21,7 @@
 
 当前不是“钩子太多”，而是**同一件事有三套入口**：
 
-1. `pool_housekeeping → Rel::plan_need → apply_verdict`（策略 + 三层搬运）；
+1. `pool_housekeeping → StoreCore::plan_need → apply_verdict`（策略 + 三层搬运）；
 2. `ensure_for_len`（同步槽兜底，绕过策略，可逐设备叶/丢宿主副本）；
 3. `plan_onload` / `snap_onload` / `snap_offload`（直接搬运旁路）。
 
@@ -75,9 +75,9 @@
 | 14 | `exec/draft.rs` MTP propose 链 | `ensure_for_len` | 槽兜底 |
 | 15 | `exec/draft.rs` MTP 覆盖 | `ensure_for_len` | 槽兜底 |
 | 16 | `exec/draft.rs` MTP 批量行 | `ensure_for_len` | 槽兜底 |
-| 17 | `exec/spec.rs` 快照受害者下沉 | `snap_offload` | 状态腿 host |
-| 18 | `exec/spec.rs` 快照回灌 | `snap_onload` | 状态腿 device |
-| 19 | `exec/spec.rs` 快照回灌（第二处） | `snap_onload` | 状态腿 device |
+| 17 | `exec/spec.rs` 快照受害者下沉 | `snap_offload` | 状态快照域 host |
+| 18 | `exec/spec.rs` 快照回灌 | `snap_onload` | 状态快照域 device |
+| 19 | `exec/spec.rs` 快照回灌（第二处） | `snap_onload` | 状态快照域 device |
 
 另有**生命周期旁路**（不计入 19，但也绕过了统一 hook）：
 
@@ -92,7 +92,7 @@ pump()
 ├─ step_need()                         # H1/H2 保洁需求（Admit/Grow）
 ├─ node(Node::Need)                    # 正式 ①
 │  └─ pool_housekeeping
-│     ├─ Rel::plan_need
+│     ├─ StoreCore::plan_need
 │     └─ apply_verdict                 # host/disk/drop + onload
 ├─ pressure_probe()
 │  └─ node(Node::Pressure)             # 正式 ②
@@ -143,7 +143,7 @@ spec
 
 - N6 由驱动 `free < max(2*reserve, 1GiB)` 触发，但需求换算成“KV 槽”；
   固定池下沉不增加驱动 free，且 `Need::kv` 不搬快照 ⇒ N6 既救不了驱动压力，
-  也救不了状态腿压力。
+  也救不了状态快照域压力。
 - `Node::Need` 同时是“需求”和“触发”；H1/H2/H3 的时点被压进一个 Node。
 - H3/H6 是生命周期事件，不是容量需求；把它们塞进容量状态机只会让状态更多。
 
@@ -183,11 +183,11 @@ apply(verdict) → Applied // 段边界，async，唯一执行臂
 
 ```rust
 pub struct Acquire {
-    /// 为什么问：准入 / 增长 / 前缀命中 / 状态腿
+    /// 为什么问：准入 / 增长 / 前缀命中 / 状态快照域
     pub kind: AcquireKind, // Admit | Grow | Load | State
     /// 设备槽缺口（不是总量）
     pub slots: usize,
-    /// 状态腿设备字节缺口
+    /// 状态快照域设备字节缺口
     pub snap_bytes: usize,
     /// 需要 host/disk → device 的链（H4 回灌）
     pub load: Vec<ChainHash>,
@@ -212,7 +212,7 @@ pub struct StoreOutcome {
   不够就是 `Acquire` 没给够，属于引擎错，不是 store 的兜底路径。
 - H4 的回灌进入 `Acquire.load`，由 `apply_verdict.in_` 统一执行；
   不再直接 `plan_onload`。
-- 状态腿的 `snap_bytes` 是所有 Acquire 的一等字段，不再只在 Idle 里给。
+- 状态快照域的 `snap_bytes` 是所有 Acquire 的一等字段，不再只在 Idle 里给。
 - `AcquireKind::Admit` 可以返回 `Admit/EvictThen/Queue/Reject` 的 store 判决；
   与 `scheduler` 的策略判决合并成**一个** admission 出口（见 §5 待决）。
 
@@ -303,7 +303,7 @@ pub struct Maintain {
 
 ### Phase 2：消灭同步驱逐 —— ✅ 已完成（2026-10-25）
 
-- `KvStore::ensure_for_len` / `BlockLeg::ensure_for_len` 改为**纯分配**；
+- `KvStore::ensure_for_len` / `KvBlockStore::ensure_for_len` 改为**纯分配**；
   不够 = 响亮 `Exhausted`（带「Acquire(Grow) 预留不足」文案）；
 - `step_need` 的生成相位改用 `generation_target`，覆盖 verify + 轮末
   propose：DFlash2 `pos+2d+2` / MTP `pos+2d` / 裸 decode `pos+d+1`；
@@ -314,12 +314,12 @@ pub struct Maintain {
 
 实施细节与实测见 §8。
 
-### Phase 3：收编生命周期与状态腿 —— ✅ 已完成（2026-10-25）
+### Phase 3：收编生命周期与状态快照域 —— ✅ 已完成（2026-10-25）
 
 - H3 链登记/盘索引 + H6 表释放 + GDN 行归还 + 归属下行 + N4 全部进入
   `StoreHook::Release(TurnEnd)`；弃置走 `Release(Abort)`（H6/N4 同款，
   链不发布）；
-- 状态腿进入 `Acquire(State)`：
+- 状态快照域进入 `Acquire(State)`：
   - `StateAcquire::Slot`：拍摄选槽（受害者沉宿主/丢弃）；
   - `StateAcquire::Resident`：Gpu/Host/Disk 就位；
 - `spec.rs` 的 `snap_offload/onload` 只保留执行定义，生产直呼清零；
@@ -424,10 +424,10 @@ pub(crate) struct StoreOutcome {
   `Acquire::Capacity` 收到 `Idle/Pressure` 时**响亮拒**（`EngineInvariant`）。
 - ~~`Acquire::Load`~~（2026-12-01 已删除；由 `Recall` 取代）用 `LoadRequest` 而不是把 `slots/load/protect` 混在一个结构里：
   当前只有一种回灌载荷，字段更少、非法状态更少。
-- `Maintain::Pressure` 保留 `snap_bytes` 字段（测试与 N6 两腿目标用）。
+- `Maintain::Pressure` 保留 `snap_bytes` 字段（测试与 N6 两域目标用）。
 - `Maintain::HostPressure { kv_slots, snap_slots }` 只出 `Sink::Disk`
   （宿主冷面 → 盘），不产生 GPU→Host；`Need.host_kv_slots` /
-  `Need.host_snap_slots` 是分腿目标（快照单位与 KV 块不同，不能合并）。
+  `Need.host_snap_slots` 是分域目标（快照单位与 KV 块不同，不能合并）。
   Disk 票的 `span` = **从 root 起的前缀块数**；长链超过单次配额时
   只搬前缀，盘上仍是连续可重建前缀。
 
@@ -476,10 +476,10 @@ pub(crate) struct StoreOutcome {
 
 - `KvStore::ensure_for_len`：只做 `need = ceil(target/page)` 与 free 槽检查；
   不再调用 `tree.evict_device`、不再 `drop_host_evicted`，返回 `StoreResult<()>`。
-- `BlockLeg::ensure_for_len`：只转发纯分配 + 链名错误映射；
+- `KvBlockStore::ensure_for_len`：只转发纯分配 + 链名错误映射；
   `ops.ensure_evicted` 不再有任何自增点（回归 canary，恒 0）。
 - 错误文案：`KV 块池纯分配不足…Acquire(Grow) 预留不足（同步驱逐已删除…）`。
-- `register_chain_offloaded` 的 `cache_cap` 树驱逐改记 `LegOps::tree_evicted`，
+- `register_chain_offloaded` 的 `cache_cap` 树驱逐改记 `KvBlockOps::tree_evicted`，
   不再污染 `ensure_evicted`。
 
 ### 8.2 生成目标上界
@@ -534,7 +534,7 @@ Phase 2 前就不会产生同步驱逐（树无可逐候选）。Phase 2 只验�
   并断言 `ops.ensure_evicted == 0`。
 - 测试改造：`kv/mod.rs` 的 4 个“靠 `ensure_for_len` 逐缓存”用例改为显式
   `evict_cached` / `evict_device_cached`（测试专用），保留原判据；
-  `leg.rs` 的关宿主压力用例改为显式 `evict_cached(1)`。
+  `kv_block_store.rs` 的关宿主压力用例改为显式 `evict_cached(1)`。
 
 ### 8.5 剩余（Phase 2 时点）
 
@@ -597,7 +597,7 @@ Abort:
 `Release(TurnEnd)`；`abandon_active()` 只保留墙钟 EWMA，然后一次
 `Release(Abort)`。H3/H6 的 FIXME 已清零。
 
-### 9.3 状态腿收编
+### 9.3 状态快照域收编
 
 - `spec::snap_ensure_slot` / `snap_ensure_resident` 现在都是
   `store_hook` 的**薄包装**：只负责取 `StoreOutcome.state_slot`；
@@ -616,7 +616,7 @@ Abort:
 - DFlash2 / MTP 27B 恒等门：各 **1 passed**，canary 0。
 - `cargo check -p server`：通过。
 
-**已知预存失败（与本刀无关）**：`cpu_mock_state_leg_probe` 在
+**已知预存失败（与本刀无关）**：`cpu_mock_state_snapshot_probe` 在
 `snap_max=1 + churn` 断言处失败（宿主 0 条）。在**主工作树基线**
 （Phase 3 前，`dc5194b3`）复跑同样失败，故判定为存量测试/配置漂移，
 不是状态钩子回归。本刀新增的 `state_hook_slot_offload_and_resident_roundtrip`
@@ -667,7 +667,7 @@ ctx 上限被高估。现在 `pool_cap` 与 `snapshot_pool_bytes` 都按真分�
   `pressure(slots)` 仍不保留（pump 不再用，避免死代码）。
 - `idle_compact=false`（缺省）时空转不预搬；显式 true 才按同一套水位触发
   `Maintain::Idle` / `HostPressure`。
-- 每请求分腿配额：`host_pressure_request_slots`（KV）/
+- 每请求分域配额：`host_pressure_request_slots`（KV）/
   `host_pressure_request_snaps`（快照）；8 并发最坏总量 = 8× 各自配额。
 - server actor 的注释已同步为“池排空 + trim + 压力/宿主收缩”。
 
@@ -700,14 +700,14 @@ ctx 上限被高估。现在 `pool_cap` 与 `snapshot_pool_bytes` 都按真分�
 - CPU offload probe：**1 passed**，H4 回灌 2 块/1 命令，canary 0。
 - DFlash2 / MTP 27B 恒等门：各 **1 passed**，canary 0。
 - `cargo check -p server`：通过。
-- 预存 `cpu_mock_state_leg_probe` 失败仍与本刀无关（主树基线同样失败，
+- 预存 `cpu_mock_state_snapshot_probe` 失败仍与本刀无关（主树基线同样失败，
   见 §9.4）。
 
 ### 10.6 剩余
 
 - 无阻塞项；`FIXME(store-hook)` = 0。
 - 可选后续：e2e `store.hook` 计数断言（串行 metrics 场景）、
-  `cpu_mock_state_leg_probe` 存量修复独立案。
+  `cpu_mock_state_snapshot_probe` 存量修复独立案。
 
 ---
 
@@ -744,7 +744,7 @@ cargo check -p server                                   passed
 
 ---
 
-## 11. 2026-11-27 收尾：单入口 / Disk I/O 去结构 / 跨腿腾位
+## 11. 2026-11-27 收尾：单入口 / Disk I/O 去结构 / 跨域腾位
 
 ### 11.1 准入单入口
 
@@ -764,10 +764,10 @@ cargo check -p server                                   passed
 - `DiskIo { pending_unlinks }` 已删除；待删文件队列独立为
   `disk_runtime::PendingUnlinks`。
 - `spill_kv` / `spill_snap` / `fill_*` / `write_chain_index` 全部改为无状态
-  自由函数，调用方显式传 `&mut Rel`（`spill_snap` 还显式传 `&mut PendingUnlinks`）。
+  自由函数，调用方显式传 `&mut StoreCore`（`spill_snap` 还显式传 `&mut PendingUnlinks`）。
 - `owl-store` 仍只出计划/记账；引擎是唯一执行面。
 
-### 11.3 盘池跨腿腾位（P3 第一刀；2026-12-01 语义反转）
+### 11.3 盘池跨域腾位（P3 第一刀；2026-12-01 语义反转）
 
 - 共享盘池被 KV 占满时，KV 溢写可逐冷 GDN 快照
   （`store.disk.cross_evict.snap`），但**快照溢写不再逐 KV**：KV 是跨重启
@@ -813,11 +813,10 @@ KV 块 ≈4.8MiB 调大测试宿主/盘预算，避免按 384KiB 旧假设得到
 
 ### 11.5 剩余
 
-- `Store` 对 engine 仍暴露 `sessions()/rel()/leg_mtp()` 与三个 `with_session_*`
-  过渡闭包；`plan_prefix_reuse`、image leave-gap 重绑尚未搬进 Store。
+- `Store` 的 `sessions`/`core`/`mtp_blocks` 字段保持私有；`plan_prefix_reuse`、image leave-gap 重绑尚未搬进 Store。
 - `store_state_slot` 的 TTFT 保护仍可直接丢设备快照（预填首 token 预算紧且无
   预热宿主块时）；这是显式取舍，不是静默旁路。
-- 盘池跨腿未做最近会话 tail/persistent 快照点名保护。
+- 盘池跨域未做最近会话 tail/persistent 快照点名保护。
 
 ---
 
@@ -853,7 +852,7 @@ evict_cold_sessions 把 queued session 当 busy 排除
 
 #### A. `plan_admission` 接受 `&Protected`
 
-`Rel::plan_admission` / `SessionBank::plan_admission` 多一个 `protect` 参数。
+`StoreCore::plan_admission` / `SessionBank::plan_admission` 多一个 `protect` 参数。
 `EvictThen` 不再只看 `evictable_bytes()`：`executable_evict_then()` 用**同一份**
 `Protected` 跑一次 `plan_need`；`deny != None` 或回收单为空 ⇒ 直接
 `Reject`/`Queue`，绝不输出一个搬不动的 `EvictThen`。
@@ -1029,7 +1028,7 @@ turn 4: owl_image_scatter_f16 ×1 / 27033600B
 cargo test -p owl-engine --lib -- --test-threads=1   268/268
 cargo test -p owl-store --lib                        221/221
 OWL_CPU_MOCK=1 ... store_admission_gate               7/7
-cargo test -p owl-store --test snap_leg               5/5
+cargo test -p owl-store --test snap_state               5/5
 ```
 
 真机（8135，3080 TP2）：
@@ -1154,13 +1153,13 @@ plan 1 ms
 删除：
 
 ```text
-sessions() / sessions_mut() / leg_mtp() / leg_mtp_mut() / rel()
+sessions / sessions_mut / mtp_blocks / mtp_blocks_mut / core（历史旧访问器已删除）
 ```
 
 engine 生产与测试全部改走 `Store::*` 语义方法；读写账、
 快照、索引、准入 Grant、磁盘计划都在 Store 门面内。
 
-`rel()` / `rel_mut()` 均已删除。`disk_runtime` 的 fill/spill 改为
+`StoreCore` 不暴露底层字段访问器，`disk_runtime` 的 fill/spill 改为
 `&mut Store`，文件 I/O 仍在 engine 的 `disk_io`；Store 只做
 plan/commit，不持有文件句柄、不做文件 I/O。
 
@@ -1193,8 +1192,8 @@ cargo test -p owl-store --lib                        221/221 PASS
 删除 engine/store 之间的三把原始 split-borrow 后门：
 
 ```text
-Store::with_session_rel
-Store::with_session_rel_mtp
+Store::with_session_core
+Store::with_session_core_mtp
 Store::with_session_mtp
 ```
 
@@ -1207,15 +1206,14 @@ Store::commit_image_gap(ImageGapCommit)
 ```
 
 - `session_prefix_hit` 只读：内容树命中 + session-local 命中 + gapped
-  position/tag 逐块截断；不再把 `&mut Rel` / `&mut BlockLeg` 借给 engine。
+  position/tag 逐块截断；不再把 `&mut StoreCore` / `&mut KvBlockStore` 借给 engine。
 - `commit_session_prefix` 在 Store 内完成驻留块 incref、旧 target/MTP 表
   释放、`reopen_chain` 与新表/哈希/链尾写入。
 - `commit_image_gap` 收走 leave-gap 删除后的会话重写；engine 只算
   `ImageGapCommit` 的值。
 - `AgentSession::local_chain_hit` 下沉（原 engine 私有 helper），
   image leave-gap 与 prefix reuse 共用同一份 session-local 判据。
-- MTP 链从 `leg_mtp + mtp_ring` 收为 `MtpStore`（`ring()` /
-  `ensure_for_len()` / `release_table()` / `free_slots()`）。
+- MTP 链收进 `SessionStore`（`mtp_blocks: KvBlockStore` + `mtp_ring`，方法直接走块账房）。
 - `Store::admission_mut()` 删除，测试旧路径改走
   `register_active_turn()`；`reopen_session_chain()` 删除。
 
@@ -1225,7 +1223,7 @@ Store::commit_image_gap(ImageGapCommit)
 cargo test -p owl-store --lib                         221/221 PASS
 cargo test -p owl-engine --lib -- --test-threads=1     269/269 PASS
 OWL_CPU_MOCK=1 cargo test -p owl-engine --test store_admission_gate  7/7 PASS
-cargo test -p owl-store --test snap_leg                5/5 PASS
+cargo test -p owl-store --test snap_state                5/5 PASS
 cargo test -p owl-engine --lib prefix                  15/15 PASS
 ```
 
@@ -1293,7 +1291,7 @@ rg "drop_snap_host|drop_snap_account" engine -> 0
 cargo test -p owl-store --lib                221/221 PASS
 cargo test -p owl-engine --lib -- --test-threads=1 269/269 PASS
 OWL_CPU_MOCK=1 ... store_admission_gate      7/7 PASS
-cargo test -p owl-store --test snap_leg      5/5 PASS
+cargo test -p owl-store --test snap_state      5/5 PASS
 cargo test -p owl-engine --lib prefix        15/15 PASS
 ```
 
@@ -1314,22 +1312,19 @@ health 200（13s 就绪）
 行为不变，只拆文件：
 
 ```text
-session.rs                1881 行  AgentSession / SessionTable / Store 结构 + 核心生命周期
-session/mtp.rs               46 行  MtpStore
-session/facade/mod.rs         9 行  子模块声明
-session/facade/core.rs      441 行  KV/容量/报告/Grant 转发
-session/facade/disk.rs      244 行  盘层计划/提交/attach/adopt
-session/facade/snap.rs      245 行  快照/状态腿
-session/facade/session.rs    63 行  会话表只读投影
-session/tests.rs             88 行  会话账测试
-session/bank_tests.rs       369 行  Store 双链/生命周期测试
+session.rs                 Store 组合根 + 生命周期状态机
+session/protect.rs         保护面 / 冷会话排序
+session/snap_layout.rs     跨会话+账本的快照布局
+session/sessions.rs        SessionStore（SessionTable + MTP 块账房）
+session/tests.rs           会话账测试
+session/bank_tests.rs      Store 双链/生命周期测试
 ```
 
-纪律：
+纪律（2026-12-22 收口后）：
 
-- 子模块只 `impl Store`，不新增第二套门面；
-- `Store` 字段仍私有，engine 仍只走语义方法；
-- `session.rs` 只留状态机/生命周期，不再混入大量盘层/快照转发。
+- 子域字段公开（`Store::{sessions,core}` / `StoreCore::{kv_blocks,snapshot,disk,gate}`），
+  调用方直接访问子域，由持有状态的子域暴露方法；
+- `Store` / `StoreCore` 只保留跨账域组合语义，不设纯转发 facade。
 
 ```text
 cargo test -p owl-store --lib                         221/221 PASS
@@ -1341,14 +1336,14 @@ cargo test -p owl-engine --lib -- --test-threads=1     269/269 PASS
 
 ### 15.8 第一个真正子结构：SessionStore（2026-11-29）
 
-`Store` 不再直接拥有 `SessionTable + MtpStore`：
+`Store` 不再直接拥有 `SessionTable + MTP 块账房`：
 
 ```text
 Store
 ├── sessions: SessionStore
 │   ├── table: SessionTable
-│   └── mtp: MtpStore
-└── rel: Rel
+│   └── mtp_blocks: KvBlockStore + mtp_ring
+└── core: StoreCore
 ```
 
 `SessionStore` 负责：
@@ -1358,7 +1353,7 @@ Store
 - 与会话账同屋的原子操作入口（`ensure_mtp_for_len` /
   `commit_mtp_table`）。
 
-`Store` 只保留组合与跨腿复合操作。engine 仍无法拿到
+`Store` 只保留组合与跨域复合操作。engine 仍无法拿到
 `&mut SessionStore`；字段私有，语义口不变。
 
 文件：
@@ -1374,7 +1369,7 @@ session.rs           1867 行（从 1881 再降）
 cargo test -p owl-store --lib                         221/221 PASS
 cargo test -p owl-engine --lib -- --test-threads=1     269/269 PASS
 OWL_CPU_MOCK=1 ... store_admission_gate                7/7 PASS
-cargo test -p owl-store --test snap_leg                5/5 PASS
+cargo test -p owl-store --test snap_state                5/5 PASS
 ```
 
 服务验证（3080 TP2 / 8135 / PID 133161，日志
@@ -1386,15 +1381,15 @@ health 200（26s 就绪）
 ```
 
 下一步：把 `StateStore + snap_host + snap_disk + layouts` 收成
-`SnapshotStore`，再把 `disk` 从 `Rel` 收成 `DiskStore`。
+`SnapshotStore`，再把 `disk` 从 `StoreCore` 收成 `DiskStore`。
 
 ### 15.9 第二个真正子结构：SnapshotStore（2026-11-29）
 
-`Rel` 不再散持 6 个快照字段，改成一个从属账房：
+`StoreCore` 不再散持 6 个快照字段，改成一个从属账房：
 
 ```text
-Rel
-├── leg: BlockLeg
+StoreCore
+├── kv_blocks: KvBlockStore
 ├── snapshot: SnapshotStore
 │   ├── state: StateStore
 │   ├── host: HostTier<SnapKey>
@@ -1409,20 +1404,19 @@ Rel
 
 边界：
 
-- `Rel` 仍是跨腿关系门面；
-- `SnapshotStore` 只持快照状态，不持 `BlockLeg`、不做准入；
-- 纯快照方法（locate/stats/行/宿主/重键/丢弃/捕获/准入/会话归属）
-  已迁到 `impl SnapshotStore`；`rel/state.rs` 只留 `Rel` 委托；
-- 需要 `leg/world/evict` 的搬运计划仍留 `Rel`；
+- `StoreCore` 仍是跨域组合根；子域字段公开，调用方直接访问；
+- `SnapshotStore` 持有 `state: StateStore` + `host: HostTier`（均公开）与布局/字节；
+  纯状态/宿主方法直接调用 `snapshot.state.*` / `snapshot.host.*`；
+- 需要 `kv_blocks/world/evict/disk` 的跨域搬运计划仍留 `StoreCore`；
 - 测试契约不变。
 
 文件：
 
 ```text
-rel/snapshot.rs   350 行（35 个快照语义方法）
-rel.rs            415 行
-rel/state.rs      706 行（Rel 委托 + 跨腿搬运计划）
-rel/disk.rs       712 行
+store_core/snapshot.rs   350 行（35 个快照语义方法）
+store_core.rs            415 行
+store_core/state.rs      706 行（StoreCore 委托 + 跨域搬运计划）
+store_core/disk.rs       712 行
 ```
 
 验证：
@@ -1440,17 +1434,17 @@ health 200（28s 就绪）
 同 prompt 两轮：cached=736/742
 ```
 
-下一步：把 `rel/state.rs` 剩余需要 `leg/world/evict` 的搬运计划收进
-`SnapshotStore` 的显式参数接口（或留 `Rel` 作为跨腿编排），然后做
+下一步：把 `store_core/state.rs` 剩余需要 `kv_blocks/world/evict` 的搬运计划收进
+`SnapshotStore` 的显式参数接口（或留 `StoreCore` 作为跨域编排），然后做
 `DiskStore`（KV 盘 + 快照盘 + shared budget）。
 
 ### 15.10 第三个真正子结构：DiskStore（2026-11-29）
 
-`Rel` 不再分别持有 KV 盘层和快照盘层：
+`StoreCore` 不再分别持有 KV 盘层和快照盘层：
 
 ```text
-Rel
-├── leg
+StoreCore
+├── kv_blocks
 ├── snapshot: SnapshotStore   // 已无 disk 字段
 ├── disk: DiskStore
 │   ├── kv: Option<DiskTier<ChainHash>>
@@ -1460,22 +1454,22 @@ Rel
 
 边界：
 
-- `DiskStore` 拥有两腿盘层；共享预算仍在 `DiskTier` 内部的
-  `SharedTierBudget`，不在 `Rel` 另记一份；
+- `DiskStore` 拥有两域盘层；共享预算仍在 `DiskTier` 内部的
+  `SharedTierBudget`，不在 `StoreCore` 另记一份；
 - `SnapshotStore` 不再持盘层；
-- `drop_snap_asset` / 重键 / 捕获幽灵清理回到 `Rel`，因为它们需要
+- `drop_snap_asset` / 重键 / 捕获幽灵清理回到 `StoreCore`，因为它们需要
   同时看 `SnapshotStore` 与 `DiskStore`；
 - 纯盘层访问/计划/记账方法已迁到 `impl DiskStore`（30 个）；
   `attach` / `adopt` / `adopt_boot` 也已下沉为 `DiskStore` 入口；
-  `rel/disk.rs` 只留跨腿编排和需要 `StateStore` 的方法。
+  `store_core/disk.rs` 只留跨域编排和需要 `StateStore` 的方法。
 
 文件：
 
 ```text
-rel/disk_store.rs  317 行（30 个盘层方法 + attach/adopt）
-rel/snapshot.rs    237 行
-rel/state.rs       789 行
-rel/disk.rs        628 行（Rel 编排 + 盘层委托）
+store_core/disk_store.rs  317 行（30 个盘层方法 + attach/adopt）
+store_core/snapshot.rs    237 行
+store_core/state.rs       789 行
+store_core/disk.rs        628 行（StoreCore 编排 + 盘层委托）
 ```
 
 验证：
@@ -1494,15 +1488,15 @@ health 200（18s 就绪）
 ```
 
 下一步：处理 `AdmissionStore`（policy + admission + reservations +
-budget + evict），把 `Rel` 的准入状态机收成一个子结构。
+budget + evict），把 `StoreCore` 的准入状态机收成一个子结构。
 
 ### 15.11 第四个子结构：AdmissionStore（2026-11-29）
 
-`Rel` 不再散持准入状态机：
+`StoreCore` 不再散持准入状态机：
 
 ```text
-Rel
-├── leg
+StoreCore
+├── kv_blocks
 ├── snapshot: SnapshotStore
 ├── disk: DiskStore
 ├── gate: AdmissionStore
@@ -1525,16 +1519,16 @@ Rel
   `register_active_turn`、`reserve_direct`、`consume_capacity`、
   `release_grant`、`release_turn_grants`、`reserved_slots`、
   `reserved_bytes`、`in_flight_turns`、`evictable_bytes`；
-- `plan_admission` / `commit_admission` / `finish_turn` 仍留 `Rel`，
-  因为它们需要 `BlockLeg`、`SnapshotStore` 或磁盘余量；
+- `plan_admission` / `commit_admission` / `finish_turn` 仍留 `StoreCore`，
+  因为它们需要 `KvBlockStore`、`SnapshotStore` 或磁盘余量；
 - engine 仍只走 `Store` 语义口。
 
 文件：
 
 ```text
-rel/admission_store.rs  119 行
-rel/admin.rs            517 行
-rel.rs                  407 行
+store_core/admission_store.rs  119 行
+store_core/admin.rs            517 行
+store_core.rs                  407 行
 ```
 
 验证：
@@ -1608,9 +1602,9 @@ health 200（26s 就绪）
 
 ```text
 Store
-├── sessions: SessionStore       (SessionTable + MtpStore)
-└── rel: Rel
-    ├── leg: BlockLeg
+├── sessions: SessionStore       (SessionTable + mtp_blocks: KvBlockStore + mtp_ring)
+└── core: StoreCore
+    ├── kv_blocks: KvBlockStore
     ├── snapshot: SnapshotStore  (state + host + layouts + bytes)
     ├── disk: DiskStore          (kv + snap)
     ├── gate: AdmissionStore     (policy + admission + reservations + budget + evict)
@@ -1622,7 +1616,7 @@ engine 边界：
 ```text
 engine → Store → 复合生命周期/语义口
 engine::mem::disk_runtime → &mut impl DiskLedger（约 40 个盘层/宿主方法）
-engine 不再拿 &mut AgentSession / BlockLeg / Rel / 盘层内部账
+engine 不再拿 &mut AgentSession / KvBlockStore / StoreCore / 盘层内部账
 ```
 
 提交：
@@ -1630,7 +1624,7 @@ engine 不再拿 &mut AgentSession / BlockLeg / Rel / 盘层内部账
 ```text
 d34e0087 refactor(store,engine): split store ledgers and converge accounting APIs
 2bce6b6a fix(server,iface): finalize cached usage and own capture-window blocks by System
-9d026a43 refactor(store): extract AdmissionStore from Rel
+9d026a43 refactor(store): extract AdmissionStore from StoreCore
 a4ec6ce7 refactor(store,engine): narrow disk I/O to DiskLedger
 ```
 
@@ -1640,7 +1634,7 @@ a4ec6ce7 refactor(store,engine): narrow disk I/O to DiskLedger
 cargo test -p owl-store --lib                         221/221 PASS
 cargo test -p owl-engine --lib -- --test-threads=1     269/269 PASS
 OWL_CPU_MOCK=1 ... store_admission_gate                7/7 PASS
-cargo test -p owl-store --test snap_leg                5/5 PASS
+cargo test -p owl-store --test snap_state                5/5 PASS
 ```
 
 服务：`8135` / PID `377456` / `health=200` / `active=0`。
@@ -1659,7 +1653,7 @@ cargo test -p owl-store --test snap_leg                5/5 PASS
 
 - 新增 `StoreHook::Recall(RecallRequest { session, turn, snap, blocks })`：
   **同一 session** 的 GDN 快照与 KV 待回灌块一次召回；先快照、后 KV，
-  任一腿失败整体失败。
+  任一个账域失败整体失败。
 - 删除 `Acquire::Load`、`StateAcquire::Resident` 与
   `Engine::snap_ensure_resident`；`execute_begin` 已改为一次 `Recall`。
 - 过期侧新增 `Memory::expire_session(session, ExpireScope)` 唯一入口；

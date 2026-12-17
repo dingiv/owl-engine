@@ -66,7 +66,7 @@ pub struct LoadedModel {
 /// 而"多少在显存 / 多少在 host / 下一步换谁"属于**账房**（要和 KV、快照抢同一张卡）。
 #[derive(Clone, Debug)]
 pub(crate) struct MoeLoad {
-    pub geom: owl_store::moe::MoeGeom,
+    pub geom: owl_store::MoeGeom,
     /// **实测**显存字节（bank 构建期累加，不是"专家数×平均"）。
     pub device_bytes: usize,
     /// **实测** host 字节（K=E 档 = 0：host 字段只是设备槽的别名）。
@@ -1435,7 +1435,7 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
             moe_facts = Some(MoeLoad {
                 device_bytes: runtime.device_bytes,
                 host_bytes: runtime.host_bytes,
-                geom: owl_store::moe::MoeGeom {
+                geom: owl_store::MoeGeom {
                     layers: runtime.layers.len(),
                     experts: runtime.spec.experts,
                     slots: runtime.spec.slots,
@@ -1515,7 +1515,7 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
             moe_facts = Some(MoeLoad {
                 device_bytes: runtime.device_bytes,
                 host_bytes: runtime.host_bytes,
-                geom: owl_store::moe::MoeGeom {
+                geom: owl_store::MoeGeom {
                     layers: runtime.layers.len(),
                     experts: runtime.spec.experts,
                     slots: runtime.spec.slots,

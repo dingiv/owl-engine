@@ -1,6 +1,6 @@
 //! 设备 ⇄ 宿主搬运原语（2026-11-18 S1，自 `owl-store::moves` 迁入）。
 //!
-//! **store 只描述搬运**：`owl_store::BlockLeg` 的 `OutPlan` / `InPlan` /
+//! **store 只描述搬运**：`owl_store::KvBlockStore` 的 `OutPlan` / `InPlan` /
 //! `ReadPlan` 给出 `SwapPiece`、槽台与块身份；真正的 `dtoh_at` /
 //! `upload_pinned_on` 在本模块执行。调用方拿到执行结果后再回 store
 //! `commit_*` / `abort_*`（见 `docs/devlog/dev/engine-models-store-boundary-handoff-2026-11-18.md`）。
@@ -118,8 +118,8 @@ mod tests {
     use super::*;
     use owl_cpu::CpuFace;
     use owl_iface::contract::{DeviceClient, Dtype};
-    use owl_store::host::{HostBlock, HostTier};
-    use owl_store::id::ChainHash;
+    use owl_store::{HostBlock, HostTier};
+    use owl_store::ChainHash;
 
     /// 造一个设备块并写入可辨识图样（全程走契约面：alloc → pinned 租约 → upload_pinned）。
     /// ⚠️ CPU 面值块恒 f32 ⇒ `elems` 按 f32 记账（块字节 = elems × 4）。

@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{StoreError, StoreResult};
 use crate::id::SnapKey;
-use crate::policy::{EvictCandidate, Leg};
+use crate::policy::{EvictCandidate, ResourceDomain};
 use crate::tier::{Owner, Tier};
 
 /// 快照的**生命周期 holder**（2026-12-02 A0）。
@@ -117,14 +117,6 @@ pub enum SnapRole {
 }
 
 impl SnapRole {
-    /// 淘汰排序键（小 = 先淘汰）。`Transient` 由 durability 先处理。
-    pub fn evict_rank(self) -> u8 {
-        match self {
-            SnapRole::History => 0,
-            SnapRole::Tail => 1,
-            SnapRole::Fork => 2,
-        }
-    }
 }
 
 /// **快照准入策略**（2026-11-18 v4；纯账，不搬内容）。
@@ -828,10 +820,6 @@ impl StateStore {
         self.snaps.get(&key).is_some_and(|s| s.holders.len() >= 2)
     }
 
-    /// 是否有 holder（查询口）。
-    pub fn snap_is_held(&self, key: SnapKey) -> bool {
-        self.snaps.get(&key).is_some_and(|s| !s.holders.is_empty())
-    }
 
     /// `Sink::Drop` 是否允许：无主，或仅有一个软 holder（Session）。
     ///
@@ -883,7 +871,7 @@ impl StateStore {
     /// 内容零搬运;层随条目**原样跟着走**(设备/宿主/盘三层一视同仁)。
     ///
     /// 注:本方法只管**账**。内容侧的重挂由调用方分头做
-    /// (`Rel::rekey_snap` 管宿主、engine 的盘层重挂走 plan/commit + rename、
+    /// (`StoreCore::rekey_snap` 管宿主、engine 的盘层重挂走 plan/commit + rename、
     /// 设备槽由池按 key 重标记)—— 三者都做完才算"新身份完整在场"。
     ///
     /// 语义边界(响亮):
@@ -956,7 +944,7 @@ impl StateStore {
                     && !s.holders.iter().any(|h| matches!(h, SnapHolder::Turn(_)))
             })
             .map(|(k, s)| EvictCandidate {
-                leg: Leg::State,
+                domain: ResourceDomain::State,
                 tier: s.tier,
                 bytes: s.bytes,
                 last_use: s.holder_use.values().copied().max().unwrap_or(s.last_use),
@@ -992,15 +980,11 @@ impl StateStore {
         Ok(bytes)
     }
 
-    /// 只回收无主快照；与 [`Self::drop_snap`] 同义，名称用于调用点自证。
-    pub fn drop_snap_unowned(&mut self, key: SnapKey) -> StoreResult<usize> {
-        self.drop_snap(key)
-    }
 
     /// **缓存淘汰专用 force drop**（A2）：移除所有 holder 并返回它们。
     ///
     /// 只允许全局/分层淘汰路径使用；session 生命周期路径必须走
-    /// [`Self::release_snap_holder`] 或 `Rel::release_snap`。
+    /// [`Self::release_snap_holder`] 或 `StoreCore::release_snap`。
     pub fn drop_snap_force(&mut self, key: SnapKey) -> StoreResult<(usize, Vec<SnapHolder>)> {
         let s = self
             .snaps
@@ -1183,7 +1167,7 @@ mod tests {
         let third = SnapKey::at_boundary(ChainHash::new(3));
         s.register_snap(third, 1, Tier::Gpu, SnapDurability::Durable);
         assert!(!s.rekey_snap(third, new), "目标已在账 ⇒ false");
-        // 宿主/盘层也重挂(内容侧由 `Rel::rekey_snap` / 盘层 plan+commit 负责)
+        // 宿主/盘层也重挂(内容侧由 `StoreCore::rekey_snap` / 盘层 plan+commit 负责)
         let host = SnapKey::at_boundary(ChainHash::new(4));
         s.register_snap(host, 1, Tier::Host, SnapDurability::Durable);
         let host_new = SnapKey::at_boundary(ChainHash::new(5));

@@ -20,9 +20,9 @@ impl Memory {
     ) -> Result<owl_store::Applied> {
         let active_sessions = ingress.active_session_ids();
         use owl_store::Sink;
-        let ledger0 = self.kv_ledger_brief();
+        let ledger0 = self.bank.kv_ledger_brief();
         let mut a = owl_store::Applied::default();
-        // ① 换出/驱逐(**两腿同单**:KV 链/叶 + GDN 快照;§30)
+        // ① 换出/驱逐(**两个账域同单**:KV 链/叶 + GDN 快照;§30)
         for item in &verdict.out {
             match item {
                 owl_store::EvictOut::Kv { chain, sink, span } => match sink {
@@ -42,7 +42,7 @@ impl Memory {
                         let _ = self.spill_host_kv_for_offload(ingress, want, &tail).await?;
                         let plan = self
                             .bank
-                            .plan_kv_offload_blocks(&tail)
+                            .plan_kv_offload_blocks_scoped(&tail, &[])
                             .map(|p| (p.blocks, p.pieces, p.table));
                         let (blocks, pieces, table) = match plan {
                             Ok(p) => p,
@@ -111,8 +111,9 @@ impl Memory {
                         let blocks = self.bank.chain_blocks(*chain);
                         let mut n = 0usize;
                         for b in blocks.into_iter().take((*span).max(1)) {
-                            let rel = &mut self.bank;
-                            if crate::mem::disk_runtime::spill_kv(rel, b, &active_sessions).await? {
+                            let bank = &mut self.bank;
+                            if crate::mem::disk_runtime::spill_kv(bank, b, &active_sessions).await?
+                            {
                                 n += 1;
                             }
                         }
@@ -144,9 +145,9 @@ impl Memory {
                     }
                     // **第三层(S6)**:快照宿主 → 磁盘(Transient 不会走到这里 —— 判据已排除)
                     Sink::Disk => {
-                        let rel = &mut self.bank;
+                        let bank = &mut self.bank;
                         let spilled = crate::mem::disk_runtime::spill_snap(
-                            rel,
+                            bank,
                             self.host.disk_mut(),
                             *key,
                             &active_sessions,
@@ -154,7 +155,7 @@ impl Memory {
                         .await?;
                         if spilled {
                             a.snap_spilled += 1;
-                        } else if self.bank.state_locate(*key) == Some(owl_store::Tier::Gpu) {
+                        } else if self.bank.snap_locate(*key) == Some(owl_store::Tier::Gpu) {
                             // 盘写不进去（配额到顶 / 账别）⇒ **加速面先让位**：
                             // 直接丢这一张，不允许“票搬不动”变成槽位死锁
                             // （2026-12-04 用户裁决：资源够就必须服务）。
@@ -242,7 +243,7 @@ impl Memory {
                 a.snap_dropped,
                 a.snap_spilled,
                 ledger0,
-                self.kv_ledger_brief()
+                self.bank.kv_ledger_brief()
             );
         }
         match self.bank.reconcile_snapshot_layers(false) {

@@ -112,7 +112,7 @@ setsid nohup /home/div/Documents/codes/packages/owl/target/release/server \
 
 ### 2.5 快照准入（上一刀，仍在）
 
-`StateStore::admit_snap` + `Rel::drop_snap_asset` + `SnapClass` 档位淘汰 +
+`StateStore::admit_snap` + `StoreCore::drop_snap_asset` + `SnapClass` 档位淘汰 +
 `msg_snap_keys` 重分类 + 会话关闭 detach。详见 2026-11-12 两份文档。
 
 ---
@@ -271,7 +271,7 @@ crates/engine/src/exec/spec.rs             capture 回填 block_hashes / 快照�
 crates/engine/src/exec/turn_end.rs         L1 写回 / 旧 tail 降级
 crates/engine/src/running.rs               submit 重分类 / close_session detach
 crates/store/src/state.rs                  admit_snap / reclassify / detach
-crates/store/src/rel.rs                    drop_snap_asset / 包装
+crates/store/src/store_core.rs                    drop_snap_asset / 包装
 crates/store/src/hooks.rs                  order_state_in_session
 apps/server/src/vision_processor.rs        data URL LRU
 crates/shared/src/config/mod.rs            vram_budget / 退役键

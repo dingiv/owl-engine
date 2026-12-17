@@ -103,7 +103,7 @@ struct MtpChainEntry { hashes: Vec<ChainHash>, pages: Vec<u32> }
 
 ## 5. 没做的（明确边界）
 
-1. **冷的长 turn 仍需要一条完整链**（target 池与链池是两条腿）：235k 冷 prefill 要 7361 页，
+1. **冷的长 turn 仍需要一条完整链**（target 池与链池是两个账域）：235k 冷 prefill 要 7361 页，
    池 8192 刚够；先跑过别的会话时靠 §2.3 的"放空闲链"腾出来。
 2. **`mtp_ring`（物理环）对 Qwen4 的 QSA 没接线**：boot 直接拒
    `QSA(mtp): 草稿 KV 页数 384 ≠ 主池页数 8192（压缩行与 KV 行不同尺）`。

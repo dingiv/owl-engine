@@ -1,31 +1,34 @@
-//! 关系层门面(`Rel`)—— 两个独立管理器 + 一层关联(裁决②;设计卷 §3.1/§3.2)。
+//! store 组合核心(`StoreCore`)—— KV 块账房、状态快照账房、盘层与准入账的组合根。
 //!
 //! **职责只有四条**:①身份映射 ②召回语义判定 ③换出单合并 ④报告口径。
 //! 不含前向计算;搬运只出计划（`plan_*`），执行在 engine 的 `io`（律⑦ / S1）。
+//! 各子域字段直接公开，调用方直接访问 `kv_blocks` / `snapshot` / `disk` / `gate`，
+//! 本类型只保留跨账域组合语义（召回、准入与搬运编排、报告）。
 //!
 //! ```text
 //! probe(PrefixId) → RecallHit { kv_tier, snap_tier, blocks }
-//!                   ├ 两腿都在 ⇒ RecallMode::Exact      (精确续跑;本引擎独有)
+//!                   ├ 两个账域都在 ⇒ RecallMode::Exact      (精确续跑;本引擎独有)
 //!                   ├ 只 KV    ⇒ RecallMode::ContextOnly(论文式上下文召回;近似)
 //!                   └ 都无     ⇒ RecallMode::Miss
 //! ```
 //!
-//! # S3 身份迁移(本刀)
+//! # 子域直接访问
 //!
-//! KV 腿从"物理槽号账"升级为 **槽池 + 内容前缀树**(`kv`);`Rel` 仍是**唯一门面**:
-//! engine 侧的块表操作(`ensure_for_len`/`register_chain`/`release_table`)与
-//! 卸载/回灌都从这里进 —— 跨腿台账([`TierLedger`])只在门面上维护,腿内自洽。
+//! KV 块账房从"物理槽号账"升级为 **槽池 + 内容前缀树**(`kv`)；`StoreCore` 是跨账域组合根：
+//! 子域字段 `kv_blocks` / `snapshot` / `disk` / `gate` 直接公开，调用方直接访问对应账域的方法
+//! （如 `core.kv_blocks.slots_free()`、`core.snapshot.state.locate(key)`、`core.disk.*`）。
+//! 本类型只保留 召回、跨账域降级、搬运编排与报告等组合语义。
 
-use crate::budget::{Admission, AdmissionVerdict, BudgetInputs, TurnFloor, VramBudget};
-use crate::disk::{AdoptReport, DiskEvictPlanOf, FillPlanOf, SpillPlanOf};
+use crate::budget::{AdmissionVerdict, BudgetInputs, TurnFloor, VramBudget};
+use crate::disk::{AdoptReport, DiskEvictPlanOf, SpillPlanOf};
 use crate::error::{StoreError, StoreResult};
 use crate::host::SlotTable;
 use crate::host::{HostBlock, HostTier};
 use crate::id::{ChainHash, PrefixId, SnapKey};
-use crate::kv::{CacheUpdate, KvDiag, KvStats};
-use crate::leg::{BlockLeg, Carrier, ChainHit, InPlan, LegConfig, LegStats, PoolLayout, ReadPlan};
+use crate::kv::{KvDiag, KvStats};
+use crate::kv_block_store::{KvBlockStore, Carrier, ChainHit, KvBlockConfig, KvBlockStats};
 use crate::plan::MemoryPlan;
-use crate::policy::{AdmissionPolicy, EvictCandidate, EvictPolicy};
+use crate::policy::{AdmissionPolicy, EvictCandidate};
 use crate::reservations::{Grant, ReservationId, ReservationKind};
 use crate::state::{SnapDurability, StateStats, StateStore};
 use crate::tier::{AssetKind, Tier, TierReport};
@@ -46,13 +49,7 @@ pub use snapshot::SnapshotStore;
 pub use state::{SnapAssetDrop, SnapDropPlan, SnapRelease};
 mod state;
 
-/// KV 腿几何(boot 装配一次;`block_tokens` 本引擎恒 32 —— 设计卷 §3.6.2)。
-///
-/// 收编后本类型只是 [`LegConfig`] 的**别名位**(门面签名可读性用):几何的唯一产地
-/// 是腿自己的 `LegConfig`(§23.1)。
-pub type KvConfig = LegConfig;
-
-/// 召回语义(关系层的核心产物;两腿独立 ⇒ 命中可以只有一半)。
+/// 召回语义(StoreCore 组合核心的核心产物;两个账域独立 ⇒ 命中可以只有一半)。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecallMode {
     /// 块链 + 状态快照都在 ⇒ **精确续跑**(位置不重排、状态直接还原)。
@@ -85,13 +82,13 @@ pub struct KvCheckpointPlan {
 /// **准入计划（dry-run）**：只读 Store 状态算出的“如果现在放行，会占多少 / 会得到什么判决”。
 ///
 /// 判据分两段：
-/// 1. `Rel::check(floor, ctx)`：per-turn 地板 / 腾位；
+/// 1. `StoreCore::check(floor, ctx)`：per-turn 地板 / 腾位；
 /// 2. `reserved_slots` 的**完整预算**（非超卖 = ctx + max_new；超卖 = 工作集）
 ///    以及超卖溢出是否真有宿主/磁盘可落。
 ///
 /// 纪律（2026-11-18 用户裁决）：
-/// - [`Rel::plan_admission`] **零状态变更**，可任意次调用；
-/// - 计划结果为 `Admit` 时，engine 才可调 [`Rel::commit_admission`]；
+/// - [`StoreCore::plan_admission`] **零状态变更**，可任意次调用；
+/// - 计划结果为 `Admit` 时，engine 才可调 [`StoreCore::commit_admission`]；
 /// - `EvictThen` / `Queue` / `Reject` 都不是可提交态：先执行搬迁/排队/拒绝；
 /// - `commit` 只收**实际完成值**（floor/槽数），是独立的状态修改 API；
 ///   没有 open/commit/abort 三态，也没有回滚日志。
@@ -145,9 +142,9 @@ pub struct AdmissionApplied {
 pub struct RecallHit {
     /// attention 块链所在层(`None` = 未命中)。
     pub kv_tier: Option<Tier>,
-    /// GDN 快照所在层(`None` = 无快照腿)。
+    /// GDN 快照所在层(`None` = 无状态快照域)。
     pub snap_tier: Option<Tier>,
-    /// 命中块数(0 = 无 KV 腿)。
+    /// 命中块数(0 = 无 KV 块账房)。
     pub blocks: usize,
 }
 
@@ -170,7 +167,7 @@ impl RecallHit {
         }
     }
 
-    /// 是否命中任意一腿。
+    /// 是否命中任意一个账域。
     pub fn hit(&self) -> bool {
         self.kv_tier.is_some()
     }
@@ -194,7 +191,7 @@ pub struct Protected {
     pub active_sessions: Vec<u64>,
 }
 
-/// **turn 终局归还报告**（[`Rel::finish_turn`] 的返回值；诊断/日志用）。
+/// **turn 终局归还报告**（[`StoreCore::finish_turn`] 的返回值；诊断/日志用）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TurnRelease {
     /// 准入账里确实有该 turn 并被移除。
@@ -210,11 +207,11 @@ pub struct TurnRelease {
 pub struct StoreReport {
     /// 三层账明细。
     pub tiers: TierReport,
-    /// attention 腿统计。
+    /// attention 块账房统计。
     pub kv: KvStats,
     /// **槽引用 / 可下沉性诊断**(为何腾不出槽的判据面;`/debug/vram`)。
     pub kv_diag: KvDiag,
-    /// 状态腿统计。
+    /// 状态快照域统计。
     pub state: StateStats,
     /// 活跃 turn 数。
     pub active_turns: usize,
@@ -238,18 +235,18 @@ pub struct StoreReport {
     pub host_resident_bytes: usize,
     /// 宿主层空转缓冲字节(真实 RAM;报告必须算上)。
     pub host_free_bytes: usize,
-    /// **共享宿主预算已用字节**（KV + 快照两腿合计；与 `平resident+free` 的差额
+    /// **共享宿主预算已用字节**（KV + 快照两个账域合计；与 `平resident+free` 的差额
     /// = 未归还的预留/在飞借台 —— 2026-12-03 账目失守的判据面）。
     pub host_budget_used_bytes: usize,
     /// 共享宿主预算总量（0 = 未启用共享档）。
     pub host_budget_total_bytes: usize,
-    /// 磁盘层(KV 腿;`None` = 关层)。
+    /// 磁盘层(KV 块账房;`None` = 关层)。
     pub disk_kv: Option<crate::disk::DiskStats>,
-    /// 磁盘层(状态腿;`None` = 关层)。
+    /// 磁盘层(状态快照域;`None` = 关层)。
     pub disk_snap: Option<crate::disk::DiskStats>,
     /// **磁盘层按会话归属**(KV 链 + 快照；`NO_SESSION` = 无主/孤儿)。
     pub disk_sessions: Vec<DiskSessionUsage>,
-    /// **事件账**(DeviceHandle 钩子的出借登记;与腿自报互为校验 —— 两独立来源)。
+    /// **事件账**(DeviceHandle 钩子的出借登记;与账房自报互为校验 —— 两独立来源)。
     pub events: EventBook,
     /// **boot 显存计划**(V0;`None` = 旧装配/测试未注入)。
     pub plan: Option<MemoryPlan>,
@@ -282,7 +279,7 @@ pub struct EventBook {
     /// 记账失败计数(非零 = 有事件没入账;**不许静默**)。
     pub hook_fail: u64,
     /// **片级换层跳过**计数(口径不支持:KV 池物理块 = 多层片,swap 逐片发 ⇒
-    /// 事件账的层归属对该资产不适用,以腿自报为准)。**不是**失败。
+    /// 事件账的层归属对该资产不适用,以账房自报为准)。**不是**失败。
     pub partial_moves: u64,
     /// **逐 rank 在借 id 集**(与块账房做全等门的原料)。
     pub ids: Vec<(u8, Vec<u64>)>,
@@ -308,7 +305,7 @@ pub struct OpenLoan {
     pub rank: u8,
 }
 
-/// **状态腿淘汰序的一条**(诊断;会话感知淘汰的可观测面)。
+/// **状态快照域淘汰序的一条**(诊断;会话感知淘汰的可观测面)。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SnapEvictPreview {
     /// 快照键。
@@ -342,22 +339,22 @@ pub struct AdoptChainsReport {
 /// **磁盘接线回执**(boot;engine 建目录 / 扫盘 / 报告用)。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiskAttach {
-    /// KV 腿内容目录。
+    /// KV 块账房内容目录。
     pub kv_root: std::path::PathBuf,
-    /// 状态腿内容目录。
+    /// 状态快照域内容目录。
     pub snap_root: std::path::PathBuf,
-    /// KV 腿可容块数。
+    /// KV 块账房可容块数。
     pub kv_slots: usize,
-    /// 状态腿可容快照数。
+    /// 状态快照域可容快照数。
     pub snap_slots: usize,
 }
 
-/// 关系层门面:两个独立管理器 + 一层关联。
+/// store 组合核心:两个独立管理器 + 一层关联。
 ///
-/// **收编后**(§23.1):KV 腿的全部状态(槽池/内容身份树/宿主物理)只住 [`BlockLeg`];
-/// 本层不另记一份 —— `ledger` 只记 store 自管面(状态腿/保留面/弹性面),
-/// KV 块面的真源 = 腿的报告(`LegStats`)。
-/// **快照与其 KV 边界块的配对视图**（`Rel::snap_kv_pair`）。
+/// **收编后**(§23.1):KV 块账房的全部状态(槽池/内容身份树/宿主物理)只住 [`KvBlockStore`];
+/// 本层不另记一份 —— `ledger` 只记 store 自管面(状态快照域/保留面/弹性面),
+/// KV 块面的真源 = 账域的报告(`KvBlockStats`)。
+/// **快照与其 KV 边界块的配对视图**（`StoreCore::snap_kv_pair`）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SnapKvPair {
     /// 快照所在层。
@@ -366,7 +363,7 @@ pub struct SnapKvPair {
     pub kv: crate::Carrier,
 }
 
-/// **宿主满时的统一溢写计划**（`Rel::plan_host_spill`）。
+/// **宿主满时的统一溢写计划**（`StoreCore::plan_host_spill`）。
 #[derive(Clone, Debug, Default)]
 pub struct HostSpillPlan {
     /// 先落盘的快照（最冷先走；每条释放多个宿主槽）。
@@ -392,75 +389,32 @@ pub struct SwapKvPlan {
     pub in_pieces: Vec<Vec<SwapPiece>>,
 }
 
-/// **关系层唯一门面**：KV 腿 + 状态腿 + 盘层 + 准入账的组合件。
+/// **store 组合核心**：KV 块账房 + 状态快照域 + 盘层 + 准入账的组合根。
 ///
-/// 字段全部私有；engine 只通过语义方法读取/推进账本，禁止直接拼内部账。
-pub struct Rel {
+/// 子域字段公开，调用方直接访问对应账域；跨账域语义留在本类型。
+pub struct StoreCore {
     /// **快照布局规划器配置**（密度 / 尾窗 / 会话上限 / 分叉铁钉）。boot 注入。
     snap_plan: crate::snap_plan::SnapPlanCfg,
-    /// attention 块腿(账 + 宿主物理 + 搬运口 —— 唯一状态持有者)。
-    ///
-    /// 字段私有：engine 只能经 [`Rel::leg`] / [`Rel::leg_mut`] 取用。
-    leg: BlockLeg,
-    /// 状态腿快照账房（GDN 行/快照 + 宿主 + 盘 + 布局）。
-    snapshot: SnapshotStore,
-    /// KV / 快照两腿盘层账房。
-    disk: DiskStore,
+    /// attention KV 块账房(账 + 宿主物理 + 搬运口 —— 唯一状态持有者)。
+    pub kv_blocks: KvBlockStore,
+    /// 状态快照域快照账房（GDN 行/快照 + 宿主 + 盘 + 布局）。
+    pub snapshot: SnapshotStore,
+    /// KV / 快照两个账域盘层账房。
+    pub disk: DiskStore,
     /// **选择层检索索引**(B 轴:Mean-K 块级索引;host 驻留 —— 论文同款)。
-    index: Option<crate::select::MeanKIndex>,
-    /// 语义账（状态腿快照/行 + 保留面/弹性面 + DeviceHandle 事件账）。
+    pub index: Option<crate::select::MeanKIndex>,
+    /// 语义账（状态快照域快照/行 + 保留面/弹性面 + DeviceHandle 事件账）。
     ledger: crate::tier::SharedLedger,
     /// 准入策略 + 活跃账 + 票账 + 预算 + 驱逐策略。
-    gate: AdmissionStore,
-    /// **TP world**(2026-10-20):宿主腿每条链/每条快照占 `world` 个平面
+    pub gate: AdmissionStore,
+    /// **TP world**(2026-10-20):宿主层每条链/每条快照占 `world` 个平面
     /// (= 每 rank 半份)。单卡恒 1。
     world: usize,
     /// **boot 显存计划**(V0;`attach_memory_plan` 注入,与预算入参交叉校验)。
     plan: Option<MemoryPlan>,
 }
 
-impl Rel {
-    /// 盘层子结构（只读）。
-    pub fn disk(&self) -> &DiskStore {
-        &self.disk
-    }
 
-    /// 选择层索引（未注册 = `None`）。
-    pub fn index(&self) -> Option<&crate::select::MeanKIndex> {
-        self.index.as_ref()
-    }
-
-    /// 活跃 turn 在飞账（只读）。
-    pub(crate) fn admission(&self) -> &Admission {
-        &self.gate.admission
-    }
-
-    /// 活跃 turn 在飞账（可变；仅限 `Store` 的复合账口）。
-    pub(crate) fn admission_mut(&mut self) -> &mut Admission {
-        &mut self.gate.admission
-    }
-
-    /// 卡级预算(只读)。
-    pub fn budget(&self) -> &VramBudget {
-        &self.gate.budget
-    }
-
-    /// 换驱逐策略(策略对象可换,判据不散 —— §3.2)。
-    /// **召回信号转发**(B-4):召回点选中哪些块 ⇒ 策略面(attention-aware LRFU)。
-    pub fn note_recall(&self, selected: &[ChainHash]) -> StoreResult<()> {
-        self.gate.evict.note_recall(selected)
-    }
-
-    /// 驱逐策略名(报告/测试面)。
-    pub fn evict_policy_name(&self) -> &'static str {
-        self.gate.evict.name()
-    }
-
-    /// 换驱逐策略(`[kvmem] evict_policy`;装配期一次)。
-    pub fn set_evict_policy(&mut self, p: Box<dyn EvictPolicy>) {
-        self.gate.evict = p;
-    }
-}
 
 #[cfg(test)]
 mod tests;

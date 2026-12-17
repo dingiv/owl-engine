@@ -1799,7 +1799,7 @@ loan 永远 `pooled=true` 且不在池里**。表现为每 chunk 泄漏数 MiB(2
 | **占位符归一** | `insert_one` 把 `Some(u32::MAX)`(`HOST_PLACEHOLDER`,内容在宿主)**归一成 `None`** —— 旧实现把它当真槽存进 `Entry.slot`,turn 收口的整链登记会把 `u32::MAX` 拿去 `incref/decref` ⇒ `槽越界`(虚拟化档必踩;重绑定分支放大了它) |
 
 门:`kv::tests::rebind_repoints_tree_entry_to_new_slot`(新槽 refs==2、旧槽树引用释放、
-命中面槽序 = 新槽)+ `Rel::register_chain_inc` 同步补 `drop_host_evicted`(增量登记
+命中面槽序 = 新槽)+ `StoreCore::register_chain_inc` 同步补 `drop_host_evicted`(增量登记
 原先漏丢宿主副本,属同族账漏)。
 
 修后复测:60k→70k 续跑 **双双成功**;22.9k 同前缀复跑 3.2 s。
@@ -1976,7 +1976,7 @@ cos/sin          = cos/sin(pos·inv_freq) · (0.1·ln(factor)+1)·attention_fact
 | `exec/phases.rs::execute_begin` 的 `pending_loads` 回灌 `swap(In)` | 同上 | rank1 页不恢复 ⇒ 回灌后 peer 读旧内容 |
 | `exec/coverage.rs` 视图页表 `write_select_view`(**唯一一处**;`prefill_chunk` 的按 rank 写是对的) | `self.dev.pool` | 选择层视图在 peer 上是捕获期旧表 |
 | `exec/spec.rs::snap_offload` / `snap_ensure_resident`(GDN 快照) | 同族 | 快照回灌后 peer 状态不一致(实测有 `快照 … 不在设备槽` 弃 turn) |
-| `store::Rel` | **一本 host 账**:`ram_pool_size` 只按一份算,链条目 = 1 页字节 | peer 的那半 KV 无处落 |
+| `store::StoreCore` | **一本 host 账**:`ram_pool_size` 只按一份算,链条目 = 1 页字节 | peer 的那半 KV 无处落 |
 
 **修法(建议,未施工)**:给宿主腿加 **planes = world** 维度 ——
 ① `HostTier` 每链条目 = `planes × block_bytes`(`ram_pool_size` 语义不变 = 两 rank 合计);
@@ -1998,9 +1998,9 @@ cos/sin          = cos/sin(pos·inv_freq) · (0.1·ln(factor)+1)·attention_fact
 
 | 层 | 文件 | 内容 |
 |---|---|---|
-| store | `leg.rs` | `BlockLeg::open_planes(cfg, world)`;宿主槽 = `world × 单页`;`attach_pool_peer`(peer 的 `PieceSpec`,块 id 每 rank 一套);`out/in_pieces(…, plane)` 带**平面基址** `plane × 单页` |
-| store | `leg.rs` | `BlockOutPlan/OutPlan/InPlan.pieces` → **每平面一组**(`Vec<Vec<SwapPiece>>`) |
-| store | `rel.rs` | `Rel::open_world(…, world)`、`attach_snap_layout_peer`、`snap_pieces(slot, plane)`、快照片同样按平面分组;`attach_disk` 对 `world > 1` **响亮拒**(盘层平面账未做) |
+| store | `kv_block_store.rs` | `KvBlockStore::open_planes(cfg, world)`;宿主槽 = `world × 单页`;`attach_pool_peer`(peer 的 `PieceSpec`,块 id 每 rank 一套);`out/in_pieces(…, plane)` 带**平面基址** `plane × 单页` |
+| store | `kv_block_store.rs` | `BlockOutPlan/OutPlan/InPlan.pieces` → **每平面一组**(`Vec<Vec<SwapPiece>>`) |
+| store | `store_core.rs` | `StoreCore::open_world(…, world)`、`attach_snap_layout_peer`、`snap_pieces(slot, plane)`、快照片同样按平面分组;`attach_disk` 对 `world > 1` **响亮拒**(盘层平面账未做) |
 | engine | `running.rs` | `swap_all_ranks(dir, &[Vec<SwapPiece>], table)`(槽台**原箱**在两条命令间传递 ⇒ 一次借台/一次落账)、`write_select_view_all`(视图页表写两 rank) |
 | engine | `engine.rs`/`session.rs` | boot 注册 peer 池布局与 peer 快照布局;`BankPlan.world` |
 | engine | `coverage.rs`/`phases.rs`/`spec.rs`/`running.rs` | 五处 swap 全走 `swap_all_ranks`;快照槽索引 `snap_place/clear` 镜像到 peer |
@@ -2013,7 +2013,7 @@ cos/sin          = cos/sin(pos·inv_freq) · (0.1·ln(factor)+1)·attention_fact
 | 宿主腿 + 选择层开(池 32768 / host 66560 / ws 1024) | 22 796 tok **HIT**;10 525/15 996 **HIT** |
 | 单卡同档(回归确认) | 10 525 **HIT**;52 826 MISS(**与修前一致** —— 选择层在该合成 prompt 上 52k 就会漏,不是回归) |
 
-⇒ **宿主腿的双 rank 搬运已经正确**:池超界后 KV 不再在 peer 上读旧页。
+⇒ **宿主账域的双 rank 搬运已经正确**:池超界后 KV 不再在 peer 上读旧页。
 
 **新堵点(下一刀)**:1M TP 预填在 **~128k token** 撞 `vram-hard-budget`
 (24 GB 卡 free 122 MiB)。实测指纹(同一 boot,逐 turn 查 nvidia-smi):
@@ -2103,15 +2103,15 @@ row-parallel 侧的切片/别名路径)。
 **遗留(两件,均非本刀)**:
 1. ~~**第二个长 turn 会撞宿主预算**(`宿主层越界 69 795 315 712 > 69 793 218 560`)
    —— 上一 turn 的 28 245 个宿主 KV 块(≈56 GiB)躺在前缀缓存里没有逐出;
-   KV 腿 `host.put` 缺"先逐最冷再放"的政策(快照腿有,见 §23 早期);~~
-   → **已解(§23.12)**:KV 腿补齐“宿主满先逐最冷” + `host_free_slots` 的 TP 单位修正;
+   KV 块账房 `host.put` 缺"先逐最冷再放"的政策(快照腿有,见 §23 早期);~~
+   → **已解(§23.12)**:KV 块账房补齐“宿主满先逐最冷” + `host_free_slots` 的 TP 单位修正;
 2. **900k 档的 needle 召回不稳定**(同 probe 单卡 52.8k 也有 MISS;TP 22.8k 命中)
    —— 属**选择层质量**,与显存/正确性无关;要判 1M 召回得换更强的 retrieval 口径
    (多针/问答对),需要单独一轮质量门。
 
 ### 23.12 收尾:宿主逐出政策 + 盘块粒度(2026-10-20)
 
-**① KV 腿的“宿主满先逐最冷”**(解 §23.11 遗留 1)
+**① KV 块账房的“宿主满先逐最冷”**(解 §23.11 遗留 1)
 
 现象:第二个长 turn 在 `plan_offload → lend_slots` 撞
 `宿主层越界 69 795 315 712 > 69 793 218 560`;上一 turn 的 28 245 个宿主块
@@ -2119,10 +2119,10 @@ row-parallel 侧的切片/别名路径)。
 
 根因两条:
 
-- **单位错**:`BlockLeg::host_free_slots()` 除的是单平面页(`kv.block_bytes()`),
+- **单位错**:`KvBlockStore::host_free_slots()` 除的是单平面页(`kv.block_bytes()`),
   而宿主槽 = `planes × 单页` ⇒ TP2 把可用槽数**高估 2 倍** ⇒ 计划按“有位”出票,
   借台借到一半才撞墙(实测差额 ≈1024 块 = 2 MiB);
-- **政策缺**:快照腿 `plan_snap_offload` 有“宿主满 ⇒ 先逐最冷”,KV 腿没有。
+- **政策缺**:快照腿 `plan_snap_offload` 有“宿主满 ⇒ 先逐最冷”,KV 块账房没有。
 
 修法(两层,同一政策):
 
@@ -2130,10 +2130,10 @@ row-parallel 侧的切片/别名路径)。
   (内容留,`Sink::Disk`)②盘不够/无盘才丢最冷宿主链
   (`host_prune_candidates`:最冷叶、从链尾向内削、遇设备块即止;前缀留着)
   ⇒ 轮一才在腾出的位上出 `Sink::Host` 票。执行序 = 票序(Disk/Drop 在 Host 前);
-- 执行面 `Rel::plan_kv_offload`:计划失准(盘写失败/账漂)时先 `host_relieve`
+- 执行面 `StoreCore::plan_kv_offload`:计划失准(盘写失败/账漂)时先 `host_relieve`
   (真删最冷)再借台,并记 `ops.host_relief_blocks`;engine 打点
   `store.host.relief_blocks` + WARN —— **计划乐观不许隐身,也不许硬崩**;
-- **磁盘回填口** `Rel::host_fill`(盘 → 宿主,发生在 `plan_onload` 之前)同一政策:
+- **磁盘回填口** `StoreCore::host_fill`(盘 → 宿主,发生在 `plan_onload` 之前)同一政策:
   宿主满先逐最冷(保护本链)再落 —— 裸 `host_put` 会在回填前撞 `Exhausted`,
   把整单 onload 拖死;
 - `host_free_slots` 单位改为 `host.block_bytes()`(TP 下不再高估)。
@@ -2145,9 +2145,9 @@ row-parallel 侧的切片/别名路径)。
 
 **② 盘块粒度 = 宿主槽**(TP 可接盘)
 
-`attach_disk` 原先 `world > 1` 响亮拒,盘块按 `leg.slot_bytes()`(单平面)开层;
+`attach_disk` 原先 `world > 1` 响亮拒,盘块按 `kv_blocks.slot_bytes()`(单平面)开层;
 但溢写取料口是 `host_take`(整个宿主槽 = `planes × 单页`)⇒ TP 下盘块字节不匹配
-(写 2×、读 1× = 静默截断)。改为 `leg.host_slot_bytes()` 并去掉世界守卫;
+(写 2×、读 1× = 静默截断)。改为 `kv_blocks.host_slot_bytes()` 并去掉世界守卫;
 用例 `disk_block_is_the_host_slot_under_tp` 钉死“计划字节 = 2 页、盘槽数按链块算”。
 
 ## 二十四、IQ 族落地：IQ4_NL / IQ4_XS / IQ3_XXS / IQ3_S（2026-10-20）

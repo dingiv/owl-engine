@@ -29,21 +29,21 @@ fn cell_for(i: &BudgetInputs) -> crate::tier::SharedLedger {
     })
 }
 
-fn kv_cfg(slots: usize, cache_cap: usize) -> KvConfig {
-    KvConfig {
+fn kv_cfg(slots: usize, cache_cap: usize) -> KvBlockConfig {
+    KvBlockConfig {
         slots,
         block_tokens: 32,
         block_bytes: BLOCK_BYTES,
-        cache: crate::leg::CachePolicy::Cap(cache_cap),
+        cache: crate::kv_block_store::CachePolicy::Cap(cache_cap),
         host_bytes: 8 << 20,
-        class: crate::leg::BlockClass::KvPage,
+        class: crate::kv_block_store::BlockClass::KvPage,
         label: "test",
     }
 }
 
-fn rel(turns: usize) -> Rel {
+fn core(turns: usize) -> StoreCore {
     let i = inputs();
-    let mut r = Rel::open(
+    let mut r = StoreCore::open(
         i,
         AdmissionPolicy::new(turns, QueuePolicy::Reject),
         kv_cfg(64, 32),
@@ -51,11 +51,11 @@ fn rel(turns: usize) -> Rel {
     )
     .expect("装配");
     // 注册池布局(单片段;测试只跑账/计划,不跑真搬运 —— 搬迁在 store_e2e 覆盖)
-    r.leg
-        .attach_pool(crate::leg::PoolLayout {
-            class: crate::leg::BlockClass::KvPage,
+    r.kv_blocks
+        .attach_pool(crate::kv_block_store::PoolLayout {
+            class: crate::kv_block_store::BlockClass::KvPage,
             epoch: 0,
-            pieces: vec![crate::leg::PieceSpec {
+            pieces: vec![crate::kv_block_store::PieceSpec {
                 buf: owl_iface::contract::Bytes::new(0, 1, owl_iface::contract::Dtype::F32, 1),
                 stride_bytes: BLOCK_BYTES,
             }],
@@ -65,23 +65,23 @@ fn rel(turns: usize) -> Rel {
 }
 
 /// 无宿主档（`host_enabled = false`）：用于钉“纯 GPU 出序”。
-fn rel_no_host(turns: usize) -> Rel {
+fn core_no_host(turns: usize) -> StoreCore {
     let mut i = inputs();
     i.host_bytes = 0;
     let mut cfg = kv_cfg(64, 32);
     cfg.host_bytes = 0;
-    let mut r = Rel::open(
+    let mut r = StoreCore::open(
         i,
         AdmissionPolicy::new(turns, QueuePolicy::Reject),
         cfg,
         cell_for(&i),
     )
     .expect("装配");
-    r.leg
-        .attach_pool(crate::leg::PoolLayout {
-            class: crate::leg::BlockClass::KvPage,
+    r.kv_blocks
+        .attach_pool(crate::kv_block_store::PoolLayout {
+            class: crate::kv_block_store::BlockClass::KvPage,
             epoch: 0,
-            pieces: vec![crate::leg::PieceSpec {
+            pieces: vec![crate::kv_block_store::PieceSpec {
                 buf: owl_iface::contract::Bytes::new(0, 1, owl_iface::contract::Dtype::F32, 1),
                 stride_bytes: BLOCK_BYTES,
             }],
@@ -94,22 +94,22 @@ fn toks(n: usize) -> Vec<u32> {
     (0..n as u32).collect()
 }
 
-/// 装配带盘层的 Rel(测试辅助)。
-fn rel_with_disk(i: &mut BudgetInputs, kv_bytes: usize, snap_bytes: usize) -> Rel {
-    // 2026-11-18：盘层 = 一层一个总池；测试把两腿旧配额合并成总账。
+/// 装配带盘层的 StoreCore(测试辅助)。
+fn core_with_disk(i: &mut BudgetInputs, kv_bytes: usize, snap_bytes: usize) -> StoreCore {
+    // 2026-11-18：盘层 = 一层一个总池；测试把两个账域旧配额合并成总账。
     i.disk_bytes = kv_bytes.saturating_add(snap_bytes);
-    let mut r = Rel::open(
+    let mut r = StoreCore::open(
         *i,
         AdmissionPolicy::new(2, QueuePolicy::Reject),
         kv_cfg(64, 32),
         cell_for(i),
     )
     .expect("装配");
-    r.leg
-        .attach_pool(crate::leg::PoolLayout {
-            class: crate::leg::BlockClass::KvPage,
+    r.kv_blocks
+        .attach_pool(crate::kv_block_store::PoolLayout {
+            class: crate::kv_block_store::BlockClass::KvPage,
             epoch: 0,
-            pieces: vec![crate::leg::PieceSpec {
+            pieces: vec![crate::kv_block_store::PieceSpec {
                 buf: owl_iface::contract::Bytes::new(0, 1, owl_iface::contract::Dtype::F32, 1),
                 stride_bytes: BLOCK_BYTES,
             }],

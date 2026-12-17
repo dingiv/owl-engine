@@ -15,7 +15,7 @@ fn plan(nb: usize, page: usize, mtp: bool, prefix_cache: bool) -> BankPlan {
         mtp_reuse: reuse,
         prefix_cache,
         host_bytes: 0,
-        world: 1, // 测试：单卡平面（TP 宿主腿的 world 语义由 store 门覆盖）
+        world: 1, // 测试：单卡平面（TP 宿主账域的 world 语义由 store 门覆盖）
         stages: 1,
         stage_block_bytes: Vec::new(),
     }
@@ -28,10 +28,10 @@ fn bank_rejects_unaccounted_layer_split() {
     let mut p = plan(8, 32, false, false);
     p.stages = 2;
     p.stage_block_bytes = vec![1 << 20, 1 << 20];
-    // 合法：两段同页字节、world=1、无宿主腿
-    check_stage_accounting(&p).expect("两段同字节 + world=1 + 无宿主腿 = 合法");
+    // 合法：两段同页字节、world=1、无宿主层
+    check_stage_accounting(&p).expect("两段同字节 + world=1 + 无宿主层 = 合法");
 
-    // ① 宿主腿未接线
+    // ① 宿主层未接线
     let mut host = plan(8, 32, false, false);
     host.stages = 2;
     host.stage_block_bytes = vec![1 << 20, 1 << 20];
@@ -61,7 +61,7 @@ fn bank_rejects_unaccounted_layer_split() {
     diag.stage_block_bytes = vec![1 << 20, 2 << 20];
     check_stage_accounting(&diag).expect("block_bytes == 主位 ⇒ 合法（其余段只作诊断）");
 
-    // ⑤ 真正该拒的是**块账与主位不一致**（预算会按错误的一本腿算）。
+    // ⑤ 真正该拒的是**块账与主位不一致**（预算会按错误的一本账域算）。
     let mut mismatched = plan(8, 32, false, false);
     mismatched.stages = 2;
     mismatched.stage_block_bytes = vec![2 << 20, 1 << 20];
@@ -107,7 +107,7 @@ fn bank_of(p: BankPlan) -> Store {
         host_bytes: inputs.host_bytes,
         disk_bytes: inputs.disk_bytes,
     });
-    Store::new(p, inputs, policy, target, mtp, cell).expect("装配块腿")
+    Store::new(p, inputs, policy, target, mtp, cell).expect("装配KV 块账房")
 }
 
 /// **release_turn_table 不得清历史**：turn 末释放设备表后，guard 仍能
@@ -145,7 +145,7 @@ fn close_detaches_snapshots() {
     let mut bank = bank_of(plan(64, 8, true, false));
     let (id, _) = bank.sessions.get_or_create(Some(7)).expect("建会话");
     let key = crate::SnapKey::at_boundary(crate::ChainHash::new(0x51));
-    bank.rel.register_snap_owned(
+    bank.core.snapshot.state.register_snap_owned(
         key,
         4096,
         crate::Tier::Gpu,
@@ -153,10 +153,10 @@ fn close_detaches_snapshots() {
         id,
         1,
     );
-    assert_eq!(bank.rel.snap_session_info(key), Some((id, 1)));
+    assert_eq!(bank.core.snapshot.state.snap_session(key), Some((id, 1)));
     bank.close(id).expect("close");
     assert_eq!(
-        bank.rel.snap_session_info(key),
+        bank.core.snapshot.state.snap_session(key),
         Some((crate::policy::NO_SESSION, 1)),
         "关闭后快照归属必须转无主"
     );
@@ -167,17 +167,17 @@ fn close_detaches_snapshots() {
 fn reset_session_for_rebuild_replaces_account() {
     let mut bank = bank_of(plan(64, 8, true, false));
     let mtp_before = bank.sessions.mtp_free_slots();
-    let tgt_before = bank.rel.slots_free();
+    let tgt_before = bank.core.kv_blocks.slots_free();
     let (id, s) = bank.sessions.get_or_create(Some(7)).expect("建会话");
     let toks = [1u32, 2, 3, 4];
     let pos: Vec<[i32; 3]> = toks.iter().map(|t| [*t as i32; 3]).collect();
     s.commit_turn(&toks, &[], &pos).expect("收口历史");
     s.tail_snap = Some(crate::SnapKey::at_boundary(crate::ChainHash::new(0x77)));
     s.position_epoch = 3;
-    bank.rel
-        .ensure_for_len_unreserved(&mut s.block_table, 24)
+    bank.core
+        .kv_blocks.ensure_for_len(&mut s.block_table, 24)
         .expect("target 块");
-    bank.ensure_mtp_for_len(id, 9).expect("mtp 块");
+    bank.sessions.ensure_mtp_for_len(id, 9).expect("mtp 块");
 
     bank.reset_session_for_rebuild(id).expect("重建");
 
@@ -189,7 +189,7 @@ fn reset_session_for_rebuild_replaces_account() {
     assert!(s.block_table.is_empty(), "新账从空设备表起步");
     assert!(s.mtp_block_table.is_empty(), "MTP 表同清");
     assert_eq!(s.position_epoch, 4, "重建代数递增");
-    assert_eq!(bank.rel.slots_free(), tgt_before, "target 链归还");
+    assert_eq!(bank.core.kv_blocks.slots_free(), tgt_before, "target 链归还");
     assert_eq!(bank.sessions.mtp_free_slots(), mtp_before, "MTP 链归还");
 }
 
@@ -204,10 +204,10 @@ fn release_turn_table_drops_ephemeral_mtp_chain_only() {
     // ① 临时会话（客户端没给会话 id）
     let (eid, s) = bank.sessions.get_or_create(None).expect("建临时会话");
     assert!(s.ephemeral, "None ⇒ 临时会话");
-    bank.rel
-        .ensure_for_len_unreserved(&mut s.block_table, 24)
+    bank.core
+        .kv_blocks.ensure_for_len(&mut s.block_table, 24)
         .expect("target 块");
-    bank.ensure_mtp_for_len(eid, 9).expect("mtp 块");
+    bank.sessions.ensure_mtp_for_len(eid, 9).expect("mtp 块");
     assert!(bank.sessions.mtp_free_slots() < mtp_before, "mtp 已占用");
     bank.release_turn_table(eid).expect("turn 末归还");
     assert_eq!(
@@ -223,10 +223,10 @@ fn release_turn_table_drops_ephemeral_mtp_chain_only() {
     // ② 显式会话（真对话）：草稿链跨 turn 保留（下一轮续写要用）
     let (sid, s) = bank.sessions.get_or_create(Some(7)).expect("建会话");
     assert!(!s.ephemeral, "Some(id) ⇒ 非临时");
-    bank.rel
-        .ensure_for_len_unreserved(&mut s.block_table, 24)
+    bank.core
+        .kv_blocks.ensure_for_len(&mut s.block_table, 24)
         .expect("target 块");
-    bank.ensure_mtp_for_len(sid, 9).expect("mtp 块");
+    bank.sessions.ensure_mtp_for_len(sid, 9).expect("mtp 块");
     let used = bank.sessions.mtp_free_slots();
     assert!(used < mtp_before, "mtp 已占用");
     bank.release_turn_table(sid).expect("turn 末归还");
@@ -247,10 +247,10 @@ fn release_turn_table_drops_ephemeral_mtp_chain_only() {
     let (rid, s) = reuse.sessions.get_or_create(None).expect("建临时会话");
     assert!(s.ephemeral);
     reuse
-        .rel
-        .ensure_for_len_unreserved(&mut s.block_table, 24)
+        .core
+        .kv_blocks.ensure_for_len(&mut s.block_table, 24)
         .expect("target 块");
-    reuse.ensure_mtp_for_len(rid, 9).expect("mtp 块");
+    reuse.sessions.ensure_mtp_for_len(rid, 9).expect("mtp 块");
     let used = reuse.sessions.mtp_free_slots();
     assert!(used < before);
     reuse.release_turn_table(rid).expect("turn 末归还");
@@ -265,20 +265,20 @@ fn release_turn_table_drops_ephemeral_mtp_chain_only() {
 fn close_releases_both_chains() {
     let mut bank = bank_of(plan(64, 8, true, false));
     let mtp_before = bank.sessions.mtp_free_slots();
-    let tgt_before = bank.rel.slots_free();
+    let tgt_before = bank.core.kv_blocks.slots_free();
 
     let (id, s) = bank.sessions.get_or_create(Some(7)).expect("建会话");
     assert_eq!(id, 7);
     // target 链 2 块(24 tok / 块 8)+ MTP 链 1 块(9 tok)
-    bank.rel
-        .ensure_for_len_unreserved(&mut s.block_table, 24)
+    bank.core
+        .kv_blocks.ensure_for_len(&mut s.block_table, 24)
         .expect("target 块");
-    bank.ensure_mtp_for_len(id, 9).expect("mtp 块");
+    bank.sessions.ensure_mtp_for_len(id, 9).expect("mtp 块");
     assert!(bank.sessions.mtp_free_slots() < mtp_before, "mtp 已占用");
 
     bank.close(id).expect("close");
     assert_eq!(bank.sessions.mtp_free_slots(), mtp_before, "MTP 链必须归还");
-    assert_eq!(bank.rel.slots_free(), tgt_before, "target 链归还");
+    assert_eq!(bank.core.kv_blocks.slots_free(), tgt_before, "target 链归还");
     assert!(bank.sessions.get(id).is_none(), "账本移除");
 }
 
@@ -287,8 +287,8 @@ fn close_releases_both_chains() {
 fn close_without_mtp_is_noop_on_empty_chain() {
     let mut bank = bank_of(plan(32, 8, false, true));
     let (id, s) = bank.sessions.get_or_create(Some(1)).expect("建会话");
-    bank.rel
-        .ensure_for_len_unreserved(&mut s.block_table, 8)
+    bank.core
+        .kv_blocks.ensure_for_len(&mut s.block_table, 8)
         .expect("target 块");
     bank.close(id).expect("close");
     assert!(bank.sessions.get(id).is_none());
@@ -668,18 +668,18 @@ fn capture_registers_session_holder() {
     )
     .expect("capture 入账");
 
-    let holders = bank.rel.snap_holders(key).expect("在账");
+    let holders = bank.core.snapshot.state.snap_holders(key).expect("在账");
     assert!(
         holders.contains(&crate::SnapHolder::Session(id)),
         "capture 必须挂 Session holder: {holders:?}"
     );
-    assert!(bank.session_snap_keys(id).contains(&key), "会话并集可见");
+    assert!(bank.core.snapshot.state.session_snap_keys(id).contains(&key), "会话并集可见");
 
-    let rel = bank
-        .release_snap_for_session(id, key)
+    let core = bank
+        .core.release_snap_for_session(id, key)
         .expect("释放会话 holder");
-    assert!(rel.dropped.is_some(), "最后一个 holder 释放必须出账");
-    assert_eq!(bank.state_locate(key), None);
+    assert!(core.dropped.is_some(), "最后一个 holder 释放必须出账");
+    assert_eq!(bank.core.snapshot.state.locate(key), None);
 }
 
 /// 滑窗删最老图：删除后的文本投影与旧账完全一致，仍应认作同一会话。
@@ -728,7 +728,7 @@ fn mtp_chain_prefix_reuse_by_content() {
         let s = bank.sessions.session_mut(a).expect("A");
         s.block_hashes = hashes.clone();
     }
-    let table = bank.ensure_mtp_for_len(a, 32).expect("链增长");
+    let table = bank.sessions.ensure_mtp_for_len(a, 32).expect("链增长");
     assert_eq!(table.len(), 4, "32 tok / page 8 = 4 页");
     assert_eq!(
         bank.sessions.mtp_free_slots(),
@@ -764,7 +764,7 @@ fn mtp_chain_prefix_reuse_by_content() {
     assert_eq!(bank.sessions.mtp_free_slots(), free0, "两方都放手才回池");
 
     // **m < 条目长度**（真实形态：条目随生成长过命中边界）⇒ 按第 m 页身份对齐
-    let table = bank.ensure_mtp_for_len(a, 32).expect("链再增长");
+    let table = bank.sessions.ensure_mtp_for_len(a, 32).expect("链再增长");
     let part = bank
         .sessions
         .mtp_chain_take(hashes[2], 3)
@@ -786,7 +786,7 @@ fn mtp_chain_prefix_reuse_by_content() {
     assert_eq!(bank.sessions.mtp_free_slots(), free0, "全部回池");
 
     // 别的 key：条目必须被丢弃并归还它自己的那份引用
-    let table = bank.ensure_mtp_for_len(a, 32).expect("链再增长");
+    let table = bank.sessions.ensure_mtp_for_len(a, 32).expect("链再增长");
     assert_eq!(bank.sessions.mtp_free_slots(), free0 - 4);
     let miss = bank
         .sessions
@@ -813,8 +813,8 @@ fn mtp_release_idle_frees_only_idle_chains() {
     let free0 = bank.sessions.mtp_free_slots();
     let (a, _) = bank.sessions.get_or_create(Some(21)).expect("A");
     let (b, _) = bank.sessions.get_or_create(Some(22)).expect("B");
-    bank.ensure_mtp_for_len(a, 24).expect("A 链"); // 3 页
-    bank.ensure_mtp_for_len(b, 16).expect("B 链"); // 2 页
+    bank.sessions.ensure_mtp_for_len(a, 24).expect("A 链"); // 3 页
+    bank.sessions.ensure_mtp_for_len(b, 16).expect("B 链"); // 2 页
     bank.sessions.session_mut(a).expect("A").last_use = 10;
     bank.sessions.session_mut(b).expect("B").last_use = 20;
     assert_eq!(bank.sessions.mtp_free_slots(), free0 - 5);
@@ -848,7 +848,7 @@ fn turn_snap_layout_keeps_reuse_anchor_without_offset_carry() {
     let mut bank = bank_of(plan(64, 8, true, true));
     let (id, _) = bank.sessions.get_or_create(Some(7)).expect("建会话");
     let key = crate::SnapKey::at_boundary(crate::ChainHash::new(0xAAAA));
-    bank.rel.register_snap_owned(
+    bank.core.snapshot.state.register_snap_owned(
         key,
         1,
         crate::Tier::Gpu,
@@ -857,8 +857,8 @@ fn turn_snap_layout_keeps_reuse_anchor_without_offset_carry() {
         3,
     );
     assert!(
-        bank.rel
-            .reclassify_snap_for_session(id, key, crate::SnapRole::Tail),
+        bank.core
+            .snapshot.state.reclassify_snap_for_session(id, key, crate::SnapRole::Tail),
         "预置：快照应登记到会话"
     );
     {
@@ -880,7 +880,8 @@ fn turn_snap_layout_keeps_reuse_anchor_without_offset_carry() {
                 working: None,
                 old_tail: Some((96, key)),
                 reuse_anchor: Some((96, key)),
-                protected: &[],
+                active: &[],
+                queued: &[],
                 // leave-gap：坐标不可映射 ⇒ 不 carry、不 drop
                 offset_carry: false,
                 carry_until: 128,

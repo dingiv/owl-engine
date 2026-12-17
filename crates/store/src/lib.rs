@@ -22,11 +22,11 @@
 //! - **活跃 turn**:已提交且未终结的 turn —— **唯一占不可驱逐资源**的东西。
 //! - **idle 会话**:turn 已终结、历史还在 —— **只占可驱逐资产**(快照 + 缓存块)。
 //!
-//! # 两腿独立 + 一层关系(裁决②)
+//! # 两个账域独立 + 一层关系(裁决②)
 //!
 //! attention 块链(内容可哈希、可共享)与 GDN 状态快照(不可哈希、一格一会话)
 //! 的几何/共享性/复算代价结构性不同 ⇒ **两本账各自独立**(`kv` / `state`),
-//! 由 `rel` 按前缀身份关联,并判定召回语义(`Exact` / `ContextOnly`)。
+//! 由 `core` 按前缀身份关联,并判定召回语义(`Exact` / `ContextOnly`)。
 //!
 //! # 分界点(设计卷 §2.2):三条容量线 + 一条性能交叉线
 //!
@@ -46,31 +46,32 @@
 #![deny(clippy::unwrap_used)]
 #![warn(missing_docs)]
 
-pub mod moe;
-pub mod moe_audit;
-pub mod boot_trim;
-pub mod budget;
-pub mod disk;
-pub mod disk_index;
-pub mod disk_ledger;
-pub mod error;
-pub mod hooks;
-pub mod host;
-pub mod id;
-pub mod kv;
-pub mod leg;
-pub mod plan;
-pub mod policy;
-pub mod pool_budget;
-pub mod pressure;
-pub mod rel;
-pub mod reservations;
-pub mod select;
-pub mod session;
-pub mod shared_budget;
-pub mod snap_plan;
-pub mod state;
-pub mod tier;
+mod facts;
+mod moe;
+mod moe_audit;
+mod boot_trim;
+mod budget;
+mod disk;
+mod disk_index;
+mod disk_ledger;
+mod error;
+mod hooks;
+mod host;
+mod id;
+mod kv;
+mod kv_block_store;
+mod plan;
+mod policy;
+mod pool_budget;
+mod pressure;
+mod store_core;
+mod reservations;
+mod select;
+mod session;
+mod shared_budget;
+mod snap_plan;
+mod state;
+mod tier;
 
 pub use boot_trim::{plan_boot_disk_trim, BootDiskGeometry, BootDiskTrimPlan, DiskResident};
 pub use budget::{
@@ -82,6 +83,7 @@ pub use disk::{
 pub use disk_index::ChainIndex;
 pub use disk_ledger::DiskLedger;
 pub use error::{StoreError, StoreResult};
+pub use facts::StoreFacts;
 pub use hooks::{plan_capacity, Applied, EvictOut, Need, NeedWhy, Room, Sink, Verdict};
 pub use host::{HostBlock, HostTier, SlotTable};
 pub use id::{ChainHash, PrefixId, SnapKey, TOKENS_PER_BLOCK};
@@ -89,28 +91,28 @@ pub use kv::{
     hash_block, tail_hash, BlockTag, CacheUpdate, ChainCursor, KvDiag, KvStats, KvStore,
     MatchedBlock, PrefixMatch, TreeAccount,
 };
-pub use leg::CachePolicy;
-pub use leg::{
+pub use kv_block_store::CachePolicy;
+pub use kv_block_store::{
     abort_offload, abort_onload, commit_offload, commit_onload, is_host_placeholder, plan_offload,
     plan_offload_blocks, plan_onload, plan_read_blocks, reclaim_slot_table, recycle_read_plan,
-    BlockClass, BlockLeg, BlockOutPlan, Carrier, ChainCand, ChainHit, InPlan, LegConfig, LegOps,
-    LegStats, OutPlan, PieceSpec, PoolLayout, ReadPlan, SkipWhy, HOST_PLACEHOLDER,
+    BlockClass, KvBlockStore, BlockOutPlan, Carrier, ChainCand, ChainHit, InPlan, KvBlockConfig, KvBlockOps,
+    KvBlockStats, OutPlan, PieceSpec, PoolLayout, ReadPlan, SkipWhy, HOST_PLACEHOLDER,
 };
 pub use plan::{
     auto_pool_tokens, CardPlan, ComponentId, MemComponent, MemoryPlan, PlanCheck, PlanPolicy,
     PlanSource, PoolPlan, TierPlan,
 };
 pub use policy::{
-    AdmissionPolicy, EvictCandidate, EvictPolicy, EvictPolicyKind, Leg, LrfuPolicy, LruPolicy,
-    QueuePolicy,
+    AdmissionPolicy, EvictCandidate, EvictPolicy, EvictPolicyKind, LrfuPolicy, LruPolicy, ResourceDomain,
+    QueuePolicy, NO_SESSION,
 };
 pub use pool_budget::{
     pool_cap_tokens, PoolCap, PoolCapInputs, PoolFixedInputs, PoolFixedTerms, PoolTokenTerms,
 };
 pub use pressure::{PressurePolicy, PressureSignals};
-pub use rel::{
+pub use store_core::{
     AdmissionApplied, AdmissionPlan, AdoptChainsReport, DiskAttach, DiskSessionUsage, EventBook,
-    KvCheckpointPlan, KvConfig, OpenLoan, Protected, RecallHit, RecallMode, Rel, SnapAssetDrop,
+    KvCheckpointPlan, OpenLoan, Protected, RecallHit, RecallMode, StoreCore, SnapAssetDrop,
     SnapDropPlan, SnapEvictPreview, SnapRelease, StoreReport, SwapKvPlan, TurnRelease,
 };
 pub use reservations::{Grant, GrantReport, ReservationId, ReservationKind, ReservationLedger};
@@ -121,10 +123,14 @@ pub use select::{
     ViewPlan,
 };
 pub use session::{
-    AgentSession, ChainAdvance, ColdSessionRank, ImageGapCommit, ProtectInput, ProtectPromptFact,
-    ProtectTurnFact, SessionAssets, SessionPrefixHit, SessionTable, Store, TurnLedgerCommit,
-    TurnSnapLayout, TurnSnapLayoutInput, WrittenPrefixCommit,
+    AdmissionDecision, AdmissionRequest, AgentSession, BankPlan, ChainAdvance, ColdSessionRank,
+    IdleSessionHit, IdleSessionLookup, ImageGapCommit, ImgSpan, Pos3, ProtectPromptFact,
+    ProtectTurnFact, RequestDeletionFact, RequestPrefixFacts, RequestPrefixPlan, SessionAssets,
+    SessionPrefixHit, SessionTable, Store, TurnLedgerCommit, TurnSnapLayout, TurnSnapLayoutInput,
+    WrittenPrefixCommit, block_tags, block_tags_pos,
 };
+pub use moe::MoeGeom;
+pub use moe_audit::{MoeAuditSample, MoeMove, MoeMoveKind};
 pub use shared_budget::{SharedTierBudget, SharedTierBudgetRef};
 pub use snap_plan::{plan as plan_snap_layout, SnapPlan, SnapPlanCfg, SnapPlanInput};
 pub use state::{

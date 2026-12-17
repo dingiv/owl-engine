@@ -113,7 +113,7 @@ struct Entry {
     remaining_bytes: usize,
 }
 
-/// 预约账(store 自持;`Rel` 的门面方法负责加锁/接线)。
+/// 预约账(store 自持;`StoreCore` 的组合方法负责加锁/接线)。
 #[derive(Debug, Default)]
 pub struct ReservationLedger {
     next: u64,

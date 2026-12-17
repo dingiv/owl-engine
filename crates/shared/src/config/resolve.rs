@@ -276,11 +276,11 @@ pub fn apply(value: &mut Value, origins: &mut Origins) -> Result<Option<ResolveM
                 );
             }
             b.set("kvmem.pool_overcommit", false.into(), "intent.kvmem = off");
-            b.set("store.ram_pool_size", 0i64.into(), "kvmem=off:无宿主 KV 腿");
+            b.set("store.ram_pool_size", 0i64.into(), "kvmem=off:无宿主 KV 块账房");
             b.set(
                 "store.disk_pool_size",
                 0i64.into(),
-                "kvmem=off:无磁盘 KV 腿",
+                "kvmem=off:无磁盘 KV 块账房",
             );
         }
         KvmemIntent::Overcommit => {
