@@ -18,6 +18,9 @@ mod session;
 mod tier;
 mod utils;
 
+#[cfg(test)]
+mod store_tests;
+
 pub(crate) use policy::{AdmissionPlan, Grant, TurnRelease};
 pub(crate) use gdn::{SnapOffloadBegin, SnapOnloadBegin, SnapRelease, TurnSnapRelease};
 pub(crate) use pool::RecallHit;
@@ -28,44 +31,51 @@ pub(crate) use tier::host::HostReliefPlan;
 pub(crate) use kv::{CacheUpdate, InPlan, KvStats};
 pub(crate) use policy::{EvictCandidate, EvictPolicyKind, PressurePolicy, PressureSignals};
 pub(crate) use session::{ColdSessionRank, TurnSnapLayout};
+pub(crate) use policy::{AdmissionPolicy, QueuePolicy};
+pub(crate) use pool::StoreCore;
+pub(crate) use session::AgentSession;
+
+#[cfg(test)]
+pub(crate) use gdn::StateStore;
+pub(crate) use kv::{CachePolicy, KvBlockConfig, KvBlockStore};
+#[cfg(test)]
+pub(crate) use kv::SkipWhy;
+#[cfg(test)]
+pub(crate) use policy::LruPolicy;
+#[cfg(test)]
+pub(crate) use tier::hooks::Room;
+
 
 pub use gdn::{
     SnapAdmit, SnapAdmitPolicy, SnapAssetDrop, SnapDropOutcome, SnapDurability, SnapEvictPreview,
-    SnapHolder, SnapRole, StateStore,
+    SnapHolder, SnapRole,
 };
-pub use gdn::{SnapPlan, SnapPlanCfg};
+pub use gdn::SnapPlanCfg;
 pub use kv::{
-    is_host_placeholder, BlockClass, BlockTag, CachePolicy, Carrier, ChainCursor, ChainHit,
-    HOST_PLACEHOLDER, KvBlockConfig, KvBlockStats, KvBlockStore, KvStore, PieceSpec, PoolLayout,
-    ReadPlan, SkipWhy, SwapKvPlan,
+    is_host_placeholder, BlockClass, BlockTag, Carrier, ChainCursor, ChainHit, HOST_PLACEHOLDER,
+    KvBlockStats, KvStore, PieceSpec, PoolLayout, ReadPlan, SwapKvPlan,
 };
-pub use kvmem::{
-    BlockSet, MeanKCollector, MeanKEntry, MeanKIndex, QueryFace, ScoreMode, ScoreTuning,
-    SelectBudget,
-};
+pub use kvmem::{MeanKCollector, MeanKEntry, MeanKIndex, QueryFace};
 pub use moe::{MoeAuditSample, MoeGeom, MoeMove, MoeMoveKind};
 pub use policy::{
-    Admission, AdmissionApplied, AdmissionGateVerdict, AdmissionPolicy, AdmissionVerdict,
-    BudgetInputs, LruPolicy, PoolCapInputs, PoolFixedInputs, PoolFixedTerms, PoolTokenTerms,
-    Protected, QueuePolicy, TurnFloor, NO_SESSION,
+    AdmissionApplied, AdmissionGateVerdict, AdmissionVerdict, BudgetInputs, PoolCapInputs,
+    PoolFixedInputs, PoolFixedTerms, PoolTokenTerms, Protected, TurnFloor, NO_SESSION,
 };
 pub use pool::plan::{
-    CardPlan, ComponentId, MemComponent, MemoryPlan, PlanPolicy, PlanSource, PoolPlan, TierPlan,
+    ComponentId, MemoryPlan, MemoryPlanBoot, PlanSource, PoolPlan,
 };
-pub use pool::{GapPageLayout, GapRestore, Store, StoreCore, StoreFacts, TextDelete};
+pub use pool::{GapPageLayout, GapRestore, Store, StoreFacts, TextDelete};
 pub use session::{
-    AgentSession, BankPlan, ImageGapCommit, ImgSpan, Pos3, SessionAssets, SessionPrefixHit,
-    SessionTable, TurnLedgerCommit, TurnPrefixStartPlan, TurnSnapLayoutInput,
-    WrittenPrefixCommit,
+    BankPlan, ImageGapCommit, ImgSpan, Pos3, SessionAssets, SessionPrefixHit, TurnLedgerCommit,
+    TurnPrefixStartPlan, TurnSnapLayoutInput, WrittenPrefixCommit,
 };
 pub use tier::disk::{ChainIndex, DiskKey, DiskResident, DiskTier, SpillPlanOf};
-pub use tier::hooks::{Applied, EvictOut, Need, NeedWhy, Room, Sink, Verdict};
+pub use tier::hooks::{Applied, EvictOut, Need, NeedWhy, Sink, Verdict};
 pub use tier::host::{HostBlock, HostTier, SlotTable};
 pub use tier::{
     AdmissionRecoveryStage, AssetKind, ColdReclaimOp, ColdReclaimStep, ColdSessionReclaimPlan,
-    EventRow, LedgerBook, LedgerEntry, Owner, SharedLedger, Tier, TierBudget, TierReport,
-    TierRow,
+    EventRow, LedgerBook, LedgerEntry, Owner, SharedLedger, Tier, TierBudget,
 };
 pub use utils::error::{StoreError, StoreResult};
 pub use utils::id::{ChainHash, SnapKey};
-pub use utils::report::{EventBook, StoreReport};
+pub use utils::report::StoreReport;

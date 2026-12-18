@@ -246,8 +246,8 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         let page = self.device.page1();
         let at = self
             .store
-            .session_opt(sid)
-            .map(|s| s.chain.blocks() * page)
+            .session_chain_blocks(sid)
+            .map(|blocks| blocks * page)
             .unwrap_or(0);
         if at == 0 {
             return Ok(());
@@ -337,8 +337,8 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                 let page = self.device.page1();
                 let at = self
                     .store
-                    .session_opt(sid)
-                    .map(|s| s.chain.blocks() * page)
+                    .session_chain_blocks(sid)
+                    .map(|blocks| blocks * page)
                     .unwrap_or(0);
                 // 同 abort：链游标落后于 fed 时没有同边界的 GDN 态可拍。
                 // 旧代码仍会把 at 塞进布局并 reconcile，既无快照又可能淘汰

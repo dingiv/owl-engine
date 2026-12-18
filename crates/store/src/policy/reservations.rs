@@ -228,6 +228,7 @@ impl ReservationLedger {
     }
 
     /// 归还一张票。
+    #[allow(dead_code)]
     pub fn release(&mut self, id: ReservationId) -> StoreResult<Grant> {
         self.entries
             .remove(&id)

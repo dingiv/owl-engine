@@ -287,6 +287,7 @@ impl Admission {
     }
 
     /// 弹性余量增删(池压力下回收/恢复;地板不动 —— 保留额不变量)。
+    #[cfg(test)]
     pub fn set_elastic(&mut self, turn: u64, bytes: usize) -> StoreResult<()> {
         let t = self
             .active
@@ -301,6 +302,7 @@ impl Admission {
     ///
     /// 为什么不用 `admit` 重登记:重登记会丢掉 `elastic`(两个字段各有语义,
     /// 更新旧一个不许顺手清另一个)。
+    #[cfg(test)]
     pub fn set_floor(&mut self, turn: u64, bytes: usize) -> StoreResult<()> {
         let t = self
             .active

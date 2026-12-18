@@ -101,7 +101,7 @@ impl MeanKIndex {
     }
 
     /// 每块条目数。
-    pub fn entries_per_block(&self) -> usize {
+    pub(crate) fn entries_per_block(&self) -> usize {
         self.layers * self.kv_heads
     }
 
@@ -165,7 +165,7 @@ impl MeanKIndex {
     /// 与 [`Self::register`] 同账同语义，只是免去 N×hkv×dim 个 `MeanKEntry`
     /// 的逐条堆分配：调用方（设备核回读）保证段长 = `层×头×dim` 且行序
     /// 为规范序。段长不符 = 响亮拒，不静默截断。
-    pub fn register_flat(&mut self, block: ChainHash, flat: Vec<u16>) -> StoreResult<()> {
+    pub(crate) fn register_flat(&mut self, block: ChainHash, flat: Vec<u16>) -> StoreResult<()> {
         let want = self.entries_per_block() * self.dim;
         if flat.len() != want {
             return Err(StoreError::Invariant(format!(
@@ -1570,6 +1570,113 @@ impl QueryFace {
 }
 
 impl MeanKIndex {
+    /// **按配置口径打分**（engine 只报配置事实；枚举映射与 `scale=0` 归 store）。
+    pub fn score_config(
+        &self,
+        face: &QueryFace,
+        cands: &[ChainHash],
+        gqa: &[u16],
+        score_mode: owl_shared::config::ScoreModeCfg,
+    ) -> StoreResult<Vec<f32>> {
+        let mode = match score_mode {
+            owl_shared::config::ScoreModeCfg::CosineMax => ScoreMode::CosineMax,
+            owl_shared::config::ScoreModeCfg::CosineMean => ScoreMode::CosineMean,
+            owl_shared::config::ScoreModeCfg::SoftmaxMean => ScoreMode::SoftmaxMean,
+            owl_shared::config::ScoreModeCfg::LogitMean => ScoreMode::LogitMean,
+        };
+        self.score_blocks(
+            face,
+            cands,
+            gqa,
+            ScoreTuning {
+                scale: 0.0,
+                mode,
+            },
+        )
+    }
+
+    /// **按配置口径选择**（预算合并 + 近期/top-k 分派 + 时间序重排全在 store）。
+    pub fn select_config(
+        scores: &[f32],
+        order: &[ChainHash],
+        budget_blocks: usize,
+        sink: usize,
+        recent: usize,
+        stratified: usize,
+        graph_alpha: f32,
+        select_mode: owl_shared::config::PrefillSelectMode,
+    ) -> BlockSet {
+        let budget = SelectBudget::new(budget_blocks, sink, recent)
+            .with_stratified(stratified)
+            .with_graph_alpha(graph_alpha);
+        match select_mode {
+            owl_shared::config::PrefillSelectMode::Recency => budget.select_recency(order),
+            owl_shared::config::PrefillSelectMode::Topk => {
+                let scored: Vec<(ChainHash, f32)> = order
+                    .iter()
+                    .copied()
+                    .zip(scores.iter().copied())
+                    .collect();
+                budget.select(&scored, order)
+            }
+        }
+    }
+
+    /// **廉价边界的冻结选择**：上次召回名单 + 新候选头尾并集（时间序重排）。
+    pub fn frozen_selection(
+        order: &[ChainHash],
+        frozen: &[ChainHash],
+        head: usize,
+        tail: usize,
+    ) -> BlockSet {
+        let mut keep: Vec<ChainHash> = Vec::with_capacity(frozen.len() + tail + head);
+        for c in order.iter().take(head.min(order.len())) {
+            if !keep.contains(c) {
+                keep.push(*c);
+            }
+        }
+        for c in order.iter().skip(order.len().saturating_sub(tail)) {
+            if !keep.contains(c) {
+                keep.push(*c);
+            }
+        }
+        for c in frozen {
+            if !keep.contains(c) {
+                keep.push(*c);
+            }
+        }
+        keep.sort_by_key(|c| order.iter().position(|x| x == c).unwrap_or(usize::MAX));
+        BlockSet {
+            dropped: order.len().saturating_sub(keep.len()),
+            reserved: (head + tail).min(keep.len()),
+            blocks: keep,
+        }
+    }
+
+    /// **论文口径诊断选择**（`ScoreTuning::default` + Topk；只读诊断面用）。
+    pub fn paper_selection(
+        &self,
+        face: &QueryFace,
+        cands: &[ChainHash],
+        gqa: &[u16],
+        budget_blocks: usize,
+        sink: usize,
+        recent: usize,
+    ) -> StoreResult<(Vec<f32>, BlockSet)> {
+        let scores = score_blocks(self, face, cands, gqa, ScoreTuning::default())?;
+        let set = Self::select_config(
+            &scores,
+            cands,
+            budget_blocks,
+            sink,
+            recent,
+            0,
+            0.0,
+            owl_shared::config::PrefillSelectMode::Topk,
+        );
+        Ok((scores, set))
+    }
+
     /// **块相关度打分**（对象入口；转调同模块纯函数）。
     pub fn score_blocks(
         &self,

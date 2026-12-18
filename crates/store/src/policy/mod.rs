@@ -13,7 +13,7 @@ pub(crate) mod reservations;
 
 pub use admission::{AdmissionApplied, AdmissionPlan, Protected, TurnRelease};
 pub use budget::{
-    Admission, AdmissionVerdict, BudgetInputs, PoolCapInputs, PoolFixedInputs, PoolFixedTerms,
+    AdmissionVerdict, BudgetInputs, PoolCapInputs, PoolFixedInputs, PoolFixedTerms,
     PoolTokenTerms, TurnFloor,
 };
 pub use gate::AdmissionGateVerdict;

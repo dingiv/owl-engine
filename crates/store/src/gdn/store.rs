@@ -76,7 +76,7 @@ impl SnapshotStore {
     }
 
     /// **按布局对账本会话的快照库存**（仅账；返回待 engine 释放清单）。
-    pub fn snap_inventory_excess(&self, session: u64, keep: &[SnapKey]) -> Vec<SnapKey> {
+    pub(crate) fn snap_inventory_excess(&self, session: u64, keep: &[SnapKey]) -> Vec<SnapKey> {
         let keep: std::collections::BTreeSet<SnapKey> = keep.iter().copied().collect();
         self.state
             .session_snap_keys(session)

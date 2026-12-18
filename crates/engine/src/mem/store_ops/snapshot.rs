@@ -505,11 +505,13 @@ impl<D: DeviceClient> Engine<D> {
         {
             Ok(t) => t,
             Err(e) => {
-                self.store.abort_snap_offload(key);
+                if let Err(ae) = self.store.finish_snap_offload(key, None) {
+                    owl_shared::log_error!("store-rollback", "回滚再失败(原错误仍上抛):{ae}");
+                }
                 return Err(e);
             }
         };
-        self.store.commit_snap_offload(key, table)?;
+        self.store.finish_snap_offload(key, Some(table))?;
         let ev = self.store.snap_host_evicted_bytes().saturating_sub(ev0);
         if ev > 0 {
             owl_shared::metrics::with_metrics_store(|m| {
@@ -561,13 +563,13 @@ impl<D: DeviceClient> Engine<D> {
             Ok(t) => t,
             Err(e) => {
                 // 台子随失败的 connector 消失 ⇒ 内容已丢 ⇒ 条目一并删
-                if let Err(ae) = self.store.abort_snap_onload(key) {
+                if let Err(ae) = self.store.finish_snap_onload(key, None) {
                     owl_shared::log_error!("store-rollback", "回滚再失败(原错误仍上抛):{ae}");
                 }
                 return Err(e);
             }
         };
-        self.store.commit_snap_onload(key, table)?;
+        self.store.finish_snap_onload(key, Some(table))?;
         self.device.dev.pool.snap_place(slot, key);
         // **TP:peer 的池槽索引同刻对齐**(物理槽由 swap 两 rank 同步写入;
         // 索引不镜像 ⇒ 后续逐出/复用判据在两侧漂移)

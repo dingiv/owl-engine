@@ -375,15 +375,12 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         // sessions.rs`）⇒ 之后再看「表是否为空」永远为 false（2026-12-14 评审
         // 定谳：旧写法把 2026-12-13 的 carry 清零修复整个废掉了）。
         let fresh_chain = bank
-            .session(sid)
-            .map(|s| s.mtp_block_table.is_empty())
+            .session_mtp_block_table(sid)
+            .map(<[u32]>::is_empty)
             .unwrap_or(true);
         // **借来的前缀页数**（内容寻址复用；0 = 自建链）。判据必须在
         // `table_for_session` 之前取 —— 那一步会增长表长度。
-        let inherited = bank
-            .session(sid)
-            .map(|s| s.mtp_inherited_pages)
-            .unwrap_or(0);
+        let inherited = bank.session_mtp_inherited_pages(sid).unwrap_or(0);
         // 页链：覆盖到 base+rows-1（含）⇒ token 数 = base+rows
         let t_bt = std::time::Instant::now();
         io.bt = crate::spec::table_for_session(

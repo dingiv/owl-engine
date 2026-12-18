@@ -230,11 +230,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
     /// 0..nb ⇒ 读到别家 KV(§7.6 定谳:多请求"答上一题")。
     pub(crate) fn xqa_pt_of(&self, sid: u64) -> Vec<f32> {
         let empty: &[u32] = &[];
-        let table = self
-            .store
-            .session_opt(sid)
-            .map(|s| s.block_table.as_slice())
-            .unwrap_or(empty);
+        let table = self.store.session_block_table(sid).unwrap_or(empty);
         // 槽容量 = 池页数。overcommit 档的会话链会大于池(select_partial),
         // XQA 此时已禁用;仍按槽容量截断,避免 verify 输入装填越界。
         let nb = self.device.pool_nb().max(1);
@@ -262,7 +258,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         nb: usize,
     ) -> Result<Option<VerifyViewTables>> {
         let page = page.max(1);
-        let chain = self.store.session(sid)?.block_table.clone();
+        let chain = self.store.session_block_table(sid)?.to_vec();
         let need_pages = pos.saturating_add(rows).div_ceil(page);
         if chain.len() < need_pages {
             return Err(ModelError::Msg(format!(
@@ -465,10 +461,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             let t_pre0 = std::time::Instant::now();
             let vg = self.device.dev.graphs.verify_mut(depth)?;
             let ts = std::time::Instant::now();
-            let bt_chain = {
-                let s = self.store.session(sid)?;
-                s.block_table.clone()
-            };
+            let bt_chain = self.store.session_block_table(sid)?.to_vec();
             let ids_f: Vec<f32> = block.iter().map(|&v| v as f32).collect();
             let rope_base = usize::try_from(pos as i64 + vlm_delta).map_err(|_| {
                 ModelError::Msg(format!(
@@ -1425,13 +1418,12 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
     ) -> Result<(Vec<u32>, owl_iface::contract::Bytes, Option<Vec<f32>>)> {
         let bt_chain = {
             let act = self.ingress.active_turn()?;
-            let s = self
-                .store
-                .session_opt(act.session_id)
-                .ok_or_else(|| ModelError::EngineInvariant {
+            self.store
+                .session_block_table(act.session_id)
+                .map_err(|_| ModelError::EngineInvariant {
                     what: format!("verify_forward: 会话 {:#x} 不在账", act.session_id),
-                })?;
-            s.block_table.clone()
+                })?
+                .to_vec()
         };
         // P1.1 词表切:切档 ⇒ 两 rank 都读半表行(rank0 host 拼接);
         // 未切档 = 调用方原值(peer 那份 D2H 不付)。

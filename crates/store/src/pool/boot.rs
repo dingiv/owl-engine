@@ -2,6 +2,7 @@
 
 use crate::pool::*;
 
+#[allow(dead_code)]
 impl StoreCore {
     /// 装配(唯一入口:预算分解失败 = **拒绝启动**,A5.1)。
     ///
@@ -23,7 +24,7 @@ impl StoreCore {
     /// 搬运面契约:engine 对每个 rank 各发一条 `swap`(片偏移用
     /// [`crate::pieces_on_plane`]),槽台在两条命令之间**原箱传递** ⇒ 一次
     /// 借台/一次落账(预算与账目仍是一条链一份)。
-    pub fn open_world(
+    pub(crate) fn open_world(
         inputs: BudgetInputs,
         policy: AdmissionPolicy,
         kv_cfg: KvBlockConfig,
@@ -435,11 +436,6 @@ impl Store {
         self.core.carrier_of(hash)
     }
 
-    /// 设备槽引用计数 +1。
-    pub fn incref_slot(&mut self, slot: u32) -> crate::StoreResult<()> {
-        self.core.kv_blocks.incref(slot)
-    }
-
     /// 快照耐久性（None = 不在账）。
     pub fn snap_durability(&self, key: crate::SnapKey) -> Option<crate::SnapDurability> {
         self.core.snapshot.state.snap_durability(key)
@@ -553,8 +549,24 @@ impl Store {
         self.core.kv_blocks.begin_onload_plan(plan)
     }
 
+    /// **回灌收口**：搬运成功带回合槽台落账；失败（`None`）由 store 内部回滚。
+    pub fn finish_onload(
+        &mut self,
+        chains: &[crate::ChainHash],
+        slots: &[u32],
+        outcome: Option<crate::SlotTable>,
+    ) -> crate::StoreResult<Vec<u32>> {
+        match outcome {
+            Some(table) => self.commit_onload(chains, slots, table),
+            None => {
+                self.abort_onload(chains, slots)?;
+                Ok(Vec::new())
+            }
+        }
+    }
+
     /// 回灌落账。
-    pub fn commit_onload(
+    pub(crate) fn commit_onload(
         &mut self,
         chains: &[crate::ChainHash],
         slots: &[u32],
@@ -564,7 +576,7 @@ impl Store {
     }
 
     /// 回灌回滚。
-    pub fn abort_onload(
+    pub(crate) fn abort_onload(
         &mut self,
         chains: &[crate::ChainHash],
         slots: &[u32],
@@ -767,13 +779,28 @@ impl Store {
         )))
     }
 
+    /// **快照下沉收口**：成功带回合槽台落账；失败（`None`）由 store 回滚。
+    pub fn finish_snap_offload(
+        &mut self,
+        key: crate::SnapKey,
+        outcome: Option<crate::SlotTable>,
+    ) -> crate::StoreResult<()> {
+        match outcome {
+            Some(table) => self.commit_snap_offload(key, table),
+            None => {
+                self.abort_snap_offload(key);
+                Ok(())
+            }
+        }
+    }
+
     /// 快照下沉回滚。
-    pub fn abort_snap_offload(&mut self, key: crate::SnapKey) {
+    pub(crate) fn abort_snap_offload(&mut self, key: crate::SnapKey) {
         self.core.abort_snap_offload(key);
     }
 
     /// 快照下沉落账。
-    pub fn commit_snap_offload(
+    pub(crate) fn commit_snap_offload(
         &mut self,
         key: crate::SnapKey,
         table: crate::SlotTable,
@@ -792,13 +819,25 @@ impl Store {
         Ok(crate::SnapOnloadBegin { pieces, table })
     }
 
+    /// **快照回灌收口**：成功带回合槽台落账；失败（`None`）由 store 回滚。
+    pub fn finish_snap_onload(
+        &mut self,
+        key: crate::SnapKey,
+        outcome: Option<crate::SlotTable>,
+    ) -> crate::StoreResult<()> {
+        match outcome {
+            Some(table) => self.commit_snap_onload(key, table),
+            None => self.abort_snap_onload(key),
+        }
+    }
+
     /// 快照回灌回滚。
-    pub fn abort_snap_onload(&mut self, key: crate::SnapKey) -> crate::StoreResult<()> {
+    pub(crate) fn abort_snap_onload(&mut self, key: crate::SnapKey) -> crate::StoreResult<()> {
         self.core.abort_snap_onload(key)
     }
 
     /// 快照回灌落账。
-    pub fn commit_snap_onload(
+    pub(crate) fn commit_snap_onload(
         &mut self,
         key: crate::SnapKey,
         table: crate::SlotTable,
@@ -1009,13 +1048,31 @@ impl Store {
         ))
     }
 
+    /// **下沉收口**：成功带回合槽台落账；失败（`None`）由 store 删除假账并归还 staging。
+    pub fn finish_offload(
+        &mut self,
+        blocks: &[(crate::ChainHash, u32)],
+        outcome: Option<crate::SlotTable>,
+    ) -> crate::StoreResult<usize> {
+        match outcome {
+            Some(table) => self.commit_offload(blocks, table),
+            None => {
+                self.abort_offload(blocks)?;
+                Ok(0)
+            }
+        }
+    }
+
     /// 逐块下沉回滚。
-    pub fn abort_offload(&mut self, blocks: &[(crate::ChainHash, u32)]) -> crate::StoreResult<()> {
+    pub(crate) fn abort_offload(
+        &mut self,
+        blocks: &[(crate::ChainHash, u32)],
+    ) -> crate::StoreResult<()> {
         self.core.kv_blocks.abort_offload(blocks)
     }
 
     /// 逐块下沉落账。
-    pub fn commit_offload(
+    pub(crate) fn commit_offload(
         &mut self,
         blocks: &[(crate::ChainHash, u32)],
         table: crate::SlotTable,
@@ -1066,26 +1123,19 @@ impl Store {
 }
 
 impl Store {
-    /// 只读会话账（不存在 = None）。
-    pub fn session_opt(&self, id: u64) -> Option<&crate::AgentSession> {
+    /// 会话账是否存在（只读；不泄漏会话账本体）。
+    pub fn has_session(&self, id: u64) -> bool {
+        self.sessions.get(id).is_some()
+    }
+
+    /// 只读会话账（store 内部用；不向外暴露 `AgentSession`）。
+    pub(crate) fn session_opt(&self, id: u64) -> Option<&crate::AgentSession> {
         self.sessions.get(id)
     }
 
-    /// 只读会话账（不存在 = 错误）。
-    pub fn session(
-        &self,
-        id: u64,
-    ) -> std::result::Result<&crate::AgentSession, owl_iface::contract::ModelError> {
-        self.sessions.session(id)
-    }
 }
 
 impl Store {
-    /// 只读会话遍历（shutdown flush 等只读面）。
-    pub fn iter_sessions(&self) -> impl Iterator<Item = &crate::AgentSession> {
-        self.sessions.iter()
-    }
-
     /// 会话数。
     pub fn session_count(&self) -> usize {
         self.sessions.iter().count()

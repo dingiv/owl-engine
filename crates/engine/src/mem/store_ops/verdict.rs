@@ -72,7 +72,7 @@ impl<D: DeviceClient> Engine<D> {
                         {
                             Ok(t) => t,
                             Err(e) => {
-                                if let Err(ae) = self.store.abort_offload(&blocks) {
+                                if let Err(ae) = self.store.finish_offload(&blocks, None) {
                                     owl_shared::log_error!(
                                         "store-rollback",
                                         "回滚再失败(原错误仍上抛):{ae}"
@@ -81,7 +81,7 @@ impl<D: DeviceClient> Engine<D> {
                                 return Err(e);
                             }
                         };
-                        a.offloaded += self.store.commit_offload(&blocks, table)?;
+                        a.offloaded += self.store.finish_offload(&blocks, Some(table))?;
                     }
                     // **整枝塌缩**:一张票可带 `span` 块(叶→根,到分叉点为止);
                     // 逐块校验引用(活跃面停),丢掉的块数如实记账。
@@ -199,13 +199,13 @@ impl<D: DeviceClient> Engine<D> {
             {
                 Ok(t) => t,
                 Err(e) => {
-                    if let Err(ae) = self.store.abort_onload(&cs, &slots) {
+                    if let Err(ae) = self.store.finish_onload(&cs, &slots, None) {
                         owl_shared::log_error!("store-rollback", "回滚再失败(原错误仍上抛):{ae}");
                     }
                     return Err(e);
                 }
             };
-            let _ = self.store.commit_onload(&cs, &slots, table)?;
+            let _ = self.store.finish_onload(&cs, &slots, Some(table))?;
             moved_blocks += cs.len();
             moved_bytes += cs.len() * self.device.block_bytes();
             a.onloaded += 1;

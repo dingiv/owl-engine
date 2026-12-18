@@ -321,7 +321,7 @@ impl<K: HostKey> HostTier<K> {
     }
 
     /// **共享档构造**：`budget_bytes` = 两个账域总预算；本层不再单独切分。
-    pub fn new_shared(block_bytes: usize, shared: SharedTierBudgetRef) -> StoreResult<Self> {
+    pub(crate) fn new_shared(block_bytes: usize, shared: SharedTierBudgetRef) -> StoreResult<Self> {
         if block_bytes == 0 {
             return Err(StoreError::Invariant("宿主层块字节为 0".into()));
         }
@@ -346,12 +346,12 @@ impl<K: HostKey> HostTier<K> {
     }
 
     /// 共享预算句柄（`None` = 本地预算）。
-    pub fn shared_budget(&self) -> Option<&SharedTierBudgetRef> {
+    pub(crate) fn shared_budget(&self) -> Option<&SharedTierBudgetRef> {
         self.shared.as_ref()
     }
 
     /// 本层已计入共享预算的物理字节（驻留 + 空转 + 在飞借台）。
-    pub fn physical_bytes(&self) -> usize {
+    pub(crate) fn physical_bytes(&self) -> usize {
         self.used_bytes() + self.free_bytes() + self.outstanding * self.block_bytes
     }
 
@@ -366,7 +366,7 @@ impl<K: HostKey> HostTier<K> {
     }
 
     /// 是否关层。
-    pub fn is_disabled(&self) -> bool {
+    pub(crate) fn is_disabled(&self) -> bool {
         self.budget_bytes == 0
     }
 
@@ -458,7 +458,7 @@ impl<K: HostKey> HostTier<K> {
 
     /// 大页提示未生效的块数(0 = 全部生效;>0 = 冷写回到 4 KiB 缺页速度 ——
     /// 159 MiB 约 80ms vs 12ms)。上报方:引擎在快照下沉点打点。
-    pub fn hint_failures(&self) -> usize {
+    pub(crate) fn hint_failures(&self) -> usize {
         self.hint_failures
     }
 
@@ -466,7 +466,7 @@ impl<K: HostKey> HostTier<K> {
     ///
     /// 预算检查逐块走 [`Self::acquire`] ⇒ 中途越界 = 已借出的缓冲回小块池
     /// (**不留半台**),错误上抛。
-    pub fn lend_slots(&mut self, n: usize) -> StoreResult<Vec<HostBlock>> {
+    pub(crate) fn lend_slots(&mut self, n: usize) -> StoreResult<Vec<HostBlock>> {
         let mut out = Vec::with_capacity(n);
         for _ in 0..n {
             match self.acquire() {
@@ -571,18 +571,18 @@ impl<K: HostKey> HostTier<K> {
     }
 
     /// 同身份重复落地次数(账漂指纹;报告面用)。
-    pub fn duplicate_landings(&self) -> u64 {
+    pub(crate) fn duplicate_landings(&self) -> u64 {
         self.duplicate_landings
     }
 
     /// 取消一批已借出但不会回执的槽台（失败 connector 的缓冲已 drop）；
     /// 只回收 outstanding 计数，防止预算虚占。
-    pub fn cancel_staging(&mut self, n: usize) {
+    pub(crate) fn cancel_staging(&mut self, n: usize) {
         self.outstanding = self.outstanding.saturating_sub(n);
     }
 
     /// **批量回收空转缓冲**(换入后内容已上行;超 `free_cap` 的真释放)。
-    pub fn recycle_many(&mut self, bufs: Vec<HostBlock>) {
+    pub(crate) fn recycle_many(&mut self, bufs: Vec<HostBlock>) {
         // 这些都是**借出台还回来**的缓冲(超界回滚 / 回灌失败回滚)
         self.outstanding = self.outstanding.saturating_sub(bufs.len());
         for b in bufs {
@@ -598,7 +598,7 @@ impl<K: HostKey> HostTier<K> {
     ///
     /// 算式与 [`Self::land`] **逐字同源**（含在飞借台）—— 两处各算一份就是
     /// 下一次"预判说没事、落地却拒"的同类事故。
-    pub fn land_deficit(&self, fresh: usize, landing: usize) -> usize {
+    pub(crate) fn land_deficit(&self, fresh: usize, landing: usize) -> usize {
         if self.budget_bytes == 0 {
             return 0;
         }
@@ -699,7 +699,7 @@ impl<K: HostKey> HostTier<K> {
     }
 
     /// 驻留块号(驱逐序输入;调用方按策略排序)。
-    pub fn resident_blocks(&self) -> Vec<K> {
+    pub(crate) fn resident_blocks(&self) -> Vec<K> {
         self.resident.keys().copied().collect()
     }
 
@@ -719,7 +719,7 @@ impl<K: HostKey> HostTier<K> {
     }
 
     /// **释放空转缓冲**（跨账域让位/关层时用；drop 会把共享预算真正还给总账）。
-    pub fn drop_free(&mut self) {
+    pub(crate) fn drop_free(&mut self) {
         self.free.clear();
     }
 

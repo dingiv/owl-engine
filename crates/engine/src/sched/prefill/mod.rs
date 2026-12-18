@@ -875,7 +875,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         prev: &crate::engine::PpPipe,
         is_last: bool,
     ) -> Result<Option<crate::sched::PrefillTail>> {
-        let bt_chain = self.store.session(prev.sid)?.block_table.clone();
+        let bt_chain = self.store.session_block_table(prev.sid)?.to_vec();
         let past_view = self.past_view_of(prev.base, prev.t)?;
         let q_needed = self.prefill_q_needed(prev.base + prev.t)?;
         let (prompt_ids, positions, draft_runs, draft_compact, vlm) = {
@@ -1187,8 +1187,11 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         // ── 主机侧事实(唯一取值点;两 rank 共用)────────────────────────
         let (bt_chain, gdn_slot, cached_start) = {
             let act = self.ingress.active_turn()?;
-            let s = self.store.session(act.session_id)?;
-            (s.block_table.clone(), act.gdn_slot, act.cached_start)
+            (
+                self.store.session_block_table(act.session_id)?.to_vec(),
+                act.gdn_slot,
+                act.cached_start,
+            )
         };
         // **P3：前缀命中后的 SWA 窗口回灌**（首 chunk 之前一次）。
         // 只有 SWA 模型、命中面非零、且本 chunk 正是命中面起点时需要。
@@ -1360,7 +1363,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                 pool.restore_replay_snap(graphs.session.face_mut(), gdn_slot)
                     .await?;
             }
-            let replay_bt = self.store.session(sid)?.block_table.clone();
+            let replay_bt = self.store.session_block_table(sid)?.to_vec();
             let replay_past = self.past_view_of(base, chunk_ids.len())?;
             let (replay_runs, replay_compact) = {
                 let act = self.ingress.active_turn()?;

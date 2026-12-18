@@ -4,6 +4,7 @@
 
 use crate::pool::*;
 
+#[allow(dead_code)] // 低层/测试内部 API：公开面收窄后仅内部或诊断路径使用
 impl StoreCore {
     /// **注册选择层索引几何**(B 轴 boot 一次;§8):`dim` = head_dim。
     pub fn attach_index(&mut self, dim: usize, layers: usize, kv_heads: usize) -> StoreResult<()> {

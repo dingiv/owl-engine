@@ -31,11 +31,12 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         if self.boot.cfg.knobs.prefill_window_tokens > 0 {
             let (cached_start, chain) = {
                 let act = self.ingress.active_turn()?;
-                let session = self
+                let chain = self
                     .store
-                    .session_opt(act.session_id)
-                    .ok_or_else(|| ModelError::Msg("prefill 窗口:会话账不在场".into()))?;
-                (act.cached_start, session.block_table.clone())
+                    .session_block_table(act.session_id)
+                    .map_err(|_| ModelError::Msg("prefill 窗口:会话账不在场".into()))?
+                    .to_vec();
+                (act.cached_start, chain)
             };
             // 只有“前缀已覆盖至少一个窗口”的追加 turn 才裁；系统提示只命中
             // 一小段的新会话仍走全量，避免把首轮长 prompt 的正文裁掉。
@@ -67,8 +68,8 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             .ingress
             .active()
             .ok()
-            .and_then(|a| self.store.session_opt(a.session_id))
-            .map(|s| s.block_table.clone())
+            .and_then(|a| self.store.session_block_table(a.session_id).ok())
+            .map(|table| table.to_vec())
             .unwrap_or_default();
         // **P0-2 守卫(2026-10-27)**:`base < recall_pos` 时视图不覆盖本 chunk,
         // 旧实现无条件 `return None`(退回全量链)。这**只在链上无洞时才安全** ——
@@ -184,14 +185,13 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             return Ok(false);
         }
         let page = self.device.page1();
-        let s = self
+        let chain = self
             .store
-            .session_opt(sid)
-            .ok_or_else(|| ModelError::Msg(format!("懒回灌视图:会话 {sid:#x} 不在账")))?;
-        let chain = &s.block_table;
+            .session_block_table(sid)
+            .map_err(|_| ModelError::Msg(format!("懒回灌视图:会话 {sid:#x} 不在账")))?;
+        let chain = chain.to_vec();
         let n_blocks = (seed.cached_len / page).min(chain.len());
-        if n_blocks == 0 || !chain[..n_blocks].contains(&crate::sched::PENDING_LOAD_PLACEHOLDER)
-        {
+        if n_blocks == 0 || !chain[..n_blocks].contains(&crate::sched::PENDING_LOAD_PLACEHOLDER) {
             return Ok(false); // 链上无洞 ⇒ dense 安全,不需要合成视图
         }
         // 召回点 = cached_len − recent_tokens（页对齐;`seed` 构造时已保证）
@@ -280,8 +280,8 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         let page = self.device.page1();
         let chain: Vec<u32> = self
             .store
-            .session_opt(sid)
-            .map(|s| s.block_table.clone())
+            .session_block_table(sid)
+            .map(|table| table.to_vec())
             .unwrap_or_default();
         let (pages, len) = view_pages_at(&v.pages, v.tokens, &chain, v.recall_pos, pos, page)?;
         // **视图驻留校验**(2026-10-23):`pages` 是召回点的物理页快照;
@@ -330,8 +330,8 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         let nb = self.device.pool_nb();
         let chain: Vec<u32> = self
             .store
-            .session_opt(sid)
-            .map(|s| s.block_table.clone())
+            .session_block_table(sid)
+            .map(|table| table.to_vec())
             .unwrap_or_default();
         let Some(v) = self.select_view_at(sid, pos) else {
             // **占位符守卫**(B-3e-2):部分驻留档下"无视图"是致命的 —— 会话链里

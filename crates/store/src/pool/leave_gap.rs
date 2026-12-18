@@ -193,17 +193,29 @@ pub fn layout_multi_delete(
     }))
 }
 
-/// leave-gap 删图轮的可复用面（准入/保护共用唯一口径）。
+/// leave-gap 删图轮的唯一计划结果（准入/保护/engine 执行共用同一套判据）。
 #[derive(Clone, Debug)]
-pub(crate) struct LeaveGapReusePlan {
+pub struct LeaveGapReusePlan {
+    /// 页映射（幸存页、复用页数、恢复点）。
+    pub layout: GapPageLayout,
+    /// 旧链完整块数。
+    pub old_blocks: usize,
+    /// 删除后幸存页 token 与新 prompt 的公共前缀长度。
+    pub common: usize,
+    /// 旧链上有快照的边界页号（升序）。
+    pub snap_pages: Vec<usize>,
+    /// 旧尾锚点键（无 tail 时退到旧链最后一块身份）。
+    pub tail_key: Option<SnapKey>,
+    /// 尾锚点当前是否物理在场。
+    pub tail_usable: bool,
     /// 本会话实际会复用的旧页哈希（保护面只保护这些）。
-    pub(crate) hashes: Vec<ChainHash>,
+    pub hashes: Vec<ChainHash>,
     /// 可复用 token 数（用于 cached 估算/预算夹紧）。
-    pub(crate) cached_tokens: usize,
+    pub cached_tokens: usize,
     /// 其中**设备已驻留**的 token 数（准入 `resident_cached`）。
-    pub(crate) resident_cached: usize,
+    pub resident_cached: usize,
     /// GDN 恢复点旧快照键（保护面需要保住它）。
-    pub(crate) restore_snap: Option<SnapKey>,
+    pub restore_snap: Option<SnapKey>,
 }
 
 impl Store {
@@ -218,16 +230,18 @@ impl Store {
         }
     }
 
-    /// **删图轮留坑（leave-gap）复用估算**：与 engine `plan_image_leave_gap_multi`
-    /// 同一套 `layout_multi_delete` 纯算法，从会话账算出实际会复用的旧页。
+    /// **删图轮留坑（leave-gap）计划**：store 出唯一页映射/复用面，
+    /// engine 只按计划执行 I/O。
     ///
-    /// 返回 `None` = 删图计划不合法/旧链不完整/无可用恢复点（调用方退回保守估计）。
-    pub(crate) fn leave_gap_reuse_plan(
+    /// `snap_present` = 快照物理在场判据（engine 侧会额外核对设备槽归属）；
+    /// store 内部准入/保护路径传层账在场判据。
+    pub fn plan_leave_gap_reuse(
         &self,
         session: u64,
         prompt_ids: &[u32],
         ranges: &[TextDelete],
         page: usize,
+        snap_present: impl Fn(SnapKey) -> bool,
     ) -> Option<LeaveGapReusePlan> {
         if page == 0 || ranges.is_empty() {
             return None;
@@ -245,6 +259,16 @@ impl Store {
             }
             prev_end = r.b;
         }
+        if ranges
+            .windows(2)
+            .any(|w| w[0].text_a >= w[1].text_a || w[0].text_b > w[1].text_a)
+        {
+            return None;
+        }
+        let first = ranges.first()?;
+        if first.a > prompt_ids.len() || s.tokens[..first.a] != prompt_ids[..first.a] {
+            return None;
+        }
         // 旧链每个块必须有载体（engine full_chain_slots 同判据：Unknown ⇒ 整条不吸收）。
         let mut snap_pages = Vec::new();
         for b in 0..old_blocks {
@@ -252,17 +276,16 @@ impl Store {
             if self.carrier_of(h).is_err() {
                 return None;
             }
-            if self.leave_gap_snap_present(SnapKey::at_boundary(h)) {
+            if snap_present(SnapKey::at_boundary(h)) {
                 snap_pages.push(b);
             }
         }
         let tail_key = s
             .tail_snap
             .or_else(|| Some(SnapKey::at_boundary(s.block_hashes[old_blocks - 1])));
-        let tail_usable = tail_key.is_some_and(|k| self.leave_gap_snap_present(k));
+        let tail_usable = tail_key.is_some_and(&snap_present);
 
-        // 删除后幸存页 token 与新 prompt 的公共前缀（与 engine 的
-        // `survivor_tokens.zip(prompt_ids).take_while(==)` 同义，不物化 survivor）。
+        // 删除后幸存页 token 与新 prompt 的公共前缀（不物化 survivor）。
         let mut common = 0usize;
         let mut prompt_pos = 0usize;
         for b in 0..old_blocks {
@@ -319,10 +342,29 @@ impl Store {
                 .map(SnapKey::at_boundary),
         };
         Some(LeaveGapReusePlan {
+            layout,
+            old_blocks,
+            common,
+            snap_pages,
+            tail_key,
+            tail_usable,
             hashes,
             cached_tokens,
             resident_cached,
             restore_snap,
+        })
+    }
+
+    /// **删图轮留坑（leave-gap）复用估算**（store 内部路径：按层账判定快照在场）。
+    pub(crate) fn leave_gap_reuse_plan(
+        &self,
+        session: u64,
+        prompt_ids: &[u32],
+        ranges: &[TextDelete],
+        page: usize,
+    ) -> Option<LeaveGapReusePlan> {
+        self.plan_leave_gap_reuse(session, prompt_ids, ranges, page, |k| {
+            self.leave_gap_snap_present(k)
         })
     }
 }

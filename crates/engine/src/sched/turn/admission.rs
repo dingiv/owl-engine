@@ -184,36 +184,36 @@ impl<D: DeviceClient> Engine<D> {
         }
         // 历史守卫只做**诊断/旧键降级**：历史长度唯一真源 = tokens.len()；
         // 真正可复用面由 store 内容树回答，不能把历史长度当设备驻留长度。
-        if let Some((id, false)) = session.and_then(|id| {
-            self.store
-                .session_opt(id)
-                .map(|s| (id, s.guard(&prompt_ids)))
-        }) {
+        let guard_miss = session.and_then(|id| match self.store.session_guard(id, &prompt_ids) {
+            Ok(true) | Err(_) => None,
+            Ok(false) => Some(id),
+        });
+        if let Some(id) = guard_miss {
             // **守卫失配取证**(`[probes] debug`;§4.3):报首个分叉的**位置 +
             // 两侧 id 窗口**。渲染对称律的判据就是这一行:分叉在
             // "assistant 轮边界" = 渲染/切分不对称;分叉在别处 = 客户端回填不同。
             if self.boot.probes.debug {
-                if let Some(s) = self.store.session_opt(id) {
-                    match s.first_divergence(&prompt_ids) {
-                        Some(i) => {
+                if let Ok(tokens) = self.store.session_tokens(id) {
+                    match self.store.session_first_divergence(id, &prompt_ids) {
+                        Ok(Some(i)) => {
                             let lo = i;
-                            let hi_old = (i + 8).min(s.tokens.len());
+                            let hi_old = (i + 8).min(tokens.len());
                             let hi_new = (i + 8).min(prompt_ids.len());
-                            let (a, b) = (&s.tokens[lo..hi_old], &prompt_ids[lo..hi_new]);
+                            let (a, b) = (&tokens[lo..hi_old], &prompt_ids[lo..hi_new]);
                             owl_shared::log_debug!(
                                 "prefix",
                                 "历史失配 session={id} history_len={} 首个分叉 idx={i} \
                                  旧(已入 KV)={a:?} ⇒ {:?} ‖ 新(本轮)={b:?} ⇒ {:?}",
-                                s.tokens.len(),
+                                tokens.len(),
                                 self.boot.tok.decode(a),
                                 self.boot.tok.decode(b)
                             );
                         }
-                        None => owl_shared::log_debug!(
+                        _ => owl_shared::log_debug!(
                             "prefix",
                             "历史失配 session={id} history_len={} 但前缀全同\
                              (长度不足?prompt={})",
-                            s.tokens.len(),
+                            tokens.len(),
                             prompt_ids.len()
                         ),
                     }
@@ -348,8 +348,9 @@ impl<D: DeviceClient> Engine<D> {
         // 旧尾（公共前缀内）作为事实传下去；键沿用/保留/出票规则在 store。
         let carry_tail = if snap_reconcile && session_prefix > 0 {
             self.store
-                .session_opt(session_id)
-                .and_then(|s| s.tail_at.zip(s.tail_snap))
+                .session_tail(session_id)
+                .ok()
+                .flatten()
                 .filter(|(at, _)| *at <= session_prefix)
         } else {
             None

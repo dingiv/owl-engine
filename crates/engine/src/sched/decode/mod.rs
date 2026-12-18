@@ -169,7 +169,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                 });
             };
             let nb = self.device.pool_nb();
-            let bt = self.store.session(sid)?.block_table.clone();
+            let bt = self.store.session_block_table(sid)?.to_vec();
             let need = (pos + 1).div_ceil(qcfg.tokens_per_block);
             if bt.len() > nb {
                 return Err(ModelError::EngineInvariant {
@@ -244,10 +244,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             let ctx_total = pos + 1;
             // 四件套:真值(与承载无关 —— 图内/窗外都读同一批槽)
             let page = self.device.page();
-            let bt_chain = {
-                let s = self.store.session(sid)?;
-                s.block_table.clone()
-            };
+            let bt_chain = self.store.session_block_table(sid)?.to_vec();
             // ⚠️ **响亮拒(2026-10-19 审查)**:`.min(bt_chain.len())` 只防"链过长",
             // 链过短时 `nb_used < ceil(ctx/page)` ⇒ `fi_last_len > page`(结构非法)
             // ⇒ 核越界读页链。与 prefill 侧 `fi_tables` 同型,一并改成结构化 Err。
@@ -343,13 +340,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         let bt_write =
             !self.telemetry.sel.has_view() && (grew || self.bt_owner != Some(decode_turn));
         let grow_bt = if bt_write {
-            let s = self
-                .store
-                .session_opt(sid)
-                .ok_or_else(|| ModelError::EngineInvariant {
-                    what: format!("decode: 会话 {sid:#x} 不在账"),
-                })?;
-            Some(s.block_table.clone())
+            Some(self.store.session_block_table(sid)?.to_vec())
         } else {
             None
         };

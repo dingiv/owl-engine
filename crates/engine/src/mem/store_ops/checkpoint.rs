@@ -372,33 +372,42 @@ impl<D: DeviceClient> Engine<D> {
             .iter()
             .map(|a| a.session_id)
             .collect();
-        items.extend(
-            self.store
-                .iter_sessions()
-                .filter(|s| !s.tokens.is_empty() && !active_ids.contains(&s.id))
-                .map(|s| {
-                    // 每个会话用自己的最后一个持久快照，而不是“最新会话”的。
-                    let limit = if snap_gate {
-                        s.msg_snaps
-                            .iter()
-                            .zip(s.msg_snap_keys.iter())
-                            .rev()
-                            .find_map(|(at, key)| key.map(|_| *at))
-                            .or(s.tail_at)
-                            .unwrap_or(0)
-                    } else {
-                        s.tokens.len()
-                    };
-                    let limit = limit.min(s.tokens.len());
-                    let tags = owl_store::ImgSpan::block_tags_pos(
-                        limit,
-                        page,
-                        &s.img_spans,
-                        &s.positions[..limit.min(s.positions.len())],
-                    );
-                    (s.id, s.tokens[..limit].to_vec(), tags, s.last_use)
-                }),
-        );
+        for sid in self.store.session_ids() {
+            if active_ids.contains(&sid) {
+                continue;
+            }
+            let Ok(tokens) = self.store.session_tokens(sid) else {
+                continue;
+            };
+            if tokens.is_empty() {
+                continue;
+            }
+            // 每个会话用自己的最后一个持久快照，而不是“最新会话”的。
+            let limit = if snap_gate {
+                let snaps = self.store.session_msg_snaps(sid).unwrap_or(&[]);
+                let keys = self.store.session_msg_snap_keys(sid).unwrap_or(&[]);
+                snaps
+                    .iter()
+                    .zip(keys.iter())
+                    .rev()
+                    .find_map(|(at, key)| key.map(|_| *at))
+                    .or(self.store.session_tail_at(sid).ok().flatten())
+                    .unwrap_or(0)
+            } else {
+                tokens.len()
+            };
+            let limit = limit.min(tokens.len());
+            let spans = self.store.session_img_spans(sid).unwrap_or(&[]);
+            let positions = self.store.session_positions(sid).unwrap_or(&[]);
+            let tags = owl_store::ImgSpan::block_tags_pos(
+                limit,
+                page,
+                spans,
+                &positions[..limit.min(positions.len())],
+            );
+            let last_use = self.store.session_last_use(sid).unwrap_or(0);
+            items.push((sid, tokens[..limit].to_vec(), tags, last_use));
+        }
         items.sort_by_key(|it| std::cmp::Reverse(it.3));
         let disk_budget = self
             .store

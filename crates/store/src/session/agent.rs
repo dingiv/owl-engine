@@ -53,45 +53,46 @@ pub type Pos3 = [i32; 3];
 #[derive(Clone, Debug)]
 pub struct AgentSession {
     /// 会话 id(引擎分配;submit 按 session_id 归队)
-    pub id: u64,
+    pub(crate) id: u64,
     /// KV 槽基址(M0.5 遗留;E2b 真块表后由 `block_table` 取代)
-    pub slot_base: usize,
+    #[allow(dead_code)] // M0.5 遗留字段，仅保留构造兼容；无生产读取点。
+    pub(crate) slot_base: usize,
     /// 会话 token 账(S1 前缀守卫的比对基准):已入 KV 的 token 原文,
     /// 顺序 = prompt 段 + 生成段;`guard()` 逐 id 比对。
     /// **这是历史长度的唯一真源**，不再另设 `cached_len`。
-    pub tokens: Vec<u32>,
+    pub(crate) tokens: Vec<u32>,
     /// 物理块链(E2b 真块表):逻辑块序 → 物理块 id;块池共享。
     /// 只在 turn 内由本表持有；turn 末 `release_turn_table` 归还，
     /// 下一轮按内容/位置重新取链或全量重建，不跨 turn 钉住块。
-    pub block_table: Vec<u32>,
+    pub(crate) block_table: Vec<u32>,
     /// **逐块内容身份**(与 `block_table` 对齐;2026-11-13 leave-gap 同会话复用)。
     ///
     /// 长度 = `chain.blocks()`(完整块数)。leave-gap 后的 gapped 链会把
     /// **非紧凑 position 签名**折进块身份（`block_tags_pos`），因此它也能
     /// 安全发布到共享树；这里仍保留 session-local 快路：同一 turn 内表还在手
     /// 时直接用 `block_hashes`，少一次树查询。
-    pub block_hashes: Vec<crate::ChainHash>,
+    pub(crate) block_hashes: Vec<crate::ChainHash>,
     /// **本会话是否持有一条 gapped 链**（leave-gap 后；2026-11-13）。
     ///
     /// 只表示**当前 turn 内**持有 leave-gap 链；turn 末表一律释放，下一轮按
     /// 内容+位置签名重新 reuse，不保留跨 turn 表引用。
-    pub local_chain: bool,
+    pub(crate) local_chain: bool,
     /// **图像段账**(前缀无感删除;2026-10-23):上轮 prompt 里各图像占位段
     /// (含页对齐 pad)的会话坐标 + 网格 + 客户端可删标记。
     /// 生命周期跟随 `tokens`:turn 收口由 `set_img_spans` 写回,`reopen_chain`/`rebase` 清空。
-    pub img_spans: Vec<ImgSpan>,
+    pub(crate) img_spans: Vec<ImgSpan>,
     /// **pad 区间账**(padded 坐标,升序):`unpad(tokens, pads)` = 客户端可见
     /// 序列。与 `img_spans` 同一次写回(两处各写一份 = 下一轮 diff 拿错坐标)。
-    pub pads: Vec<(usize, usize)>,
+    pub(crate) pads: Vec<(usize, usize)>,
     /// **逐 token 的 m-RoPE 绝对位置**(leave-gap;2026-10-25)。
     /// 与 `tokens` 等长;文本 `[p,p,p]`,图像 `[t,h,w]`。
     /// 删除图标段后幸存 token 的位置**不移动**,新尾巴从 `max_pos+1` 追加。
     /// 非 leave-gap 时写紧凑位置，作为统一账。
-    pub positions: Vec<[i32; 3]>,
+    pub(crate) positions: Vec<[i32; 3]>,
     /// 当前最大绝对位置(三轴取 max;空账 = 0)。
-    pub max_pos: i32,
+    pub(crate) max_pos: i32,
     /// 位置账代数(consolidation/rebase 时递增;缓存/诊断面用)。
-    pub position_epoch: u32,
+    pub(crate) position_epoch: u32,
     /// E5:LRU 逐出账(SessionTable.tick 触达时间;越小越老)
     /// MTP 草稿链块链(E5-M2b):独立页池的第二链;mtp 模式由
     /// propose 路径 ensure_for_len,与 target 链同步跨 turn 存续。
@@ -101,53 +102,53 @@ pub struct AgentSession {
     /// 复用（依赖 hidden）⇒ 客户端没给会话 id 的请求留着它毫无用处，只会
     /// 把池吃干（实测 3 个 ~2k turn 后 `mtp 链:KV 块池纯分配不足`，之后
     /// 每个请求都失败）。见 `StatePool::mtp_block_bytes` 与 §41.7。
-    pub mtp_block_table: Vec<u32>,
+    pub(crate) mtp_block_table: Vec<u32>,
     /// **临时会话**（客户端 `submit(session=None)` 自动开的）：本 turn 收尾
     /// 即还草稿链（target 链仍交缓存面，供内容身份跨请求命中）。
-    pub ephemeral: bool,
+    pub(crate) ephemeral: bool,
     /// 本会话的草稿链里有**多少页是从别处借来的**（内容寻址复用；0 = 自建）。
     ///
     /// 消费点：`exec` 的 MTP extend 用它在"继承前缀"时**只清 per-session 的
     /// carry、不清压缩行**（压缩行按物理页寻址，属于捐赠者，清了就把借来的
     /// 组键抹掉 ⇒ 草稿索引器瞎选）。
-    pub mtp_inherited_pages: usize,
+    pub(crate) mtp_inherited_pages: usize,
     // (S2b:GDN 行不再是会话资源 —— 行随 **turn** 借还,见 `ActiveTurn.gdn_slot`
     //  与 `StateStore::{borrow_row, return_row}`;会话只剩身份 + token 历史)
     /// E5:LRU 触达时间(SessionTable.tick;越小越老,逐出候选)
-    pub last_use: u64,
+    pub(crate) last_use: u64,
     /// **会话尾锚点快照**（L1 资产；v4）。
     ///
     /// 最近一次 turn 结束/中断的最后完整页边界。跨 turn 保留 —— 空闲会话的
     /// 尾锚点是 **Tail 角色**（最后淘汰，但空间不足时可逐出；不是 pin）。
     /// 前缀失配 `rebase()` 时清空。
-    pub tail_snap: Option<crate::SnapKey>,
+    pub(crate) tail_snap: Option<crate::SnapKey>,
     /// **尾锚点的 token offset**（页对齐；与 `tail_snap` 同源）。
     ///
     /// v4 的 Tail/History 布局按 token 位置重算，必须知道尾快照落在哪。
-    pub tail_at: Option<usize>,
+    pub(crate) tail_at: Option<usize>,
     /// **当前持久快照布局点**（Tail + History；页对齐 token offset，升序）。
     ///
     /// turn 收口时从 `ActiveTurn.msg_snaps` 写回，跨 turn 保留；下一轮
     /// submit 用它携带同 offset 的键并重算 Tail/History。
-    pub msg_snaps: Vec<usize>,
+    pub(crate) msg_snaps: Vec<usize>,
     /// **与 `msg_snaps` 同序的角色**（Tail / History）。
-    pub msg_snap_roles: Vec<crate::SnapRole>,
+    pub(crate) msg_snap_roles: Vec<crate::SnapRole>,
     /// **与 `msg_snaps` 同序的快照键**（L1 资产）。
     ///
     /// 布局重算只改角色，不搬内容；`None` = 该边界没拍/已被逐出。
-    pub msg_snap_keys: Vec<Option<crate::SnapKey>>,
+    pub(crate) msg_snap_keys: Vec<Option<crate::SnapKey>>,
     /// **上一轮 prompt 段的 padded 长度**（生成段接在其后）。
     ///
     /// 内容身份只要求覆盖到这里：生成段是**模型产物**，客户端回填时按文本
     /// 重新渲染再分词，末段本来就对不上（2026-11-16 真机定谳：要求覆盖整账
     /// 会让每一轮都认不出会话 ⇒ 会话表每轮 +1）。`0` = 还没收过口 ⇒ 不可
     /// 用于身份匹配。
-    pub prompt_boundary: usize,
+    pub(crate) prompt_boundary: usize,
     /// **链哈希游标**(快照键真源):已哈希整块数 + 链尾内容身份。
     /// 懒惰推进(只喂新增整块)⇒ 全 turn O(n);键必须是**内容身份**
     /// (物理块号会被回收复用 —— `crate::ChainCursor` 头注)。
     /// 生命周期跟随链:前缀失配 `rebase()` 归零;前缀命中由调度层 `seed()`。
-    pub chain: ChainCursor,
+    pub(crate) chain: ChainCursor,
 }
 
 impl AgentSession {
@@ -404,12 +405,14 @@ impl AgentSession {
     }
 
     /// 会话 KV 预算校验:全量 prompt + 本 turn 生成长度 ≤ 槽区容量
+    #[cfg(test)]
     pub fn fits(&self, prompt_len: usize, max_new: usize, capacity: usize) -> bool {
         prompt_len.max(self.tokens.len()) + max_new <= capacity
     }
 
     /// 提交一个 turn 的历史增量:全量 prompt 长度 → 历史前缀之后的新增段。
     /// 返回 None = prompt 没有超出历史（纯生成续段）。
+    #[cfg(test)]
     pub fn delta_range(&self, prompt_len: usize) -> Option<(usize, usize)> {
         if prompt_len > self.tokens.len() {
             Some((self.tokens.len(), prompt_len))
@@ -522,6 +525,7 @@ impl AgentSession {
 
 impl AgentSession {
     /// **本会话最后一个持久快照边界**（关停刷盘/持久资产用）。
+    #[cfg(test)]
     pub fn persistent_snap_at(&self) -> Option<(usize, crate::SnapKey)> {
         self.msg_snaps
             .iter()

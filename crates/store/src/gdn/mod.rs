@@ -17,7 +17,7 @@ mod snap_layout;
 mod store;
 
 pub use ops::{SnapAssetDrop, SnapDropOutcome};
-pub use plan::{SnapPlan, SnapPlanCfg};
+pub use plan::SnapPlanCfg;
 pub use store::SnapshotStore;
 pub(crate) use ops::{SnapOffloadBegin, SnapOnloadBegin, SnapRelease, TurnSnapRelease};
 
@@ -179,6 +179,7 @@ pub struct StateStore {
     misses: u64,
 }
 
+#[allow(dead_code)] // low-level test/internal API
 impl StateStore {
     /// 构造。`rows_total` = `gdn_slots`;`row_bytes` = 每会话全 48 层的行合计
     /// (27B 实测 ≈162MB)。
@@ -260,7 +261,7 @@ impl StateStore {
     /// **按归属还一行**（turn 终局单一围栏用；幂等）。
     ///
     /// 找不到该 owner 的行 = `Ok(None)`（已还/从未借）；同一 owner 至多一行。
-    pub fn release_row_of(&mut self, owner: Owner) -> StoreResult<Option<usize>> {
+    pub(crate) fn release_row_of(&mut self, owner: Owner) -> StoreResult<Option<usize>> {
         let row = self
             .row_owners
             .iter()
@@ -418,7 +419,7 @@ impl StateStore {
 
     /// 一条快照的持久角色（不在账 = `None`；Transient 也有占位 role=History，
     /// 但调用方应先看 [`Self::snap_durability`]）。
-    pub fn snap_role(&self, key: SnapKey) -> Option<SnapRole> {
+    pub(crate) fn snap_role(&self, key: SnapKey) -> Option<SnapRole> {
         self.snaps.get(&key).map(|s| s.role)
     }
 
@@ -640,7 +641,7 @@ impl StateStore {
     ///
     /// 与 [`Self::reclassify_snap_for_session`] 的失败判据逐条同源，
     /// 但零状态变更 —— 供 `plan_*` 在提交前算出“实际可用键”。
-    pub fn snap_reclassifiable(&self, key: SnapKey) -> bool {
+    pub(crate) fn snap_reclassifiable(&self, key: SnapKey) -> bool {
         self.snaps
             .get(&key)
             .is_some_and(|e| e.durability != SnapDurability::Transient)
@@ -693,7 +694,7 @@ impl StateStore {
     /// - 不再用 `e.session == session` 作为归属判据。
     ///
     /// 返回实际移除 holder 的条目数。
-    pub fn detach_session(&mut self, session: u64) -> usize {
+    pub(crate) fn detach_session(&mut self, session: u64) -> usize {
         let mut n = 0usize;
         for e in self.snaps.values_mut() {
             let before = e.holders.len();
@@ -767,7 +768,7 @@ impl StateStore {
     ///
     /// 返回 `true` = 新插入；`false` = 该 holder 已存在（幂等）。
     /// 不在账 = 响亮拒，避免把“登记丢失”吞成成功。
-    pub fn add_snap_holder(&mut self, key: SnapKey, holder: SnapHolder) -> StoreResult<bool> {
+    pub(crate) fn add_snap_holder(&mut self, key: SnapKey, holder: SnapHolder) -> StoreResult<bool> {
         self.tick += 1;
         let tick = self.tick;
         let entry = self
@@ -796,7 +797,7 @@ impl StateStore {
     }
 
     /// 快照的 holder 集合（只读；不在账 = `None`）。
-    pub fn snap_holders(&self, key: SnapKey) -> Option<&BTreeSet<SnapHolder>> {
+    pub(crate) fn snap_holders(&self, key: SnapKey) -> Option<&BTreeSet<SnapHolder>> {
         self.snaps.get(&key).map(|s| &s.holders)
     }
 
@@ -820,7 +821,7 @@ impl StateStore {
     }
 
     /// 某 turn 当前持有的全部快照键（turn 终局兜底释放用）。
-    pub fn turn_snap_keys(&self, turn: u64) -> Vec<SnapKey> {
+    pub(crate) fn turn_snap_keys(&self, turn: u64) -> Vec<SnapKey> {
         let holder = SnapHolder::Turn(turn);
         self.snaps
             .iter()
@@ -835,7 +836,7 @@ impl StateStore {
     }
 
     /// 是否被两个及以上 holder 共享（不在账 = `false`）。
-    pub fn snap_is_shared(&self, key: SnapKey) -> bool {
+    pub(crate) fn snap_is_shared(&self, key: SnapKey) -> bool {
         self.snaps.get(&key).is_some_and(|s| s.holders.len() >= 2)
     }
 
@@ -843,7 +844,7 @@ impl StateStore {
     ///
     /// 单个软 holder 是缓存引用；force-drop 后 engine 的下一次
     /// reclassify/reconcile 会清残影。Turn pin / 共享 key 永远不允许 Drop。
-    pub fn snap_drop_allowed(&self, key: SnapKey) -> bool {
+    pub(crate) fn snap_drop_allowed(&self, key: SnapKey) -> bool {
         self.snaps.get(&key).is_some_and(|s| {
             s.holders.is_empty() || (s.holders.len() == 1 && s.holders.iter().all(|h| h.is_soft()))
         })
@@ -931,7 +932,7 @@ impl StateStore {
     }
 
     /// 记命中/未命中(报告面)。
-    pub fn note_probe(&mut self, hit: bool) {
+    pub(crate) fn note_probe(&mut self, hit: bool) {
         if hit {
             self.hits += 1;
         } else {
@@ -1002,7 +1003,7 @@ impl StateStore {
     ///
     /// 只允许全局/分层淘汰路径使用；session 生命周期路径必须走
     /// [`Self::release_snap_holder`] 或 `StoreCore::release_snap`。
-    pub fn drop_snap_force(&mut self, key: SnapKey) -> StoreResult<(usize, Vec<SnapHolder>)> {
+    pub(crate) fn drop_snap_force(&mut self, key: SnapKey) -> StoreResult<(usize, Vec<SnapHolder>)> {
         let s = self
             .snaps
             .remove(&key)
@@ -1014,7 +1015,7 @@ impl StateStore {
     ///
     /// 返回 `(是否实际移除, 剩余 holder 数)`。键不在账 = 响亮拒；
     /// holder 本来就不在 = `(false, 当前数)`，由调用方按幂等处理。
-    pub fn release_snap_holder(
+    pub(crate) fn release_snap_holder(
         &mut self,
         key: SnapKey,
         holder: SnapHolder,
@@ -1033,7 +1034,7 @@ impl StateStore {
     ///
     /// 旧 engine 的“按会话释放”语义保留：不是只摘 `Session(session)`，
     /// 还要摘该会话所有分支，否则 B3 后会话级淘汰会留下 Branch 引用。
-    pub fn release_session_snap_holders(
+    pub(crate) fn release_session_snap_holders(
         &mut self,
         key: SnapKey,
         session: u64,
@@ -1779,6 +1780,7 @@ pub struct SnapEvictPreview {
 /// KV 块面的真源 = 账域的报告(`KvBlockStats`)。
 /// **快照与其 KV 边界块的配对视图**（`StoreCore::snap_kv_pair`）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // low-level test/internal API
 pub struct SnapKvPair {
     /// 快照所在层。
     pub snap_tier: crate::Tier,

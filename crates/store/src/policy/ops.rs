@@ -260,7 +260,7 @@ impl StoreCore {
         })
     }
     /// **批准一张容量票**(准入后;store 账)。`slots` = 整条上下文/生成预算页面。
-    pub fn reserve_capacity(
+    pub(crate) fn reserve_capacity(
         &mut self,
         turn: u64,
         slots: usize,
@@ -294,7 +294,7 @@ impl StoreCore {
     }
 
     /// 前缀回灌票（`blocks` 个 KV 槽；turn 生命周期）。
-    pub fn reserve_load(&mut self, turn: u64, blocks: usize) -> StoreResult<Grant> {
+    pub(crate) fn reserve_load(&mut self, turn: u64, blocks: usize) -> StoreResult<Grant> {
         let bytes = blocks
             .checked_mul(self.kv_blocks.slot_bytes())
             .ok_or_else(|| StoreError::Budget("reserve_load: 字节溢出".into()))?;
@@ -305,7 +305,7 @@ impl StoreCore {
     /// 快照设备槽票(1 条 = **一条快照的总字节** `snap_bytes × world`;
     /// 与下沉检查/宿主块/盘文件同一口径 —— TP 下按单 rank 记会少一半,
     /// 消费时立刻撞「额度不足 159MB vs 79MB」)。
-    pub fn reserve_snap(&mut self, turn: u64) -> StoreResult<Grant> {
+    pub(crate) fn reserve_snap(&mut self, turn: u64) -> StoreResult<Grant> {
         let bytes = self.snap_file_bytes();
         self.gate
             .reserve_direct(turn, ReservationKind::Snap, 1, bytes, 1, bytes)

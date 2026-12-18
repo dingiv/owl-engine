@@ -13,12 +13,14 @@ pub(crate) fn turn_block_tags(
         let total = act.prompt_ids.len() + act.out.len();
         return owl_store::ImgSpan::block_tags_pos(total, page, &act.img_spans, &act.positions);
     }
-    match store.session_opt(sid) {
-        Some(s) => {
-            owl_store::ImgSpan::block_tags_pos(s.tokens.len(), page, &s.img_spans, &s.positions)
-        }
-        None => Vec::new(),
-    }
+    let (Ok(tokens), Ok(spans), Ok(positions)) = (
+        store.session_tokens(sid),
+        store.session_img_spans(sid),
+        store.session_positions(sid),
+    ) else {
+        return Vec::new();
+    };
+    owl_store::ImgSpan::block_tags_pos(tokens.len(), page, spans, positions)
 }
 
 /// 同上，但把 spec 轮内已提交、尚未进 `act.out` 的尾 token 也算进块身份。

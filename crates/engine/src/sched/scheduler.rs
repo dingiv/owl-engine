@@ -675,15 +675,15 @@ impl<D: DeviceClient> Engine<D> {
             (a.id, a.session_id, a.gdn_slot, a.fed, token)
         };
         let grew = {
-            let before = self.store.session(sid)?.block_table.len();
+            let before = self.store.session_block_table(sid)?.len();
             // H2 已由 pump 的 Acquire(Grow) 预留；这里只纯分配
             // (`generation_target` 覆盖 verify+propose)。
             self.store.ensure_for_len(sid, turn, pos + 1)? != before
         };
         let page = self.device.page();
         let kv_slot = {
-            let s = self.store.session(sid)?;
-            let b = s.block_table[pos / page];
+            let table = self.store.session_block_table(sid)?;
+            let b = table[pos / page];
             b * page as u32 + (pos % page) as u32
         };
         Ok(RowSpec {
@@ -709,7 +709,7 @@ impl<D: DeviceClient> Engine<D> {
         };
         let need = pos + depth + 1;
         let grew = {
-            let before = self.store.session(sid)?.block_table.len();
+            let before = self.store.session_block_table(sid)?.len();
             self.store.ensure_for_len(sid, turn, need)? != before
         };
         Ok(SpecRow {
@@ -1284,12 +1284,9 @@ impl<D: DeviceClient> Engine<D> {
         pending_loads: &[(usize, owl_store::ChainHash)],
     ) -> Result<()> {
         let page = self.device.page1();
-        let (delta, table_len, hashes_len) = {
-            let s = self.store.session(session_id)?;
-            let table = s.block_table.len();
-            let hashes = s.block_hashes.len();
-            (target.div_ceil(page).saturating_sub(table), table, hashes)
-        };
+        let table_len = self.store.session_block_table(session_id)?.len();
+        let hashes_len = self.store.session_block_hashes(session_id)?.len();
+        let delta = target.div_ceil(page).saturating_sub(table_len);
         let restore_need = pending_loads.len();
         let free_need = start_slots_needed(target, table_len, restore_need, page);
         owl_shared::log_debug!(
@@ -1390,8 +1387,8 @@ impl<D: DeviceClient> Engine<D> {
                             "turn {turn} 起点分配二次失败且本轮零复用 ⇒ 释放会话 {session_id:#x} \
                              旧链（{} 块）再强制腾位",
                             self.store
-                                .session(session_id)
-                                .map(|s| s.block_hashes.len())
+                                .session_block_hashes(session_id)
+                                .map(<[owl_store::ChainHash]>::len)
                                 .unwrap_or(0)
                         );
                         self.store.reset_session_for_rebuild(session_id)?;
@@ -1524,20 +1521,20 @@ impl<D: DeviceClient> Engine<D> {
         session: u64,
         old_blocks: usize,
     ) -> Result<Option<owl_store::ChainHit>> {
-        let Some(s) = self.store.session_opt(session) else {
+        let Ok(block_hashes) = self.store.session_block_hashes(session) else {
             return Ok(None);
         };
-        if s.block_hashes.len() < old_blocks {
+        if block_hashes.len() < old_blocks {
             owl_shared::log_warn!(
                 "img-evict",
                 "full-chain 不足:session={:#x} old_blocks={} block_hashes={} ⇒ None",
                 session,
                 old_blocks,
-                s.block_hashes.len()
+                block_hashes.len()
             );
             return Ok(None);
         }
-        let hashes = &s.block_hashes[..old_blocks];
+        let hashes = &block_hashes[..old_blocks];
         let Some(slots) = full_chain_slots(session, hashes, |h| self.store.carrier_of(h))? else {
             return Ok(None);
         };
@@ -1594,12 +1591,14 @@ impl<D: DeviceClient> Engine<D> {
             return Ok(None);
         }
         let (old, old_pos, old_spans, local_hit) = {
-            let s = self.store.session(turn.session_id)?;
-            let local = s.local_chain_hit(page, s.tokens.len());
+            let tokens = self.store.session_tokens(turn.session_id)?.to_vec();
+            let local = self
+                .store
+                .session_local_chain_hit(turn.session_id, page, tokens.len())?;
             (
-                s.tokens.clone(),
-                s.positions.clone(),
-                s.img_spans.clone(),
+                tokens,
+                self.store.session_positions(turn.session_id)?.to_vec(),
+                self.store.session_img_spans(turn.session_id)?.to_vec(),
                 local,
             )
         };
@@ -1648,14 +1647,15 @@ impl<D: DeviceClient> Engine<D> {
             None => {
                 // 指纹 = 会话旧账(删点之前那些图仍在链里)—— 必须与当年登记时
                 // **同一批**指纹,否则删点前的前缀也匹配不上(图像块身份含内容)。
-                let old_tags = match self.store.session_opt(turn.session_id) {
-                    Some(sess) => owl_store::ImgSpan::block_tags_pos(
-                        sess.tokens.len(),
-                        page,
-                        &sess.img_spans,
-                        &sess.positions,
-                    ),
-                    None => Vec::new(),
+                let old_tags = match (
+                    self.store.session_tokens(turn.session_id),
+                    self.store.session_img_spans(turn.session_id),
+                    self.store.session_positions(turn.session_id),
+                ) {
+                    (Ok(tokens), Ok(spans), Ok(positions)) => {
+                        owl_store::ImgSpan::block_tags_pos(tokens.len(), page, spans, positions)
+                    }
+                    _ => Vec::new(),
                 };
                 let (h, _recall) = self.store.lookup_prefix_tagged(&old, &old_tags)?;
                 (h, false)
@@ -1941,15 +1941,16 @@ impl<D: DeviceClient> Engine<D> {
             owl_shared::log_warn!("img-evict", "multi 区间非法 ⇒ 不吸收");
             return Ok(None);
         }
-        let (old, old_pos, old_spans, local_hit, tail_snap) = {
-            let s = self.store.session(turn.session_id)?;
-            let local = s.local_chain_hit(page, s.tokens.len());
+        let (old, old_pos, old_spans, local_hit) = {
+            let tokens = self.store.session_tokens(turn.session_id)?.to_vec();
+            let local = self
+                .store
+                .session_local_chain_hit(turn.session_id, page, tokens.len())?;
             (
-                s.tokens.clone(),
-                s.positions.clone(),
-                s.img_spans.clone(),
+                tokens,
+                self.store.session_positions(turn.session_id)?.to_vec(),
+                self.store.session_img_spans(turn.session_id)?.to_vec(),
                 local,
-                s.tail_snap,
             )
         };
         if old_pos.len() != old.len() || old.is_empty() {
@@ -1964,29 +1965,35 @@ impl<D: DeviceClient> Engine<D> {
             return Ok(None);
         }
         let old_blocks = old.len() / page;
-        if old_blocks == 0 || last.b / page > old_blocks {
+        if old_blocks == 0 {
             owl_shared::log_warn!(
                 "img-evict",
-                "多段 leave-gap 跳过:session={:#x} turn={} old_blocks={} last_page={} ⇒ 不吸收",
+                "多段 leave-gap 跳过:session={:#x} turn={} old_blocks=0 ⇒ 不吸收",
                 turn.session_id,
-                turn.id,
-                old_blocks,
-                last.b / page
+                turn.id
             );
             return Ok(None);
         }
-        if first.a > turn.prompt_ids.len() || old[..first.a] != turn.prompt_ids[..first.a] {
-            owl_shared::log_warn!(
-                "img-evict",
-                "多段 leave-gap 前缀不一致:session={:#x} turn={} a={} old={} raw={} ⇒ 不吸收",
-                turn.session_id,
-                turn.id,
-                first.a,
-                old.len(),
-                turn.prompt_ids.len()
-            );
-            return Ok(None);
-        }
+        let gap = match self.store.plan_leave_gap_reuse(
+            turn.session_id,
+            &turn.prompt_ids,
+            &plan.ranges,
+            page,
+            |k| self.snap_physically_present(k),
+        ) {
+            Some(gap) => gap,
+            None => {
+                owl_shared::log_warn!(
+                    "img-evict",
+                    "多段 leave-gap store 计划拒绝:session={:#x} turn={} old_blocks={} last_page={} ⇒ 不吸收",
+                    turn.session_id,
+                    turn.id,
+                    old_blocks,
+                    last.b / page
+                );
+                return Ok(None);
+            }
+        };
         let (mut hit, _session_local) = match local_hit {
             Some(h) => (h, true),
             None => {
@@ -2019,59 +2026,33 @@ impl<D: DeviceClient> Engine<D> {
             );
             return Ok(None);
         }
-        // **显式 PageMap**（2026-11-13 重写）：删除计划先编译成
-        // `survivors[used]` + 快照恢复点；hashes/table/release 全部从这一份
-        // 映射派生，长度天然一致，不再各自反推 `common_pages/used_len`。
-        let mut survivor_tokens: Vec<u32> = Vec::with_capacity(old_blocks * page);
-        let mut snap_pages: Vec<usize> = Vec::new();
-        for b in 0..old_blocks {
-            if !plan
-                .ranges
-                .iter()
-                .any(|r| r.a / page <= b && b < r.b / page)
-            {
-                survivor_tokens.extend_from_slice(&old[b * page..(b + 1) * page]);
-            }
-            let key = owl_store::SnapKey::at_boundary(hit.hashes[b]);
-            if self.snap_physically_present(key) {
-                snap_pages.push(b);
-            }
-        }
-        let common = survivor_tokens
-            .iter()
-            .zip(&turn.prompt_ids)
-            .take_while(|(a, b)| a == b)
-            .count();
-        if common < survivor_tokens.len() {
+        let layout = gap.layout;
+        let common = gap.common;
+        let snap_pages = gap.snap_pages;
+        let tail_old_key = gap.tail_key;
+        let tail_usable = gap.tail_usable;
+        let survivors_len = layout.survivors.len() * page;
+        if common < survivors_len {
             let lo = common.saturating_sub(16);
-            let hi = (common + 32).min(survivor_tokens.len());
+            let hi = (common + 32).min(survivors_len);
             let nlo = common.saturating_sub(16);
             let nhi = (common + 32).min(turn.prompt_ids.len());
+            let survivor_at = |idx: usize| {
+                let p = idx / page;
+                let off = idx % page;
+                old[layout.survivors[p] * page + off]
+            };
+            let old_win: Vec<u32> = (lo..hi).map(survivor_at).collect();
             owl_shared::log_debug!(
                 "img-evict",
                 "多段 common 断点: common={} survivors={} turn={} old_win={:?} new_win={:?}",
                 common,
-                survivor_tokens.len(),
+                survivors_len,
                 turn.prompt_ids.len(),
-                self.boot.tok.decode(&survivor_tokens[lo..hi]),
+                self.boot.tok.decode(&old_win),
                 self.boot.tok.decode(&turn.prompt_ids[nlo..nhi])
             );
         }
-        // 尾锚点是否可用：键必须在账且可重挂。不可用则让 layout 选旧边界。
-        let tail_old_idx = hit.matched_blocks.saturating_sub(1);
-        let tail_old_key = tail_snap.or_else(|| {
-            let key = owl_store::SnapKey::at_boundary(hit.hashes[tail_old_idx]);
-            self.snap_physically_present(key).then_some(key)
-        });
-        let tail_usable = tail_old_key
-            .map(|k| {
-                self.snap_physically_present(k)
-                    && snap_rekey_target(
-                        self.store.snap_locate(k),
-                        self.device.dev.pool.snap_slot_of(k).is_some(),
-                    ) != RekeyTarget::Skip
-            })
-            .unwrap_or(false);
         owl_shared::log_info!(
             "img-evict",
             "layout 输入:session={:#x} turn={} old={} common={} snap_pages={:?} tail={} ranges={:?}",
@@ -2083,30 +2064,6 @@ impl<D: DeviceClient> Engine<D> {
             tail_usable,
             plan.ranges.iter().map(|r| (r.a, r.b)).collect::<Vec<_>>()
         );
-        let Some(layout) = owl_store::GapPageLayout::multi_delete(
-            old_blocks,
-            page,
-            &plan.ranges,
-            common,
-            &snap_pages,
-            tail_usable,
-        )
-        .map_err(ModelError::Msg)?
-        else {
-            owl_shared::log_info!(
-                "img-evict",
-                "多段 leave-gap 无安全恢复点:session={:#x} turn={} old_blocks={} hit={} common={} survivors={} snap_pages={:?} tail_usable={} ⇒ 不吸收",
-                turn.session_id,
-                turn.id,
-                old_blocks,
-                hit.matched_blocks,
-                common,
-                survivor_tokens.len() / page,
-                snap_pages,
-                tail_usable
-            );
-            return Ok(None);
-        };
         let used_len = layout.used_pages;
         let first_deleted_page = layout.first_changed_page;
         owl_shared::log_info!(
@@ -2377,11 +2334,10 @@ impl<D: DeviceClient> Engine<D> {
     )> {
         let page = self.device.page();
         let (old_points, old_keys, old_tail) = {
-            let s = self.store.session(turn.session_id)?;
             (
-                s.msg_snaps.clone(),
-                s.msg_snap_keys.clone(),
-                s.tail_at.zip(s.tail_snap),
+                self.store.session_msg_snaps(turn.session_id)?.to_vec(),
+                self.store.session_msg_snap_keys(turn.session_id)?.to_vec(),
+                self.store.session_tail(turn.session_id)?,
             )
         };
         let mut candidates =
@@ -2651,18 +2607,9 @@ impl<D: DeviceClient> Engine<D> {
         // 指向被截掉的后缀，下一轮 unpad 会 400。
         let (spans, pads) =
             crate::vision::ledger_prefix(&turn.img_spans, &turn.img_pads, d.cached_len);
-        // 引用的语义提交：plan 只带槽号，apply 在 commit 前统一 incref；
-        // commit 失败则按已加引用逐槽 decref，绝不在 plan 失败路径漏引用。
-        let table_slots: Vec<u32> = d
-            .table
-            .iter()
-            .copied()
-            .filter(|s| !owl_store::is_host_placeholder(*s))
-            .collect();
-        for slot in &table_slots {
-            self.store.incref_slot(*slot)?;
-        }
-        let commit = self.store.commit_image_gap(
+        // 引用的语义提交由 store 在 `commit_image_gap` 内统一完成：
+        // 新槽 incref 与失败回滚都不再泄漏到 engine。
+        self.store.commit_image_gap(
             turn.session_id,
             owl_store::ImageGapCommit {
                 block_hashes: d.hashes,
@@ -2680,18 +2627,7 @@ impl<D: DeviceClient> Engine<D> {
                 tail_snap: last_actual.map(|(_, k)| k),
                 tail_at: last_actual.map(|(at, _)| at),
             },
-        );
-        if let Err(e) = commit {
-            for slot in &table_slots {
-                if let Err(de) = self.store.decref_slot(*slot) {
-                    owl_shared::log_error!(
-                        "store-rollback",
-                        "leave-gap commit 失败后槽引用回滚再失败(slot {slot}): {de}"
-                    );
-                }
-            }
-            return Err(e);
-        }
+        )?;
         // 删除页/未重挂快照：旧身份已不属于新链，整体释放（设备槽 + 宿主/盘 + 账）。
         let mut dropped = 0usize;
         for key in snap_drop {
@@ -3600,12 +3536,15 @@ impl<D: DeviceClient> Engine<D> {
                     continue;
                 }
                 let need = (a.fed + prod_depth + 1).div_ceil(page).max(1);
-                let no_hole = self.store.session(a.session_id).is_ok_and(|s| {
-                    !s.block_table
-                        .iter()
-                        .take(need)
-                        .any(|b| *b == PENDING_LOAD_PLACEHOLDER)
-                });
+                let no_hole = self
+                    .store
+                    .session_block_table(a.session_id)
+                    .is_ok_and(|table| {
+                        !table
+                            .iter()
+                            .take(need)
+                            .any(|b| *b == PENDING_LOAD_PLACEHOLDER)
+                    });
                 if no_hole {
                     ready.push(BatchReady {
                         idx: i,
@@ -3808,14 +3747,14 @@ impl<D: DeviceClient> Engine<D> {
         let gdn_row = self.ingress.active_turn()?.gdn_slot;
         let (kv_slot, kv_slots, gdn_slot, grew) = {
             let need = pos + spec + 1;
-            let before = self.store.session(sid)?.block_table.len();
+            let before = self.store.session_block_table(sid)?.len();
             // **P0-4**：消费本 turn 的准入 Grant（store 按 turn 解析）。
             let len = self.store.ensure_for_len(sid, turn_id, need)?;
             let grew = len != before;
             let page = self.device.page();
-            let s = self.store.session(sid)?;
+            let table = self.store.session_block_table(sid)?;
             let slot_at = |p: usize| {
-                let b = s.block_table[p / page];
+                let b = table[p / page];
                 b * page as u32 + (p % page) as u32
             };
             if spec > 0 {

@@ -22,6 +22,7 @@ pub struct DiskStore {
     unlinks: Vec<std::path::PathBuf>,
 }
 
+#[allow(dead_code)]
 impl DiskStore {
     /// 空账（盘层由 `StoreCore::attach_disk` 注入）。
     pub(crate) fn new() -> Self {

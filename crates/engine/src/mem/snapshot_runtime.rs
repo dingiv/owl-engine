@@ -10,7 +10,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
     ///
     /// `key` = 边界块的内容身份;`full_blocks` = 该边界对应的整块数(记账口径)。
     /// 返回 `true` = 快照已在账(含同键 Touch);`false` = 准入 Skip(未拷贝)。
-    pub(crate) async fn capture_snap_at_boundary(
+    pub(crate) async fn capture_snap_at_boundary(   // FIXME: 这一段这一段函数有一段东西应该是可以下沉的啊。
         &mut self,
         sid: u64,
         key: owl_store::SnapKey,
@@ -168,14 +168,11 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         role: owl_store::SnapRole,
     ) -> Result<bool> {
         let (full_blocks, key) = {
-            let s = self
+            let (blocks, tail) = self
                 .store
-                .session_opt(sid)
-                .ok_or_else(|| ModelError::Msg(format!("会话 {sid} 不在账")))?;
-            (
-                s.chain.blocks(),
-                owl_store::SnapKey::at_boundary(s.chain.tail()),
-            )
+                .session_chain_cursor(sid)
+                .map_err(|_| ModelError::Msg(format!("会话 {sid} 不在账")))?;
+            (blocks, owl_store::SnapKey::at_boundary(tail))
         };
         if full_blocks == 0 {
             return Ok(false);

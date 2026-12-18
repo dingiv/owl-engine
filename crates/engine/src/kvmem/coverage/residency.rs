@@ -31,8 +31,8 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         // ① 分拣:表项 + 身份 + 归属(设备槽 / 占位)
         let mut table: Vec<u32> = self
             .store
-            .session_opt(sid)
-            .map(|s| s.block_table.clone())
+            .session_block_table(sid)
+            .map(|t| t.to_vec())
             .unwrap_or_default();
         table.truncate(n_blocks);
         let mut sink: Vec<(usize, ChainHash, u32)> = Vec::new();
@@ -146,7 +146,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                     let waiter = match self.device.swap_out_begin(&pieces, tbl) {
                         Ok(w) => w,
                         Err(e) => {
-                            if let Err(ae) = self.store.abort_offload(&blocks) {
+                            if let Err(ae) = self.store.finish_offload(&blocks, None) {
                                 owl_shared::log_error!(
                                     "store-rollback",
                                     "回滚再失败(原错误仍上抛):{ae}"
@@ -198,7 +198,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                     {
                         Ok(t) => t,
                         Err(e) => {
-                            if let Err(ae) = self.store.abort_offload(&blocks) {
+                            if let Err(ae) = self.store.finish_offload(&blocks, None) {
                                 owl_shared::log_error!(
                                     "store-rollback",
                                     "回滚再失败(原错误仍上抛):{ae}"
@@ -209,7 +209,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                     };
                     rec_phase("select.rec.out_swap", t_swap);
                     let t_commit = std::time::Instant::now();
-                    let n = self.store.commit_offload(&blocks, t)?;
+                    let n = self.store.finish_offload(&blocks, Some(t))?;
                     rec_phase("select.rec.out_commit", t_commit);
                     let sunk_set: std::collections::HashSet<ChainHash> =
                         blocks.iter().map(|(h, _)| *h).collect();
@@ -262,7 +262,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             {
                 Ok(t) => t,
                 Err(e) => {
-                    if let Err(ae) = self.store.abort_onload(&cs, &slots) {
+                    if let Err(ae) = self.store.finish_onload(&cs, &slots, None) {
                         owl_shared::log_error!("store-rollback", "回滚再失败(原错误仍上抛):{ae}");
                     }
                     return Err(e);
@@ -270,7 +270,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             };
             rec_phase("select.rec.in_swap", t_swap);
             let t_commit = std::time::Instant::now();
-            let got = self.store.commit_onload(&cs, &slots, tbl)?;
+            let got = self.store.finish_onload(&cs, &slots, Some(tbl))?;
             rec_phase("select.rec.in_commit", t_commit);
             staged = got.len();
             // 槽写回表(同序:need 与 cs 同序)

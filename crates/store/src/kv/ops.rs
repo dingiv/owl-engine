@@ -13,6 +13,7 @@ fn tier_of_carrier(c: Carrier) -> Tier {
     }
 }
 
+#[allow(dead_code)] // 低层/测试内部 API：公开面收窄后仅内部或诊断路径使用
 impl StoreCore {
     // ---------------------------------------------------------------------
     // KV 块账房跨域语义面（纯块账方法直接在 kv_blocks 子域暴露）
@@ -252,7 +253,7 @@ impl StoreCore {
 
     /// **块表增长 = 消费本 turn 的 ActiveFloor Grant**（engine 只报 turn 事实，
     /// 不再感知 ReservationId）。
-    pub fn ensure_for_turn_len(
+    pub(crate) fn ensure_for_turn_len(
         &mut self,
         turn: u64,
         table: &mut Vec<u32>,
@@ -480,7 +481,7 @@ impl StoreCore {
     /// `protect` = 当前请求实际要回灌的链。迁出 victim 时，绝不能为了给
     /// victim 腾宿主而把请求自己的 host 前缀 drop 掉——那会让“明明有 KV
     /// Cache”的请求 cold 重算（死在医院门口）。
-    pub fn plan_kv_offload_blocks_scoped(
+    pub(crate) fn plan_kv_offload_blocks_scoped(
         &self,
         chains: &[ChainHash],
         _protect: &[ChainHash],
@@ -493,7 +494,7 @@ impl StoreCore {
     /// **宿主让位计划（纯查询）**：宿主空闲槽不足 `need` 时，先按冷序列
     /// 要丢的宿主 KV 块，仍缺则按快照出序列要逐出/降层的宿主快照。
     /// plan 自身不改账；engine 执行 `commit_host_relief` 后才落账。
-    pub fn plan_host_relief(
+    pub(crate) fn plan_host_relief(
         &self,
         need: usize,
         protect: &[ChainHash],

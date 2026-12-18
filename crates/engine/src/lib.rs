@@ -123,7 +123,7 @@ pub use service::{
     BatchStatsSnapshot, BootSpec, Booted, DeviceOpts, DiagSnapshot, EngineClient, EngineService,
     QueueFacts, ServiceExit, StepGate, StreamEvent,
 };
-pub use owl_store::{AgentSession, SessionAssets, SessionTable};
+pub use owl_store::SessionAssets;
 pub use parallel::{TpEngine, TpOpts, TpStaging};
 pub use sched::turn::{TurnEvent, TurnImage, TurnOpts, TurnSampler, TurnSpec, TurnVideo};
 

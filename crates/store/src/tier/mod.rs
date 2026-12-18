@@ -462,6 +462,28 @@ pub struct TierReport {
     pub disk_cap: usize,
 }
 
+impl TierReport {
+    /// 追加一条互斥账行（server/诊断测试构造用）。
+    pub fn push_cell(&mut self, tier: Tier, kind: AssetKind, bytes: usize, entries: usize) {
+        self.cells.push(TierRow {
+            tier,
+            kind,
+            bytes,
+            entries,
+        });
+    }
+
+    /// 追加一条账域视图行（server/诊断测试构造用）。
+    pub fn push_view(&mut self, tier: Tier, kind: AssetKind, bytes: usize, entries: usize) {
+        self.views.push(TierRow {
+            tier,
+            kind,
+            bytes,
+            entries,
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -836,7 +858,7 @@ impl LedgerBook {
     }
 
     /// 三层账(可变;store 自查入口,如索引账域 `add_owned`)。
-    pub fn tiers_mut(&mut self) -> &mut TierLedger {
+    pub(crate) fn tiers_mut(&mut self) -> &mut TierLedger {
         &mut self.tiers
     }
 
@@ -940,7 +962,7 @@ impl LedgerBook {
     /// `owner_filter`: `None` = 全部;`Some(f)` = 只留 `f(owner)` 为真的那些
     /// (报告面按需取 lifecycle 面 —— turn/session,即"本该在 N4/N5 归还"的那些)。
     /// 排序 = 点名 → owner → id(同名成组,便于"哪一处要的、要了几块")。
-    pub fn open_loans(&self, owner_filter: impl Fn(Owner) -> bool) -> Vec<(u64, Loan)> {
+    pub(crate) fn open_loans(&self, owner_filter: impl Fn(Owner) -> bool) -> Vec<(u64, Loan)> {
         let mut out: Vec<(u64, Loan)> = self
             .open
             .iter()
@@ -1025,7 +1047,7 @@ impl LedgerBook {
     }
 
     /// **逐 rank 的出借 id 集**(与块账房做**全等门**的原料;按 rank 升序)。
-    pub fn open_ids_by_rank(&self) -> Vec<(u8, Vec<u64>)> {
+    pub(crate) fn open_ids_by_rank(&self) -> Vec<(u8, Vec<u64>)> {
         let mut agg: BTreeMap<u8, Vec<u64>> = BTreeMap::new();
         for (id, l) in &self.open {
             agg.entry(l.rank).or_default().push(*id);
@@ -1034,7 +1056,7 @@ impl LedgerBook {
     }
 
     /// 某 rank 的出借字节(`None` = 全部)。
-    pub fn open_total_bytes_rank(&self, rank: Option<u8>) -> usize {
+    pub(crate) fn open_total_bytes_rank(&self, rank: Option<u8>) -> usize {
         self.open
             .values()
             .filter(|l| rank.is_none_or(|r| l.rank == r))

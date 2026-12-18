@@ -727,13 +727,13 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
         {
             Ok(t) => t,
             Err(e) => {
-                if let Err(ae) = self.engine.store.abort_onload(&cs, &new_slots) {
+                if let Err(ae) = self.engine.store.finish_onload(&cs, &new_slots, None) {
                     owl_shared::log_error!("store-rollback", "回滚再失败(原错误仍上抛):{ae}");
                 }
                 return Err(e);
             }
         };
-        let slots = self.engine.store.commit_onload(&cs, &new_slots, table)?;
+        let slots = self.engine.store.finish_onload(&cs, &new_slots, Some(table))?;
         let d_swap = t_swap.elapsed();
         let loaded_blocks = cs.len();
         let moved_bytes = loaded_blocks * self.engine.device.block_bytes();

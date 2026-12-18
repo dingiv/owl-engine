@@ -631,7 +631,7 @@ fn weight_split_and_tp(rows: &[BlockRow], event_ids: &HashSet<u64>) -> (u64, u64
 mod tests {
     use super::*;
     use owl_engine::BlockRow;
-    use owl_store::{EventBook, Owner, StoreReport, TierReport};
+    use owl_store::{Owner, StoreReport};
 
     fn event(rank: u8, kind: AssetKind, bytes: usize) -> EventRow {
         EventRow {
@@ -655,15 +655,10 @@ mod tests {
     }
 
     fn report(rows: Vec<EventRow>, ids: Vec<(u8, Vec<u64>)>) -> StoreReport {
-        StoreReport {
-            events: EventBook {
-                rows,
-                ids,
-                ..Default::default()
-            },
-            tiers: TierReport::default(),
-            ..Default::default()
-        }
+        let mut rep = StoreReport::default();
+        rep.events.rows = rows;
+        rep.events.ids = ids;
+        rep
     }
 
     #[test]
@@ -692,42 +687,26 @@ mod tests {
         )];
         let pools = vec![(0, Ok((900, 900, 950, 950)))];
         let devices = vec![(0, Ok((0, 1000)))];
-        let plan = MemoryPlan::new(
-            0,
-            owl_store::CardPlan {
-                total_bytes: 1000,
-                free_at_boot_bytes: 1000,
-                reserve_bytes: 100,
-            },
-            vec![
-                owl_store::MemComponent::new(
-                    ComponentId::Weights,
-                    400,
-                    owl_store::PlanSource::Measured,
-                    Tier::Gpu,
-                    Owner::System,
-                ),
-                owl_store::MemComponent::new(
-                    ComponentId::GdnGrid,
-                    100,
-                    owl_store::PlanSource::Measured,
-                    Tier::Gpu,
-                    Owner::System,
-                ),
-            ],
-            owl_store::PoolPlan {
-                pages: 1,
-                page_tokens: 1,
-                tokens: 1,
-                per_token_bytes: 200,
-                block_bytes: 200,
-                bytes: 200,
-                gdn_slots: 1,
-                gdn_row_bytes: 100,
-            },
-            owl_store::TierPlan::default(),
-            owl_store::PlanPolicy { fixed_pool: true },
-        )
+        let plan = MemoryPlan::from_boot(owl_store::MemoryPlanBoot {
+            card_total_bytes: 1000,
+            card_free_at_boot_bytes: 1000,
+            reserve_bytes: 100,
+            weights_bytes: 400,
+            draft_weights_bytes: 0,
+            graph_slab_bytes: 0,
+            planned_graph_slab_mb: 0,
+            ram_pool_size_mb: 0,
+            disk_pool_size_mb: 0,
+            pool_pages: 1,
+            page_tokens: 1,
+            block_bytes: 200,
+            gdn_slots: 1,
+            gdn_row_bytes: 100,
+            gdn_snapshot_bytes: 0,
+            spec_snapshot_bytes: 0,
+            replay_snapshot_bytes: 0,
+            draft_pool_bytes: 0,
+        })
         .unwrap();
         let mut rep = report(rows, ids);
         rep.plan = Some(plan);
@@ -760,23 +739,10 @@ mod tests {
     #[test]
     fn tiers_cells_exclude_leg_views() {
         let mut rep = report(vec![event(0, AssetKind::Pool, 100)], vec![(0, vec![1])]);
-        rep.tiers = TierReport {
-            cells: vec![owl_store::TierRow {
-                tier: Tier::Gpu,
-                kind: AssetKind::Pool,
-                bytes: 100,
-                entries: 1,
-            }],
-            views: vec![owl_store::TierRow {
-                tier: Tier::Gpu,
-                kind: AssetKind::KvBlock,
-                bytes: 40,
-                entries: 1,
-            }],
-            gpu_used: 100,
-            gpu_views_bytes: 40,
-            ..Default::default()
-        };
+        rep.tiers.push_cell(Tier::Gpu, AssetKind::Pool, 100, 1);
+        rep.tiers.push_view(Tier::Gpu, AssetKind::KvBlock, 40, 1);
+        rep.tiers.gpu_used = 100;
+        rep.tiers.gpu_views_bytes = 40;
         let v = tiers_json(&rep);
         let cells = v["cells"].as_array().unwrap();
         assert_eq!(cells.len(), 1, "{v}");

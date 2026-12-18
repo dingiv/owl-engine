@@ -12,7 +12,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         if self.telemetry.sel.has_view() && self.device.dev.graphs.session.has_input("sel_pt") {
             return Ok(());
         }
-        let table = self.store.session(sid)?.block_table.clone();
+        let table = self.store.session_block_table(sid)?.to_vec();
         // ★ **双 rank 镜像**(P2.1-c,2026-10-19):页表是**每 rank 各自**的设备块 ⇒
         // TP 档必须两边都写(否则 peer 的寻址停代)。单卡档 = 原路(零分支)。
         match self.device.peer.as_mut() {

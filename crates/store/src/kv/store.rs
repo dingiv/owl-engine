@@ -171,6 +171,7 @@ pub struct KvStore {
     disk_orphans: Vec<ChainHash>,
 }
 
+#[allow(dead_code)] // 低层/测试内部 API：公开面收窄后仅内部或诊断路径使用
 impl KvStore {
     /// 构造。`slots` = 池块容量;`block_tokens` = 逻辑块 token 数(本引擎 = 32);
     /// `block_bytes` = 单块字节(**真源在调用方** —— 见坑册 §42);
@@ -303,12 +304,12 @@ impl KvStore {
     }
 
     /// 取一个**新槽**(引用置 1;调用方即持有者)—— 回灌落位用。
-    pub fn alloc_slot(&mut self) -> StoreResult<u32> {
+    pub(crate) fn alloc_slot(&mut self) -> StoreResult<u32> {
         self.pool.acquire()
     }
 
     /// 查一块的**设备绑定**(搬出用):必须存在且 `slot = Some`。
-    pub fn bound_slot(&self, chain: ChainHash) -> StoreResult<u32> {
+    pub(crate) fn bound_slot(&self, chain: ChainHash) -> StoreResult<u32> {
         let e = self
             .tree
             .get(chain)
@@ -360,7 +361,7 @@ impl KvStore {
     /// **可整枝塌缩的块数**(纯读;见 [`crate::kv::tree::PrefixTree::collapsible_span`])。
     ///
     /// 计划器据此给 Drop 票定 `span`(一次塌一整条"无兄弟"的尾巴,直到分叉点)。
-    pub fn collapsible_span(&self, tail: ChainHash) -> usize {
+    pub(crate) fn collapsible_span(&self, tail: ChainHash) -> usize {
         self.tree.collapsible_span(tail)
     }
 
@@ -632,7 +633,7 @@ impl KvStore {
     ///
     /// 链间次序 = 叶的新鲜度升序(**最冷先**);链内次序 = 链尾 → 链头
     /// (保留前缀:削掉的是末端,剩下的从头起仍可复用)。
-    pub fn host_prune_candidates(&self, protect: &[ChainHash], limit: usize) -> Vec<ChainHash> {
+    pub(crate) fn host_prune_candidates(&self, protect: &[ChainHash], limit: usize) -> Vec<ChainHash> {
         if limit == 0 {
             return Vec::new();
         }
@@ -673,7 +674,7 @@ impl KvStore {
     /// 从叶向内、遇设备块即停；溢写只是把宿主副本搬到盘，树仍可完整重建，
     /// 因此可以取链上的任意宿主块（含共享前缀）。调用方负责过滤
     /// “宿主副本确实在场”，并优先最冷。
-    pub fn host_spill_candidates(&self, protect: &[ChainHash]) -> Vec<ChainHash> {
+    pub(crate) fn host_spill_candidates(&self, protect: &[ChainHash]) -> Vec<ChainHash> {
         // 链间次序必须与 `host_prune_candidates` 同源：最冷叶先走。
         // `tree.leaves()` 是哈希表迭代序，直接遍历会让溢写先抽热前缀，
         // 冷会话仍占着宿主 —— 这正是本轮要修的“溢写顺序随机”问题。
@@ -724,7 +725,7 @@ impl KvStore {
     }
 
     /// 同 [`Self::register_chain_owned`],但带逐块多模态指纹。
-    pub fn register_chain_owned_tagged(
+    pub(crate) fn register_chain_owned_tagged(
         &mut self,
         tokens: &[u32],
         table: &[u32],
@@ -768,7 +769,7 @@ impl KvStore {
     /// 传空时含图链会以"纯文本身份"入树,因此**永远不会**被带指纹的活请求命中
     /// (宁可少用,也不许把旧图当新图)。
     #[allow(clippy::type_complexity)]
-    pub fn register_chain_offloaded_tagged(
+    pub(crate) fn register_chain_offloaded_tagged(
         &mut self,
         tokens: &[u32],
         tags: &[BlockTag],
@@ -808,7 +809,7 @@ impl KvStore {
     }
 
     /// 同 [`Self::register_chain_inc`],但带**逐块多模态指纹**(见 `match_prefix_tagged`)。
-    pub fn register_chain_inc_tagged(
+    pub(crate) fn register_chain_inc_tagged(
         &mut self,
         parent0: ChainHash,
         blocks: &[(&[u32], u32)],
@@ -824,7 +825,7 @@ impl KvStore {
 
     /// 记一次命中/未命中(身份查询路径;`match_prefix` 自带计数 ——
     /// 同一次查询不要两条路径都调)。
-    pub fn note_probe(&mut self, hit: bool) {
+    pub(crate) fn note_probe(&mut self, hit: bool) {
         if hit {
             self.hits += 1;
         } else {
@@ -834,7 +835,7 @@ impl KvStore {
 
     /// 触达一组已有链块（session-local 命中路径必须走这里刷新 LRU access；
     /// 否则命中很新的会话在容量淘汰眼里仍是“最老”，会被先踢掉）。
-    pub fn touch_chains(&mut self, chains: &[ChainHash]) {
+    pub(crate) fn touch_chains(&mut self, chains: &[ChainHash]) {
         for h in chains {
             self.tree.touch(*h);
         }
@@ -879,7 +880,7 @@ impl KvStore {
 
     /// **标记条目在宿主层**(S6:KP 账域的盘层搬运用):摘掉设备绑定(**槽还池**),
     /// 条目留在树里(`locate` 从此归 `Tier::Host`)。返回原绑定槽(若有)。
-    pub fn mark_host(&mut self, chain: ChainHash) -> StoreResult<Option<u32>> {
+    pub(crate) fn mark_host(&mut self, chain: ChainHash) -> StoreResult<Option<u32>> {
         match self.tree.set_slot(chain, None) {
             None => Err(StoreError::Unknown(format!("块 {chain:?} 不在缓存树里"))),
             Some(slot) => {
@@ -896,7 +897,7 @@ impl KvStore {
     /// 树是身份索引：条目一离树，盘文件就再也匹配不到（内容不可达、却仍占
     /// 盘预算）。`StoreCore` 在安全点取走这份名单，去盘层出账并把路径交给 engine
     /// 删除（store 不做 I/O）。
-    pub fn take_disk_orphans(&mut self) -> Vec<ChainHash> {
+    pub(crate) fn take_disk_orphans(&mut self) -> Vec<ChainHash> {
         std::mem::take(&mut self.disk_orphans)
     }
 
@@ -908,12 +909,12 @@ impl KvStore {
     }
 
     /// **盘上有该内容副本**（树上的盘层标记；由 `StoreCore` 在盘层 spill/evict 时维护）。
-    pub fn is_disk_backed(&self, chain: ChainHash) -> bool {
+    pub(crate) fn is_disk_backed(&self, chain: ChainHash) -> bool {
         self.tree.get(chain).is_some_and(|e| e.on_disk)
     }
 
     /// 标记/清除盘层副本（`StoreCore` 的盘层 commit 唯一调用点）。
-    pub fn set_disk_backed(&mut self, chain: ChainHash, on_disk: bool) {
+    pub(crate) fn set_disk_backed(&mut self, chain: ChainHash, on_disk: bool) {
         self.tree.set_disk(chain, on_disk);
     }
 
@@ -974,7 +975,7 @@ impl KvStore {
     /// 或 **已无设备槽**（宿主块腾不出设备槽）即停。`collapsible_span` 只看
     /// 分叉点，可能跨过这样的块；计划器的 `span` 必须再与本值取小，否则
     /// 腾位量虚高（2026-11-08 池毒化：共享前缀被钉住时整链不可下沉）。
-    pub fn droppable_tail_span(&self, tail: ChainHash) -> usize {
+    pub(crate) fn droppable_tail_span(&self, tail: ChainHash) -> usize {
         let mut n = 0usize;
         for b in self.tree.chain_of(tail).iter().rev() {
             let Some(slot) = b.slot else { break };
@@ -987,7 +988,7 @@ impl KvStore {
     }
 
     /// 链块序(逻辑序,根→尾;`slot = None` = 已在宿主层)。
-    pub fn chain_of(&self, tail: ChainHash) -> Vec<MatchedBlock> {
+    pub(crate) fn chain_of(&self, tail: ChainHash) -> Vec<MatchedBlock> {
         self.tree.chain_of(tail)
     }
 
@@ -1001,7 +1002,7 @@ impl KvStore {
     /// 分叉节点 = 树上 `children >= 2` 的块（两条不同分支的共同父）。
     /// 它的**末端**就是两条分支共同可恢复的最后一个页边界（快照锚点位置）。
     /// `page == 0` ⇒ 空（无页几何就没有可恢复边界）。
-    pub fn fork_boundaries(&self, tail: ChainHash, page: usize) -> Vec<usize> {
+    pub(crate) fn fork_boundaries(&self, tail: ChainHash, page: usize) -> Vec<usize> {
         if page == 0 {
             return Vec::new();
         }
@@ -1052,7 +1053,7 @@ impl KvStore {
     }
 
     /// **重绑回灌**(host → 设备的一半:绑槽 + 缓存持一份引用)。
-    pub fn rebind(&mut self, chain: ChainHash, slot: u32) -> StoreResult<()> {
+    pub(crate) fn rebind(&mut self, chain: ChainHash, slot: u32) -> StoreResult<()> {
         match self.tree.set_slot(chain, Some(slot)) {
             None => Err(StoreError::Unknown(format!("块 {chain:?} 不在缓存树里"))),
             Some(Some(_)) => Err(StoreError::Invariant(format!("块 {chain:?} 已有设备绑定"))),
@@ -1068,7 +1069,7 @@ impl KvStore {
     /// 前置由调用方 plan 校验：A 绑定在 `slot`、B 无设备绑定且宿主内容在场。
     /// 本方法只改树：A `slot=None`（转宿主），B `slot=Some(slot)`；槽引用
     /// 不 decref/incref —— 这正是 swap 与“卸载再回灌”的本质区别。
-    pub fn swap_bind(&mut self, out: ChainHash, incoming: ChainHash, slot: u32) -> StoreResult<()> {
+    pub(crate) fn swap_bind(&mut self, out: ChainHash, incoming: ChainHash, slot: u32) -> StoreResult<()> {
         let out_slot = self
             .tree
             .get(out)
@@ -1103,12 +1104,12 @@ impl KvStore {
     }
 
     /// 无设备绑定的树条目（Host/Disk 候选；宿主对账用）。
-    pub fn unbound_keys(&self) -> Vec<ChainHash> {
+    pub(crate) fn unbound_keys(&self) -> Vec<ChainHash> {
         self.tree.unbound_keys()
     }
 
     /// 丢弃一条缓存条目(host 副本已由上层处理;返回是否真的移除)。
-    pub fn drop_entry(&mut self, chain: ChainHash) -> StoreResult<Option<Option<u32>>> {
+    pub(crate) fn drop_entry(&mut self, chain: ChainHash) -> StoreResult<Option<Option<u32>>> {
         self.note_disk_orphan(chain);
         let removed = self.tree.remove(chain);
         if removed.is_some() {
@@ -1161,7 +1162,7 @@ impl KvStore {
     /// - `evictable_leaf_bytes` = 设备叶且 `refs == 1`；
     /// - `executable_bytes` = `min(collapsible_span, droppable_tail_span)`
     ///   按叶求和（叶→分叉点互不重叠，不会把共享前缀算两次）。
-    pub fn tree_account(&self) -> TreeAccount {
+    pub(crate) fn tree_account(&self) -> TreeAccount {
         let nodes = self.tree.len();
         let shared_nodes = self.tree.shared_node_count();
         let mut a = TreeAccount {

@@ -113,8 +113,8 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         let n_blocks = ctx_tokens / page;
         let bt: Vec<u32> = self
             .store
-            .session_opt(sid)
-            .map(|s| s.block_table.clone())
+            .session_block_table(sid)
+            .map(|t| t.to_vec())
             .unwrap_or_default();
         if bt.len() < n_blocks {
             return Err(ModelError::Msg(format!(
@@ -280,28 +280,16 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         // 快路 = `CosineMax` / `CosineMean`(KVMem 产品口径):两层线性折叠
         // (窗 Σ_m + GQA 头 Σ_h)后逐 (层, KV 头) 算余弦,便宜 50×~24×。
         let t_sc = std::time::Instant::now();
+        let score_mode = self.boot.cfg.knobs.score_mode;
         let scores = if recall_now {
-            // **scorer 单源**(`[kvmem].score_mode`)—— 参照实现默认 `page-softmax`
-            // (= 我们的 `SoftmaxMean`;不可折叠 ⇒ host 侧 72k 下不可用,需 GPU 化)。
-            let mode = match self.boot.cfg.knobs.score_mode {
-                owl_shared::config::ScoreModeCfg::CosineMax => owl_store::ScoreMode::CosineMax,
-                owl_shared::config::ScoreModeCfg::CosineMean => owl_store::ScoreMode::CosineMean,
-                owl_shared::config::ScoreModeCfg::SoftmaxMean => owl_store::ScoreMode::SoftmaxMean,
-                owl_shared::config::ScoreModeCfg::LogitMean => owl_store::ScoreMode::LogitMean,
-            };
             // **softmax 口径走设备三段核**（2026-10-28）:host 逐 token 软最大
             // 在 72k/2240 块 ≈ 4.4 s/边界；设备同口径 ≈ 11 ms（同逐位门:
-            // `page_softmax_parity` 误差 3.6e-6）。其它口径仍走 host 折叠热路。
-            if matches!(mode, owl_store::ScoreMode::SoftmaxMean) {
+            // `page_softmax_parity` 误差 3.6e-6）。其它口径走 store 的打分配置口。
+            if matches!(score_mode, owl_shared::config::ScoreModeCfg::SoftmaxMean) {
                 // 索引借 `self.store`、设备面借 `self.device.dev` —— **不同字段** ⇒ 直接分借。
                 Self::kvscore_softmax_gpu(&mut self.device.dev, index, &face, &cands, &gqa).await?
             } else {
-                index.score_blocks(
-                    &face,
-                    &cands,
-                    &gqa,
-                    owl_store::ScoreTuning { scale: 0.0, mode },
-                )?
+                index.score_config(&face, &cands, &gqa, score_mode)?
             }
         } else {
             Vec::new()
@@ -347,9 +335,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             );
         }
         // **P1-3**:分层抽样与 sink/recent 同级先占预算(0 = 关,逐位回退)。
-        let budget = owl_store::SelectBudget::new(budget_blocks.min(n_blocks), sink, recent)
-            .with_stratified(self.boot.cfg.knobs.select_stratified)
-            .with_graph_alpha(self.boot.cfg.knobs.select_graph_alpha);
+        let select_mode = self.boot.cfg.knobs.prefill_select;
         let set = if recall_now {
             // **选块口径**(`[kvmem].prefill_select`;2026-10-28):
             //
@@ -360,47 +346,35 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             // 为何有这俩:参照实现 `repos/ninfer-kvmem-actkv` 的 **prefill** 走的就是
             // recency(`pick_prefill_ungrouped`),top-k 只用于 decode 重选。
             // 两边都是方案 A(原位置、不改 K),所以这是**纯窗口形状**的对照。
-            let s = match self.boot.cfg.knobs.prefill_select {
+            match select_mode {
                 owl_shared::config::PrefillSelectMode::Recency => {
                     owl_shared::counter_inc!("select.prefill_select.recency");
-                    budget.select_recency(&cands)
                 }
                 owl_shared::config::PrefillSelectMode::Topk => {
                     owl_shared::counter_inc!("select.prefill_select.topk");
-                    budget.select(&scored, &cands)
                 }
-            };
+            }
+            let s = owl_store::MeanKIndex::select_config(
+                &scores,
+                &cands,
+                budget_blocks.min(n_blocks),
+                sink,
+                recent,
+                self.boot.cfg.knobs.select_stratified,
+                self.boot.cfg.knobs.select_graph_alpha,
+                select_mode,
+            );
             // 冻结名单(供廉价边界复用)+ 记账
             self.telemetry.sel.set_keep(s.blocks.clone());
             s
         } else {
             // **廉价档:冻结上次完整召回的选择 + sink + 新尾部**(不打分)
-            let head = self.boot.cfg.knobs.select_sink;
-            let tail = self.boot.cfg.knobs.select_recent.max(1);
-            let mut keep: Vec<owl_store::ChainHash> =
-                Vec::with_capacity(self.telemetry.sel.keep().len() + tail + head);
-            for c in cands.iter().take(head.min(cands.len())) {
-                if !keep.contains(c) {
-                    keep.push(*c);
-                }
-            }
-            for c in cands.iter().skip(cands.len().saturating_sub(tail)) {
-                if !keep.contains(c) {
-                    keep.push(*c);
-                }
-            }
-            for c in self.telemetry.sel.keep() {
-                if !keep.contains(c) {
-                    keep.push(*c);
-                }
-            }
-            let all = n_blocks;
-            keep.sort_by_key(|c| cands.iter().position(|x| x == c).unwrap_or(usize::MAX));
-            owl_store::BlockSet {
-                dropped: all.saturating_sub(keep.len()),
-                reserved: (head + tail).min(keep.len()),
-                blocks: keep,
-            }
+            owl_store::MeanKIndex::frozen_selection(
+                &cands,
+                self.telemetry.sel.keep(),
+                self.boot.cfg.knobs.select_sink,
+                self.boot.cfg.knobs.select_recent.max(1),
+            )
         };
         let select_ms = t_sel.elapsed().as_secs_f64() * 1000.0;
         self.telemetry.sel.note_select(select_ms);
@@ -429,17 +403,14 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         // 「重诊断采样」注释里已经写下的意图)。
         let (paper_coverage, paper_ms) = if analyze_now {
             let t_paper = std::time::Instant::now();
-            let paper_scores =
-                index.score_blocks(&face, &cands, &gqa, owl_store::ScoreTuning::default())?;
-            let paper_set = {
-                let ps: Vec<(owl_store::ChainHash, f32)> = cands
-                    .iter()
-                    .copied()
-                    .zip(paper_scores.iter().copied())
-                    .collect();
-                owl_store::SelectBudget::new(budget_blocks.min(n_blocks), sink, recent)
-                    .select(&ps, &cands)
-            };
+            let (_paper_scores, paper_set) = index.paper_selection(
+                &face,
+                &cands,
+                &gqa,
+                budget_blocks.min(n_blocks),
+                sink,
+                recent,
+            )?;
             let paper_picked: Vec<usize> = paper_set
                 .blocks
                 .iter()
@@ -495,8 +466,8 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         // 用**调和后**的会话表(回灌已把新槽写回;先装配再回灌 = 页表带占位符 ⇒ 非法地址)
         let bt_after: Vec<u32> = self
             .store
-            .session_opt(sid)
-            .map(|s| s.block_table.clone())
+            .session_block_table(sid)
+            .map(|t| t.to_vec())
             .unwrap_or_default();
         let t_view = std::time::Instant::now();
         let mut view_pages: Vec<u32> = set

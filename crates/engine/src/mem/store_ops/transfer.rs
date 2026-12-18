@@ -11,7 +11,7 @@ impl<D: DeviceClient> Engine<D> {
     /// 是 D2H + 宿主拷贝 + 首次 pinned 分配,实测 1.1 s/次 —— 让它与计算**并行**
     /// 才是收益来源(而不是把等待搬到别处)。
     ///
-    /// 失败 = 整条失败(与同步路径同语义):`abort_offload` 回滚块票 + 会话表
+    /// 失败 = 整条失败(与同步路径同语义):`finish_offload(None)` 回滚块票 + 会话表
     /// 恢复成原槽 —— **不许留下"表说在宿主、实际在设备"的半态**。
     pub(crate) async fn drain_pending_out(&mut self) -> Result<()> {
         let Some(p) = self.pending_out.take() else {
@@ -35,7 +35,7 @@ impl<D: DeviceClient> Engine<D> {
                 Err(e) => {
                     let pairs: Vec<(owl_store::ChainHash, u32)> =
                         p.blocks.iter().map(|(_, h, s)| (*h, *s)).collect();
-                    if let Err(ae) = self.store.abort_offload(&pairs) {
+                    if let Err(ae) = self.store.finish_offload(&pairs, None) {
                         owl_shared::log_error!("store-rollback", "回滚再失败(原错误仍上抛):{ae}");
                     }
                     let patches: Vec<(usize, u32)> =
@@ -57,7 +57,7 @@ impl<D: DeviceClient> Engine<D> {
         let Some(t) = table else { return Ok(()) };
         let pairs: Vec<(owl_store::ChainHash, u32)> =
             p.blocks.iter().map(|(_, h, s)| (*h, *s)).collect();
-        let n = self.store.commit_offload(&pairs, t)?;
+        let n = self.store.finish_offload(&pairs, Some(t))?;
         owl_shared::metrics::with_metrics_store(|m| {
             m.counter_add("select.rec.out_committed", n as u64, file!(), line!());
         });

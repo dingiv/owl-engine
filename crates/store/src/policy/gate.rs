@@ -31,6 +31,7 @@ struct AdmissionGate {
     once: BTreeSet<u64>,
 }
 
+#[allow(dead_code)] // 低层/测试内部 API：公开面收窄后仅内部或诊断路径使用
 impl AdmissionGate {
     const BACKOFF_MS: u64 = 200;
 
@@ -139,6 +140,7 @@ impl AdmissionStore {
     }
 
     /// 已放行 turn 数（诊断/测试）。
+#[allow(dead_code)] // 低层/测试内部 API：公开面收窄后仅内部或诊断路径使用
     pub fn admission_in_flight(&self) -> usize {
         self.gate.in_flight()
     }
@@ -190,6 +192,7 @@ impl AdmissionStore {
     }
 
     /// 归还一张票。
+    #[allow(dead_code)]
     pub fn release_grant(&mut self, id: ReservationId) -> StoreResult<Grant> {
         self.reservations.release(id)
     }

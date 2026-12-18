@@ -94,14 +94,16 @@ impl<D: DeviceClient> Engine<D> {
         let image_token = vlm.cfg().image_token;
         let mrope = &vlm.cfg().mrope;
         if let Some(sid) = session {
-            if let Some(s) = self.store.session_opt(sid) {
-                if !s.positions.is_empty() && s.positions.len() == s.tokens.len() {
+            if let (Ok(s_tokens), Ok(s_positions)) = (
+                self.store.session_tokens(sid),
+                self.store.session_positions(sid),
+            ) {
+                if !s_positions.is_empty() && s_positions.len() == s_tokens.len() {
                     // **只有与新 prompt 有传承关系时才沿用旧位置账**：
                     // 纯换分支（公共前缀为 0）若仍从旧 `max_pos+1` 起算，
                     // 会把上一条链的位置洞带进一条毫不相干的新链。删除计划
                     // 例外：它本身就是按旧序列的幸存段构造的，必须沿用旧位。
-                    let common = s
-                        .tokens
+                    let common = s_tokens
                         .iter()
                         .zip(prompt_ids.iter())
                         .take_while(|(a, b)| a == b)
@@ -115,8 +117,8 @@ impl<D: DeviceClient> Engine<D> {
                         let (pos, _max, gap) = match deletion {
                             Some(plan) if plan.ranges.len() > 1 => {
                                 crate::vision::positions_after_deletes(
-                                    &s.tokens,
-                                    &s.positions,
+                                    &s_tokens,
+                                    &s_positions,
                                     prompt_ids,
                                     spans,
                                     plan,
@@ -125,8 +127,8 @@ impl<D: DeviceClient> Engine<D> {
                                 )
                             }
                             Some(plan) => crate::vision::positions_after_splice(
-                                &s.tokens,
-                                &s.positions,
+                                &s_tokens,
+                                &s_positions,
                                 prompt_ids,
                                 spans,
                                 plan.first(),
@@ -134,8 +136,8 @@ impl<D: DeviceClient> Engine<D> {
                                 mrope,
                             ),
                             None => crate::vision::positions_after_splice(
-                                &s.tokens,
-                                &s.positions,
+                                &s_tokens,
+                                &s_positions,
                                 prompt_ids,
                                 spans,
                                 None,
@@ -149,11 +151,11 @@ impl<D: DeviceClient> Engine<D> {
                         owl_shared::log_debug!(
                             "img-evict",
                             "位置账:session={sid:#x} old={} new={} deletion={} gap={} max_pos={}",
-                            s.tokens.len(),
+                            s_tokens.len(),
                             prompt_ids.len(),
                             deletion.is_some(),
                             gap,
-                            s.max_pos
+                            self.store.session_max_pos(sid).unwrap_or(0)
                         );
                         return Ok((pos, gap));
                     }
@@ -346,10 +348,14 @@ impl<D: DeviceClient> Engine<D> {
         let mut inherited: Vec<(usize, usize)> = Vec::new();
         if page > 0 {
             if let Some(sid) = session {
-                if let Some(s) = self.store.session_opt(sid) {
-                    if !s.tokens.is_empty() && !s.img_spans.is_empty() {
+                if let (Ok(s_tokens), Ok(s_img_spans), Ok(s_pads)) = (
+                    self.store.session_tokens(sid),
+                    self.store.session_img_spans(sid),
+                    self.store.session_pads(sid),
+                ) {
+                    if !s_tokens.is_empty() && !s_img_spans.is_empty() {
                         let old_text =
-                            crate::vision::unpad(&s.tokens, &s.pads).map_err(ModelError::Msg)?;
+                            crate::vision::unpad(&s_tokens, &s_pads).map_err(ModelError::Msg)?;
                         // **模板 trim 边界复原**（2026-11-15）：Qwen 快照模板对
                         // user content 做 `|trim`，删图后“图片前最后一段文本”的
                         // `\n` 会被剪掉（服务端补的边界 token 只在内部 part 幸存）。
@@ -358,7 +364,7 @@ impl<D: DeviceClient> Engine<D> {
                         let restored = crate::vision::restore_trimmed_prefix(
                             &old_text,
                             &mut input,
-                            &s.img_spans,
+                            &s_img_spans,
                             |t| self.token_is_visible_whitespace(t),
                         );
                         if let Some(k) = restored {
@@ -371,16 +377,16 @@ impl<D: DeviceClient> Engine<D> {
                         }
                         // 旧账 tag=0（升级前拍的 spans）没有内容指纹，退回
                         // 只能整游程识别的旧口；新账一律走带指纹的精确口。
-                        let tags_ready = s.img_spans.iter().all(|sp| sp.img_tag != 0);
+                        let tags_ready = s_img_spans.iter().all(|sp| sp.img_tag != 0);
                         let mut detect = if tags_ready {
                             crate::vision::detect_text_delete_tagged(
                                 &old_text,
                                 &input,
-                                &s.img_spans,
+                                &s_img_spans,
                                 &new_tags,
                             )
                         } else {
-                            crate::vision::detect_text_delete(&old_text, &input, &s.img_spans)
+                            crate::vision::detect_text_delete(&old_text, &input, &s_img_spans)
                         };
                         // **删点前少一个空白**（模板 |trim 在“删图后消息仍有图”
                         // 的轮次会吃掉图前换行）：只从旧前缀回填空白，直到删除
@@ -409,14 +415,14 @@ impl<D: DeviceClient> Engine<D> {
                                         crate::vision::detect_text_delete_tagged(
                                             &old_text,
                                             &cand,
-                                            &s.img_spans,
+                                            &s_img_spans,
                                             &new_tags,
                                         )
                                     } else {
                                         crate::vision::detect_text_delete(
                                             &old_text,
                                             &cand,
-                                            &s.img_spans,
+                                            &s_img_spans,
                                         )
                                     };
                                     if let Some(hit) = hit {
@@ -440,7 +446,7 @@ impl<D: DeviceClient> Engine<D> {
                                 crate::vision::detect_all_images_deleted_tagged(
                                     &old_text,
                                     &input,
-                                    &s.img_spans,
+                                    &s_img_spans,
                                     &new_tags,
                                 )
                                 .or_else(|| {
@@ -449,7 +455,7 @@ impl<D: DeviceClient> Engine<D> {
                                     crate::vision::detect_sliding_images_deleted_tagged(
                                         &old_text,
                                         &input,
-                                        &s.img_spans,
+                                        &s_img_spans,
                                         &new_tags,
                                     )
                                 })
@@ -464,7 +470,7 @@ impl<D: DeviceClient> Engine<D> {
                                 crate::vision::detect_sliding_images_deleted(
                                     &old_text,
                                     &input,
-                                    &s.img_spans,
+                                    &s_img_spans,
                                 )
                             })
                         } else {
@@ -475,7 +481,7 @@ impl<D: DeviceClient> Engine<D> {
                             "detect: session={sid:#x} old={} raw={} spans={:?} ⇒ {}",
                             old_text.len(),
                             input.len(),
-                            s.img_spans
+                            s_img_spans
                                 .iter()
                                 .map(|x| (x.start, x.end, x.text_start, x.text_end, x.evict))
                                 .collect::<Vec<_>>(),
@@ -515,7 +521,7 @@ impl<D: DeviceClient> Engine<D> {
                                         .collect::<Vec<_>>()
                                 );
                             }
-                            for sp in s.img_spans.iter().filter(|x| x.evict) {
+                            for sp in s_img_spans.iter().filter(|x| x.evict) {
                                 let ta = sp.text_start;
                                 let tb = sp.text_end;
                                 let pre = ta <= old_text.len()
@@ -567,16 +573,15 @@ impl<D: DeviceClient> Engine<D> {
                                 .zip(&input)
                                 .take_while(|(a, b)| a == b)
                                 .count();
-                            let cuts_image = s
-                                .img_spans
+                            let cuts_image = s_img_spans
                                 .iter()
                                 .any(|sp| sp.text_start < common && common < sp.text_end);
                             if common > 0 && input.len() > common && !cuts_image {
                                 let p = crate::vision::padded_prefix_for_raw(
-                                    &s.tokens, &s.pads, common,
+                                    &s_tokens, &s_pads, common,
                                 )
                                 .map_err(ModelError::Msg)?;
-                                let mut merged = s.tokens[..p].to_vec();
+                                let mut merged = s_tokens[..p].to_vec();
                                 merged.extend_from_slice(&input[common..]);
                                 // 拼接后图像游程数必须与当前请求的 marks 对齐;
                                 // 不齐 = 切点切进了图像/账不平 ⇒ 放弃复用,走裸文本重算,
@@ -593,11 +598,11 @@ impl<D: DeviceClient> Engine<D> {
                                 if runs == marks.len() {
                                     input = merged;
                                     inherited =
-                                        s.pads.iter().copied().filter(|(_, hi)| *hi <= p).collect();
+                                        s_pads.iter().copied().filter(|(_, hi)| *hi <= p).collect();
                                     owl_shared::log_debug!(
                                         "img-evict",
                                         "沿用 padded 前缀:session={sid:#x} common={common} padded_cut={p} old={} new={} pads={}",
-                                        s.tokens.len(),
+                                        s_tokens.len(),
                                         input.len(),
                                         inherited.len()
                                     );
@@ -605,8 +610,8 @@ impl<D: DeviceClient> Engine<D> {
                             }
                         }
                         if let Some(hit) = detect {
-                            let imgs = s.img_spans.len();
-                            let marked = s.img_spans.iter().filter(|x| x.evict).count();
+                            let imgs = s_img_spans.len();
+                            let marked = s_img_spans.iter().filter(|x| x.evict).count();
                             owl_shared::log_info!(
                                 "img-evict",
                                 "删除识别: session={sid:#x} old={} raw={} images={imgs}(marked={marked}) \
@@ -621,11 +626,10 @@ impl<D: DeviceClient> Engine<D> {
                                 (hit.b - hit.a).checked_div(page).unwrap_or(0)
                             );
                             let rebuilt =
-                                crate::vision::rebuild_after_delete(&s.tokens, &input, &hit)
+                                crate::vision::rebuild_after_delete(&s_tokens, &input, &hit)
                                     .map_err(ModelError::Msg)?;
                             // 只继承**删点之前**的 pad 块(删点之后由本轮的 pad 律重算)
-                            inherited = s
-                                .pads
+                            inherited = s_pads
                                 .iter()
                                 .copied()
                                 .filter(|(_, hi)| *hi <= hit.a)
@@ -643,7 +647,7 @@ impl<D: DeviceClient> Engine<D> {
                                     Some(crate::vision::DeletionPlan { ranges: vec![hit] });
                             }
                         } else if let Some(plan) = multi {
-                            let marked = s.img_spans.iter().filter(|x| x.evict).count();
+                            let marked = s_img_spans.iter().filter(|x| x.evict).count();
                             let all_page_aligned = plan
                                 .ranges
                                 .iter()
@@ -658,17 +662,17 @@ impl<D: DeviceClient> Engine<D> {
                                 // 前/段间的 orphan pad）；客户端 raw 是 unpadded，
                                 // 只接到幸存文本的共同前缀之后。否则 pad 块会在
                                 // 删点处与客户端 raw 分叉，整段缓存只能到图片前。
-                                let mut survivors = Vec::with_capacity(s.tokens.len());
+                                let mut survivors = Vec::with_capacity(s_tokens.len());
                                 let mut cursor = 0usize;
                                 for r in &plan.ranges {
-                                    survivors.extend_from_slice(&s.tokens[cursor..r.a]);
+                                    survivors.extend_from_slice(&s_tokens[cursor..r.a]);
                                     cursor = r.b;
                                 }
-                                survivors.extend_from_slice(&s.tokens[cursor..]);
+                                survivors.extend_from_slice(&s_tokens[cursor..]);
                                 // 旧 pad 里落在删除区间内的丢掉；区间外的 orphan pad
                                 // 按删页数左移，继续作为 inherited 搬进新序列。
                                 let mut surv_pads = Vec::new();
-                                for (lo, hi) in &s.pads {
+                                for (lo, hi) in s_pads {
                                     let mut shift = 0usize;
                                     let mut inside = false;
                                     for r in &plan.ranges {
@@ -720,7 +724,7 @@ impl<D: DeviceClient> Engine<D> {
                                         "多段删除识别: session={sid:#x} old={} raw={} images={}(marked={}) ⇒ 删 {} 段 / {} tok；保留旧 padded 前缀 {} tok + 新尾巴",
                                         old_text.len(),
                                         input.len(),
-                                        s.img_spans.len(),
+                                        s_img_spans.len(),
                                         marked,
                                         n_ranges,
                                         n_deleted,
@@ -738,8 +742,8 @@ impl<D: DeviceClient> Engine<D> {
                         owl_shared::log_debug!(
                             "img-evict",
                             "detect skipped: session={sid:#x} tokens={} spans={}",
-                            s.tokens.len(),
-                            s.img_spans.len()
+                            s_tokens.len(),
+                            s_img_spans.len()
                         );
                     }
                 } else {

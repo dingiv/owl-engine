@@ -5,7 +5,7 @@
 //! 这是手工门（`--ignored` 运行）：会真实分配约 4 GiB 宿主缓冲，**不进常规套件**。
 //! 不碰真实显存/磁盘；只验证 store 的级联判决。
 
-use owl_store::{
+use crate::{
     BlockClass, CachePolicy, ChainHash, DiskTier, HostBlock, KvBlockConfig, KvBlockStore, Need,
     NeedWhy, Room, Sink, StateStore,
 };
@@ -69,7 +69,7 @@ fn cascade_gpu_host_disk_drop_at_100k_tokens() {
     let v = l
         .plan_capacity(
             &state,
-            &owl_store::LruPolicy,
+            &crate::LruPolicy,
             Need::host(1, 0),
             &[],
             &[],
@@ -124,7 +124,7 @@ fn cascade_gpu_host_disk_drop_at_100k_tokens() {
     let v = l
         .plan_capacity(
             &state,
-            &owl_store::LruPolicy,
+            &crate::LruPolicy,
             Need::kv(1, NeedWhy::Grow),
             &[],
             &[],

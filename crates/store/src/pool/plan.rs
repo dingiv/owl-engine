@@ -273,12 +273,200 @@ pub struct MemoryPlan {
     pub policy: PlanPolicy,
 }
 
+/// **boot 显存计划输入事实**（engine 只报实测/配置数字；计划结构由 store 构造）。
+///
+/// 所有字段都是来自 boot 的显式事实：卡面、权重、池几何、各固定项字节。
+/// `MemoryPlan::from_boot` 是唯一装配入口；engine 不再拼装 `CardPlan` /
+/// `PoolPlan` / `TierPlan` / `PlanPolicy` / `MemComponent`。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemoryPlanBoot {
+    /// 卡标称 total（字节）。
+    pub card_total_bytes: usize,
+    /// boot 时驱动 free（字节）。
+    pub card_free_at_boot_bytes: usize,
+    /// 显式激活/瞬态预留（字节）。
+    pub reserve_bytes: usize,
+    /// 目标模型权重字节（per-card）。
+    pub weights_bytes: usize,
+    /// 草稿权重字节（per-card）。
+    pub draft_weights_bytes: usize,
+    /// 捕获后实测的图 slab 字节。
+    pub graph_slab_bytes: usize,
+    /// 开池时预留的图 slab（MiB；仅日志对照）。
+    pub planned_graph_slab_mb: u64,
+    /// host 池配置（MiB）。
+    pub ram_pool_size_mb: usize,
+    /// 磁盘池配置（MiB）。
+    pub disk_pool_size_mb: usize,
+    /// 主 KV 池页数。
+    pub pool_pages: usize,
+    /// 页宽（token/页）。
+    pub page_tokens: usize,
+    /// 单页 KV 字节。
+    pub block_bytes: usize,
+    /// 活跃 turn 硬天花板（GDN 行槽数）。
+    pub gdn_slots: usize,
+    /// 每活跃 turn 的 GDN 行字节。
+    pub gdn_row_bytes: usize,
+    /// GDN 快照池字节。
+    pub gdn_snapshot_bytes: usize,
+    /// spec 回滚快照缓冲字节。
+    pub spec_snapshot_bytes: usize,
+    /// query replay 回滚缓冲字节。
+    pub replay_snapshot_bytes: usize,
+    /// 草稿池字节。
+    pub draft_pool_bytes: usize,
+}
+
 impl MemoryPlan {
-    /// 编译(唯一入口)。
+    /// **boot 计划编译**（store 唯一装配入口）。
+    ///
+    /// 只接收 engine 报来的实测/配置事实；组件表、池几何、层级预算与策略
+    /// 全在这里构造并校验。
+    pub fn from_boot(boot: MemoryPlanBoot) -> StoreResult<Self> {
+        let tier_budget = crate::TierBudget::from_pool_sizes(
+            boot.ram_pool_size_mb,
+            boot.disk_pool_size_mb,
+        );
+        let page = boot.page_tokens.max(1);
+        let pool_bytes = boot.pool_pages.saturating_mul(boot.block_bytes);
+        let per_token_bytes = (boot.block_bytes / page).max(1);
+        let gdn_grid_bytes = boot.gdn_slots.saturating_mul(boot.gdn_row_bytes);
+        let mut fixed = vec![
+            MemComponent::new(
+                ComponentId::GdnGrid,
+                gdn_grid_bytes,
+                PlanSource::Measured,
+                Tier::Gpu,
+                Owner::System,
+            ),
+            MemComponent::new(
+                ComponentId::GdnSnapshots,
+                boot.gdn_snapshot_bytes,
+                PlanSource::Measured,
+                Tier::Gpu,
+                Owner::Cache,
+            ),
+            MemComponent::new(
+                ComponentId::SpecSnapshots,
+                boot.spec_snapshot_bytes,
+                PlanSource::Measured,
+                Tier::Gpu,
+                Owner::Cache,
+            ),
+            MemComponent::new(
+                ComponentId::ReplaySnapshots,
+                boot.replay_snapshot_bytes,
+                PlanSource::Measured,
+                Tier::Gpu,
+                Owner::Cache,
+            ),
+            MemComponent::new(
+                ComponentId::GraphSlab,
+                boot.graph_slab_bytes,
+                PlanSource::Measured,
+                Tier::Gpu,
+                Owner::System,
+            ),
+            MemComponent::new(
+                ComponentId::DraftPool,
+                boot.draft_pool_bytes,
+                PlanSource::Measured,
+                Tier::Gpu,
+                Owner::System,
+            ),
+        ];
+        owl_shared::log_info!(
+            "boot",
+            "MemoryPlan 图 slab: 实测 {:.1}MiB / 开池预留 {}MiB",
+            boot.graph_slab_bytes as f64 / 1048576.0,
+            boot.planned_graph_slab_mb,
+        );
+        fixed.insert(
+            0,
+            MemComponent::new(
+                ComponentId::Weights,
+                boot.weights_bytes,
+                PlanSource::Measured,
+                Tier::Gpu,
+                Owner::System,
+            ),
+        );
+        // 草稿权重是**目标权重之后**才装载的；常驻权重必须进 fixed，
+        // `to_budget_inputs` 会把它与 target 合成 `weights_bytes`。
+        if boot.draft_weights_bytes > 0 {
+            fixed.insert(
+                1,
+                MemComponent::new(
+                    ComponentId::DraftWeights,
+                    boot.draft_weights_bytes,
+                    PlanSource::Measured,
+                    Tier::Gpu,
+                    Owner::System,
+                ),
+            );
+            owl_shared::log_info!(
+                "boot",
+                "MemoryPlan 权重: target {:.1}MiB + draft {:.1}MiB",
+                boot.weights_bytes as f64 / 1048576.0,
+                boot.draft_weights_bytes as f64 / 1048576.0,
+            );
+        }
+        let plan = Self::new(
+            0,
+            CardPlan {
+                total_bytes: boot.card_total_bytes,
+                free_at_boot_bytes: boot.card_free_at_boot_bytes,
+                reserve_bytes: boot.reserve_bytes,
+            },
+            fixed,
+            PoolPlan {
+                pages: boot.pool_pages,
+                page_tokens: boot.page_tokens,
+                tokens: boot.pool_pages.saturating_mul(boot.page_tokens),
+                per_token_bytes,
+                block_bytes: boot.block_bytes,
+                bytes: pool_bytes,
+                gdn_slots: boot.gdn_slots,
+                gdn_row_bytes: boot.gdn_row_bytes,
+            },
+            TierPlan {
+                host_bytes: tier_budget.host_bytes,
+                disk_bytes: tier_budget.disk_bytes,
+            },
+            PlanPolicy {
+                fixed_pool: pool_bytes > 0,
+            },
+        )?;
+        let check = plan.check_card();
+        if !plan.duplicate_components().is_empty() {
+            owl_shared::log_warn!(
+                "boot",
+                "MemoryPlan 固定项重复: {:?}(报告面会重复计数)",
+                plan.duplicate_components()
+            );
+        }
+        if !check.fits() {
+            owl_shared::log_warn!(
+                "boot",
+                "MemoryPlan 超卡面: fixed+pool+reserve={:.1}MiB / free {:.1}MiB / total {:.1}MiB \
+                 (超 free {:.1}MiB, 超 total {:.1}MiB)",
+                check.total_bytes as f64 / 1048576.0,
+                check.card_free_bytes as f64 / 1048576.0,
+                check.card_total_bytes as f64 / 1048576.0,
+                check.over_free_bytes as f64 / 1048576.0,
+                check.over_total_bytes as f64 / 1048576.0,
+            );
+        }
+        owl_shared::log_info!("boot", "MemoryPlan: {}", plan.summary());
+        Ok(plan)
+    }
+
+    /// 编译(内部结构入口；外部走 [`Self::from_boot`])。
     ///
     /// 只做结构校验:池几何不能为 0;固定项/池/预留的加法不能溢出。
     /// 卡面是否装得下由 [`Self::check_card`] 单独回答(便于 boot 先打印再决策)。
-    pub fn new(
+    pub(crate) fn new(
         epoch: u64,
         card: CardPlan,
         fixed: Vec<MemComponent>,

@@ -8,7 +8,7 @@
 
 use owl_cpu::CpuFace;
 use owl_iface::contract::{DeviceClient, Dtype, HeapRegion, PinnedRegion, SwapDir};
-use owl_store::{
+use crate::{
     AdmissionPolicy, BlockClass, BudgetInputs, ChainHash, KvBlockConfig, PieceSpec, PoolLayout,
     QueuePolicy, SnapDurability, SnapKey, SnapRole, StoreCore, StoreError, Tier,
 };
@@ -50,12 +50,12 @@ fn core(host_bytes: usize) -> StoreCore {
         slots: 8,
         block_tokens: 32,
         block_bytes: 1 << 20,
-        cache: owl_store::CachePolicy::Cap(8),
+        cache: crate::CachePolicy::Cap(8),
         host_bytes: 0, // KV 块账房关宿主:host 总量全给状态快照域(本测只看状态快照域)
         class: BlockClass::KvPage,
         label: "snap-test",
     };
-    let cell = (owl_store::TierBudget {
+    let cell = (crate::TierBudget {
         host_bytes: inputs.host_bytes,
         disk_bytes: inputs.disk_bytes,
     })
@@ -132,7 +132,7 @@ async fn snapshot_offload_and_reload_is_byte_identical() {
         .swap(SwapDir::Out, &pieces[0], Box::new(table))
         .await
         .expect("swap(Out)");
-    let table = owl_store::SlotTable::reclaim(conn).expect("回执取台");
+    let table = crate::SlotTable::reclaim(conn).expect("回执取台");
     r.commit_snap_offload(k, table).expect("下沉记账");
     assert_eq!(r.snapshot.state.locate(k), Some(Tier::Host), "层应下沉");
     assert_eq!(r.snapshot.host.used_bytes(), SNAP_BYTES, "宿主层应真有驻留");
@@ -145,7 +145,7 @@ async fn snapshot_offload_and_reload_is_byte_identical() {
         .swap(SwapDir::In, &pieces[0], Box::new(table))
         .await
         .expect("swap(In)");
-    let table = owl_store::SlotTable::reclaim(conn).expect("回执取台");
+    let table = crate::SlotTable::reclaim(conn).expect("回执取台");
     r.commit_snap_onload(k, table).expect("回灌记账");
     assert_eq!(r.snapshot.state.locate(k), Some(Tier::Gpu), "层应回设备");
     assert_eq!(r.snapshot.host.used_bytes(), 0, "宿主层应清空");
@@ -168,7 +168,7 @@ async fn snapshot_offload_and_reload_is_byte_identical() {
         .swap(SwapDir::Out, &p1[0], Box::new(t1))
         .await
         .expect("swap");
-    r.commit_snap_offload(k2, owl_store::SlotTable::reclaim(c1).expect("台"))
+    r.commit_snap_offload(k2, crate::SlotTable::reclaim(c1).expect("台"))
         .expect("落账");
     assert_eq!(
         r.snapshot.host.free_slots().expect("宿主空闲"),
@@ -188,7 +188,7 @@ async fn snapshot_offload_and_reload_is_byte_identical() {
         .swap(SwapDir::Out, &p3[0], Box::new(t3))
         .await
         .expect("swap");
-    r.commit_snap_offload(k3, owl_store::SlotTable::reclaim(c3).expect("台"))
+    r.commit_snap_offload(k3, crate::SlotTable::reclaim(c3).expect("台"))
         .expect("落账");
     assert_eq!(
         r.snapshot.state.locate(k2),
@@ -308,7 +308,7 @@ async fn recapture_drops_stale_host_copy() {
         SnapDurability::Durable,
         7,
         4,
-        owl_store::SnapRole::History,
+        crate::SnapRole::History,
     )
     .expect("首拍");
     // 沉到宿主(此刻宿主真有内容)
@@ -318,7 +318,7 @@ async fn recapture_drops_stale_host_copy() {
         .swap(SwapDir::Out, &pieces[0], Box::new(table))
         .await
         .expect("swap");
-    r.commit_snap_offload(k, owl_store::SlotTable::reclaim(conn).expect("台"))
+    r.commit_snap_offload(k, crate::SlotTable::reclaim(conn).expect("台"))
         .expect("落账");
     assert_eq!(r.snapshot.state.locate(k), Some(Tier::Host));
     assert_eq!(r.snapshot.host.used_bytes(), SNAP_BYTES);
@@ -331,7 +331,7 @@ async fn recapture_drops_stale_host_copy() {
             SnapDurability::Durable,
             7,
             4,
-            owl_store::SnapRole::History,
+            crate::SnapRole::History,
         )
         .expect("重拍");
     assert_eq!(ghosts, 1, "应丢掉一份旧副本");
@@ -350,7 +350,7 @@ async fn recapture_drops_stale_host_copy() {
         .swap(SwapDir::Out, &pieces[0], Box::new(table))
         .await
         .expect("swap");
-    r.commit_snap_offload(k, owl_store::SlotTable::reclaim(conn).expect("台"))
+    r.commit_snap_offload(k, crate::SlotTable::reclaim(conn).expect("台"))
         .expect("再沉落账(不得撞不变量)");
     assert_eq!(r.snapshot.state.locate(k), Some(Tier::Host));
 }
@@ -401,7 +401,7 @@ async fn host_eviction_respects_snap_role_before_lru() {
             .swap(SwapDir::Out, &pieces[0], Box::new(table))
             .await
             .expect("swap(Out)");
-        r.commit_snap_offload(k, owl_store::SlotTable::reclaim(conn).expect("台"))
+        r.commit_snap_offload(k, crate::SlotTable::reclaim(conn).expect("台"))
             .expect("下沉落账");
     }
     assert_eq!(

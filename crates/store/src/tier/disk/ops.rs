@@ -4,6 +4,7 @@
 
 use crate::pool::*;
 
+#[allow(dead_code)]
 impl StoreCore {
     /// **宿主树账对账**：无设备绑定的条目必须真有 Host 或 Disk 内容。
     ///
@@ -525,7 +526,7 @@ impl StoreCore {
     ///
     /// 盘上的内容是全局共享缓存，但调度仍需回答"这块盘是谁的历史" ——
     /// KV 归属来自内容树（`session_of`），快照归属来自 `StateStore`。
-    pub fn disk_session_usage(&self) -> Vec<DiskSessionUsage> {
+    pub(crate) fn disk_session_usage(&self) -> Vec<DiskSessionUsage> {
         use std::collections::BTreeMap;
         let mut by_session: BTreeMap<u64, DiskSessionUsage> = BTreeMap::new();
         if let Some(d) = self.disk.kv.as_ref() {

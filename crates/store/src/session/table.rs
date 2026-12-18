@@ -135,16 +135,6 @@ impl SessionTable {
             .and_then(|s| s.msg_snap_keys.iter().rev().find_map(|k| *k))
     }
 
-    /// 指定会话的最后一个持久快照 `(token offset, key)`。
-    pub fn persistent_snap_at(&self, id: u64) -> Option<(usize, crate::SnapKey)> {
-        self.sessions.get(&id)?.persistent_snap_at()
-    }
-
-    /// 指定会话的最后一个**可复用**快照 `(token offset, key)`（过期锚点用）。
-    pub fn latest_reusable_snap_at(&self, id: u64) -> Option<(usize, crate::SnapKey)> {
-        self.sessions.get(&id)?.latest_reusable_snap_at()
-    }
-
     /// 同上(可变)。
     pub fn session_mut(&mut self, id: u64) -> Result<&mut AgentSession> {
         self.sessions
@@ -373,6 +363,7 @@ impl SessionTable {
 
     /// E5:LRU 逐出候选(最老触达;调用方保证无活跃 turn ——
     /// actor 纪律:submit 与 pump 不相交)。None = 表空
+    #[cfg(test)]
     pub fn lru_victim(&self) -> Option<u64> {
         self.sessions
             .values()
@@ -391,19 +382,8 @@ impl SessionTable {
         self.sessions.is_empty()
     }
 
-    /// **LRU 淘汰候选（排除忙碌会话）**：`busy` 至少包含活跃/排队 turn 的
-    /// 会话 id；空闲会话才可被淘汰（设备表在 turn 收口已归还，淘汰只丢
-    /// host token 历史 ⇒ 下轮全量重算，正确性不变）。
-    pub fn lru_victim_excluding(&self, busy: &std::collections::HashSet<u64>) -> Option<u64> {
-        self.sessions
-            .values()
-            .filter(|s| !busy.contains(&s.id))
-            .min_by_key(|s| s.last_use)
-            .map(|s| s.id)
-    }
-
-    /// 按 id 查会话账(不存在 = `None`；带错误的入口是
-    /// [`Self::session`]/[`Self::session_mut`])。
+    /// 按 id 查会话账（不存在 = `None`；带错误的入口是
+    /// [`Self::session`]/[`Self::session_mut`]）。
     pub fn get(&self, id: u64) -> Option<&AgentSession> {
         self.sessions.get(&id)
     }

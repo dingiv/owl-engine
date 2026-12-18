@@ -18,6 +18,7 @@
 ///
 /// 设计卷 §3.6.2 定案:**32 token**(KVMem 缺省 32-token 块;且天然等于本引擎
 /// XQA 的 `tokensPerPage = 32` ⇒ 逻辑块与物理页一一对齐,**不改任何 attention 契约**)。
+#[allow(dead_code)]
 pub const TOKENS_PER_BLOCK: usize = 32;
 
 /// 链内容哈希(**块的身份**) —— 逐块父链式哈希(parent → block tokens),
@@ -63,13 +64,16 @@ impl SnapKey {
 /// 两个账域各认它的一个投影:`KvStore` 认 [`Self::chain`](块链能不能命中);
 /// `StateStore` 认 [`Self::snap_key`](这块边界上有没有状态快照)。
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[allow(dead_code)]
 pub struct PrefixId {
     /// 链尾块的内容身份(= 整条前缀的身份)。
     pub chain: ChainHash,
 }
 
+#[allow(dead_code)]
 impl PrefixId {
     /// 构造(参数 = 链尾块的内容身份)。
+    #[allow(dead_code)]
     pub fn new(chain: ChainHash) -> Self {
         Self { chain }
     }
@@ -80,6 +84,7 @@ impl PrefixId {
     }
 
     /// 覆盖 `tokens` 个 token 所需的逻辑块数(向上取整)。
+    #[allow(dead_code)]
     pub fn blocks_for(tokens: usize) -> usize {
         tokens.div_ceil(TOKENS_PER_BLOCK)
     }

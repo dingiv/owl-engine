@@ -199,7 +199,7 @@ impl<K: DiskKey> DiskTier<K> {
     }
 
     /// **共享档构造**：`budget_bytes` = 两个账域总池；本层不再单独切分。
-    pub fn new_shared(
+    pub(crate) fn new_shared(
         root: impl Into<PathBuf>,
         block_bytes: usize,
         shared: SharedTierBudgetRef,
@@ -240,12 +240,12 @@ impl<K: DiskKey> DiskTier<K> {
     }
 
     /// 共享预算句柄（`None` = 本层独占）。
-    pub fn shared_budget(&self) -> Option<&SharedTierBudgetRef> {
+    pub(crate) fn shared_budget(&self) -> Option<&SharedTierBudgetRef> {
         self.shared.as_ref()
     }
 
     /// 是否关层。
-    pub fn is_disabled(&self) -> bool {
+    pub(crate) fn is_disabled(&self) -> bool {
         self.budget_bytes == 0
     }
 
@@ -255,7 +255,7 @@ impl<K: DiskKey> DiskTier<K> {
     }
 
     /// 驻留条数。
-    pub fn resident_count(&self) -> usize {
+    pub(crate) fn resident_count(&self) -> usize {
         self.resident.len()
     }
 
@@ -280,7 +280,7 @@ impl<K: DiskKey> DiskTier<K> {
     }
 
     /// 一条现在在哪(不在账 = `None`)。
-    pub fn path_of(&self, key: K) -> Option<&Path> {
+    pub(crate) fn path_of(&self, key: K) -> Option<&Path> {
         self.resident.get(&key).map(|e| e.path.as_path())
     }
 
@@ -290,7 +290,7 @@ impl<K: DiskKey> DiskTier<K> {
     }
 
     /// 驻留键(诊断/报告)。
-    pub fn resident_keys(&self) -> Vec<K> {
+    pub(crate) fn resident_keys(&self) -> Vec<K> {
         self.resident.keys().copied().collect()
     }
 
@@ -300,12 +300,12 @@ impl<K: DiskKey> DiskTier<K> {
     }
 
     /// 中间文件名(先写它 + rename ⇒ 崩溃不留半块)。
-    pub fn tmp_name(&self, key: K) -> String {
+    pub(crate) fn tmp_name(&self, key: K) -> String {
         format!("{}.bin.tmp", key.stem())
     }
 
     /// 最终路径。
-    pub fn path_for(&self, key: K) -> PathBuf {
+    pub(crate) fn path_for(&self, key: K) -> PathBuf {
         self.root.join(self.file_name(key))
     }
 
@@ -330,7 +330,7 @@ impl<K: DiskKey> DiskTier<K> {
     /// ⇒ 一旦根块被裁掉,整条链就重建不出来(实测:配置调小后 `重建 0 链`)。
     /// 所以 boot 期先全量入账(允许 `used > budget`),等索引重建完再做
     /// **带保护集的配额对账**(删尾部、保前缀),然后 `commit_evict` 回账。
-    pub fn adopt_with(
+    pub(crate) fn adopt_with(
         &mut self,
         entries: Vec<(K, PathBuf, usize)>,
         enforce_budget: bool,
@@ -484,7 +484,7 @@ impl<K: DiskKey> DiskTier<K> {
     /// store 侧**零 I/O**:真正的 `rename` 由 engine 的阻塞池做
     /// (`disk_io::rename_block`),回执后 [`Self::commit_rekey`] 改账。
     /// 响亮拒:`old` 不在账 / `new` 已在账(不许覆盖)。
-    pub fn plan_rekey(&self, old: K, new: K) -> StoreResult<(PathBuf, PathBuf)> {
+    pub(crate) fn plan_rekey(&self, old: K, new: K) -> StoreResult<(PathBuf, PathBuf)> {
         if self.resident.contains_key(&new) {
             return Err(StoreError::Invariant(format!(
                 "盘层重挂:{new:?} 已在账(不许覆盖)"
@@ -500,7 +500,7 @@ impl<K: DiskKey> DiskTier<K> {
     ///
     /// 目标键若在计划与回执之间被别人登记 ⇒ 拒,并把旧条目**原样放回**
     /// (不留半改的账)。
-    pub fn commit_rekey(&mut self, old: K, new: K) -> StoreResult<()> {
+    pub(crate) fn commit_rekey(&mut self, old: K, new: K) -> StoreResult<()> {
         let e = self
             .resident
             .remove(&old)
@@ -524,7 +524,7 @@ impl<K: DiskKey> DiskTier<K> {
     }
 
     /// **回填计划**(读盘由调用方做;不在账 = 响亮拒)。
-    pub fn plan_fill(&self, key: K) -> StoreResult<FillPlanOf<K>> {
+    pub(crate) fn plan_fill(&self, key: K) -> StoreResult<FillPlanOf<K>> {
         let e = self
             .resident
             .get(&key)
@@ -537,7 +537,7 @@ impl<K: DiskKey> DiskTier<K> {
     }
 
     /// **读回完成**(触达;**不删条目** —— 磁盘是权威副本,见模块头注)。
-    pub fn commit_fill(&mut self, key: K) -> StoreResult<()> {
+    pub(crate) fn commit_fill(&mut self, key: K) -> StoreResult<()> {
         self.touch(key)
     }
 
@@ -560,7 +560,7 @@ impl<K: DiskKey> DiskTier<K> {
 
     /// **按调用方给定顺序驱逐**（快照专用淘汰序：Transient → History 均匀/
     /// 稀疏 → Tail 旧边界先 → Fork；不是盘层 resident LRU）。
-    pub fn plan_evict_ordered<F>(
+    pub(crate) fn plan_evict_ordered<F>(
         &self,
         need_bytes: usize,
         order: &[K],
@@ -586,7 +586,7 @@ impl<K: DiskKey> DiskTier<K> {
     }
 
     /// **带谓词的驱逐计划**（session 感知策略用；`allow` = 可入列）。
-    pub fn plan_evict_where<F>(
+    pub(crate) fn plan_evict_where<F>(
         &self,
         need_bytes: usize,
         protect: &[K],
@@ -616,7 +616,7 @@ impl<K: DiskKey> DiskTier<K> {
     }
 
     /// **出账**(调用方已删文件)。返回释放字节。
-    pub fn commit_evict(&mut self, keys: &[K]) -> usize {
+    pub(crate) fn commit_evict(&mut self, keys: &[K]) -> usize {
         let mut freed = 0usize;
         for k in keys {
             if let Some(e) = self.resident.remove(k) {

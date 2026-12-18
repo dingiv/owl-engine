@@ -863,9 +863,8 @@ impl<D: DeviceClient> DeviceSet<D> {
         };
         let row_bytes = hkv * hd * esize;
         let blk = {
-            let s = store.session(sid)?;
             let p = (kv_slot as usize) / page;
-            s.block_table.get(p).copied().unwrap_or(0)
+            store.session_block_table(sid)?.get(p).copied().unwrap_or(0)
         };
         let pool_leaf = self.dev.pool.kv_caches()[0].0.clone();
         let pool_id = match pool_leaf.op() {
@@ -935,10 +934,7 @@ async fn probe_layer_fnv<D: DeviceClient>(
     };
     let row_bytes = geom.dims.hkv * geom.dims.hd * esize;
     let page_bytes = row_bytes * page;
-    let chain = {
-        let s = store.session(sid)?;
-        s.block_table.clone()
-    };
+    let chain = store.session_block_table(sid)?.to_vec();
     // 块表落盘 = "读者寻址"的事实源（跨进程对拍先分它）；目录由 `probe_path_in` 负责建。
     match crate::debug::probe_path_in("kdbg", &format!("bt-{side}-{tag}.txt")) {
         Ok(p) => {

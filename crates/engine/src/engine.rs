@@ -1054,108 +1054,26 @@ fn build_memory_plan(
     graph_slab_bytes: usize,
     planned_slab_mb: u64,
 ) -> Result<owl_store::MemoryPlan> {
-    let tier_budget =
-        owl_store::TierBudget::from_pool_sizes(cfg.knobs.ram_pool_size, cfg.knobs.disk_pool_size);
-    let block_bytes = pool.block_bytes();
-    let page = pool.geom.page.max(1);
-    let mut fixed = pool.memory_components();
-    // **P2-2**：图族已捕获，GraphSlab 用实测值回填；日志里的“开池预留”
-    // 走 `planned_graph_slab_mb`（`GRAPH_SLAB_BUDGET` 只是捕获前占位）。
-    let Some(graph_slab) = fixed
-        .iter_mut()
-        .find(|c| c.id == owl_store::ComponentId::GraphSlab)
-    else {
-        return Err(owl_iface::contract::ModelError::Msg(
-            "MemoryPlan: memory_components 缺 GraphSlab 项".into(),
-        ));
-    };
-    graph_slab.bytes = graph_slab_bytes;
-    graph_slab.source = owl_store::PlanSource::Measured;
-    owl_shared::log_info!(
-        "boot",
-        "MemoryPlan 图 slab: 实测 {:.1}MiB / 开池预留 {}MiB",
-        graph_slab_bytes as f64 / 1048576.0,
-        planned_slab_mb,
-    );
-    fixed.insert(
-        0,
-        owl_store::MemComponent::new(
-            owl_store::ComponentId::Weights,
-            weights_bytes as usize,
-            owl_store::PlanSource::Measured,
-            owl_store::Tier::Gpu,
-            owl_store::Owner::System,
-        ),
-    );
-    // 草稿权重是**目标权重之后**才装载的;旧 plan 只记了 target,导致
-    // `/debug/vram.plan_audit` 长期缺 0.8G/rank。它是常驻权重,必须进
-    // fixed,并且 `to_budget_inputs` 会把它与 target 合成 `weights_bytes`。
-    if draft_weights_bytes > 0 {
-        fixed.insert(
-            1,
-            owl_store::MemComponent::new(
-                owl_store::ComponentId::DraftWeights,
-                draft_weights_bytes,
-                owl_store::PlanSource::Measured,
-                owl_store::Tier::Gpu,
-                owl_store::Owner::System,
-            ),
-        );
-        owl_shared::log_info!(
-            "boot",
-            "MemoryPlan 权重: target {:.1}MiB + draft {:.1}MiB",
-            weights_bytes as f64 / 1048576.0,
-            draft_weights_bytes as f64 / 1048576.0,
-        );
-    }
-    let plan = owl_store::MemoryPlan::new(
-        0,
-        owl_store::CardPlan {
-            total_bytes: boot.total_bytes as usize,
-            free_at_boot_bytes: boot.v_card_bytes as usize,
-            reserve_bytes: (cfg.knobs.vram_activation_reserve << 20) as usize,
-        },
-        fixed,
-        owl_store::PoolPlan {
-            pages: pool.geom.nb,
-            page_tokens: page,
-            tokens: pool.geom.nb.saturating_mul(page),
-            per_token_bytes: (block_bytes / page).max(1),
-            block_bytes,
-            bytes: pool.kv_pool_bytes(),
-            gdn_slots: pool.geom.gdn_slots,
-            gdn_row_bytes: pool.gdn_row_bytes(),
-        },
-        owl_store::TierPlan {
-            host_bytes: tier_budget.host_bytes,
-            disk_bytes: tier_budget.disk_bytes,
-        },
-        owl_store::PlanPolicy {
-            fixed_pool: pool.kv_pool_bytes() > 0,
-        },
-    )?;
-    let check = plan.check_card();
-    if !plan.duplicate_components().is_empty() {
-        owl_shared::log_warn!(
-            "boot",
-            "MemoryPlan 固定项重复: {:?}(报告面会重复计数)",
-            plan.duplicate_components()
-        );
-    }
-    if !check.fits() {
-        owl_shared::log_warn!(
-            "boot",
-            "MemoryPlan 超卡面: fixed+pool+reserve={:.1}MiB / free {:.1}MiB / total {:.1}MiB \
-             (超 free {:.1}MiB, 超 total {:.1}MiB)",
-            check.total_bytes as f64 / 1048576.0,
-            check.card_free_bytes as f64 / 1048576.0,
-            check.card_total_bytes as f64 / 1048576.0,
-            check.over_free_bytes as f64 / 1048576.0,
-            check.over_total_bytes as f64 / 1048576.0,
-        );
-    }
-    owl_shared::log_info!("boot", "MemoryPlan: {}", plan.summary());
-    Ok(plan)
+    Ok(owl_store::MemoryPlan::from_boot(owl_store::MemoryPlanBoot {
+        card_total_bytes: boot.total_bytes as usize,
+        card_free_at_boot_bytes: boot.v_card_bytes as usize,
+        reserve_bytes: (cfg.knobs.vram_activation_reserve << 20) as usize,
+        weights_bytes: weights_bytes as usize,
+        draft_weights_bytes,
+        graph_slab_bytes,
+        planned_graph_slab_mb: planned_slab_mb,
+        ram_pool_size_mb: cfg.knobs.ram_pool_size,
+        disk_pool_size_mb: cfg.knobs.disk_pool_size,
+        pool_pages: pool.geom.nb,
+        page_tokens: pool.geom.page.max(1),
+        block_bytes: pool.block_bytes(),
+        gdn_slots: pool.geom.gdn_slots,
+        gdn_row_bytes: pool.gdn_row_bytes(),
+        gdn_snapshot_bytes: pool.gdn_snapshot_bytes(),
+        spec_snapshot_bytes: pool.spec_snapshot_bytes(),
+        replay_snapshot_bytes: pool.replay_snapshot_bytes(),
+        draft_pool_bytes: pool.draft_pool_bytes(),
+    })?)
 }
 
 /// **准入预算装配**(plan 的投影;设计卷 §23.3 表)。

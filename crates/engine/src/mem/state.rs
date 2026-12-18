@@ -1584,20 +1584,6 @@ fn per_tok_terms(
     )
 }
 
-/// **图 slab 预算项**(实测校准,2026-10-17):spec-dflash 生产档
-/// `slab 总账` = session 32 + verify 165(17 段/16 断点)+ fold 58(7) + dflash 6 = **261MiB**(ctx16k / fp8 池 / FI 双图;实测精确值略高于 261MiB,
-/// 故取整到 **262MiB** 上界 —— 日志按 MiB 取整打印,常数不得骑在边界上)。
-/// ⚠️ 随图族变(depth / 臂换代 / 桶)⇒ 捕获后由 [`crate::graph_fleet`]
-/// 把**实测 Σ** 与本品对账,超了打 ⚠️(池上限可能偏大 ⇒ 请求级 OOM 风险)。
-/// ⚠️ **2026-10-21 prefill 桶退役:640 → 320 MiB**。
-/// 历史:2026-10-19 为桶族(296.5)+ 尾档 t1024(502.3)把 262 抬到 640;
-/// 桶已删除,非桶图族(spec-dflash 实测 261MiB)回到 320 = 262 + 58MiB 余量。
-/// **2026-11-16 起 `PoolFixedTerms` 不再扣它**（图执行/warmup 已并入
-/// `vram_activation_reserve`）。**2026-12-02 起**它只是 `memory_components`
-/// 的捕获前占位；捕获后由实测回填，开池预留/对账改用
-/// `engine::planned_graph_slab_mb`（图族计数 × 单图档，随配置变化）。
-/// 拿本常数当预算判据会在 DFlash2 d7 等档产生假 WARN（实测 384MiB）。
-pub(crate) const GRAPH_SLAB_BUDGET: usize = 320 << 20;
 
 /// **治理器之后的固定分配项**(模型几何 → store 预算项)。
 ///
@@ -1814,69 +1800,6 @@ impl StatePool {
                     .sum::<usize>()
             })
             .unwrap_or(0)
-    }
-
-    /// **主 KV 池字节**(管理面页数 × 单页字节;不含草稿池)。
-    pub(crate) fn kv_pool_bytes(&self) -> usize {
-        self.geom.nb.saturating_mul(self.block_bytes())
-    }
-
-    /// **GDN 格总字节**(行 × 槽;与 `BudgetInputs::gdn_row_bytes × gdn_slots` 同源)。
-    pub(crate) fn gdn_grid_bytes(&self) -> usize {
-        self.gdn_row_bytes().saturating_mul(self.geom.gdn_slots)
-    }
-
-    /// **固定显存项**(boot `MemoryPlan` 的组件面;不含权重与主 KV 池)。
-    ///
-    /// 来源纪律:
-    /// - 池/GDN/快照/草稿 = 分配后实测(读真实缓冲账);
-    /// - 图 slab / warmup = 保守预算常数（尚未逐项实测，报告面必须可见）。
-    pub(crate) fn memory_components(&self) -> Vec<owl_store::MemComponent> {
-        use owl_store::{ComponentId, MemComponent, Owner, PlanSource, Tier};
-        vec![
-            MemComponent::new(
-                ComponentId::GdnGrid,
-                self.gdn_grid_bytes(),
-                PlanSource::Measured,
-                Tier::Gpu,
-                Owner::System,
-            ),
-            MemComponent::new(
-                ComponentId::GdnSnapshots,
-                self.gdn_snapshot_bytes(),
-                PlanSource::Measured,
-                Tier::Gpu,
-                Owner::Cache,
-            ),
-            MemComponent::new(
-                ComponentId::SpecSnapshots,
-                self.spec_snapshot_bytes(),
-                PlanSource::Measured,
-                Tier::Gpu,
-                Owner::Cache,
-            ),
-            MemComponent::new(
-                ComponentId::ReplaySnapshots,
-                self.replay_snapshot_bytes(),
-                PlanSource::Measured,
-                Tier::Gpu,
-                Owner::Cache,
-            ),
-            MemComponent::new(
-                ComponentId::GraphSlab,
-                GRAPH_SLAB_BUDGET,
-                PlanSource::Conservative,
-                Tier::Gpu,
-                Owner::System,
-            ),
-            MemComponent::new(
-                ComponentId::DraftPool,
-                self.draft_pool_bytes(),
-                PlanSource::Measured,
-                Tier::Gpu,
-                Owner::System,
-            ),
-        ]
     }
 
     /// **草稿池字节**(MTP 链 / DFlash2 ring;关 = 0)。DFlash2 自 2026-10-22

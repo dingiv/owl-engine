@@ -13,6 +13,7 @@ pub struct SnapAssetDrop {
     /// 丢弃前所在层（设备槽由 engine 清）。
     pub tier: Tier,
     /// 状态账字节。
+    #[allow(dead_code)]
     pub bytes: usize,
     /// 盘上副本路径（若该键曾在盘层）。
     pub disk_path: Option<std::path::PathBuf>,
@@ -87,6 +88,7 @@ pub struct SnapDropPlan {
     /// 计划时所在层。
     pub tier: Tier,
     /// 状态账字节。
+    #[allow(dead_code)]
     pub bytes: usize,
     /// 盘上副本路径（如有）。
     pub disk_path: Option<std::path::PathBuf>,
@@ -291,6 +293,7 @@ impl StoreCore {
     ///
     /// `SnapKey` 的身份就是 KV 块边界 `ChainHash`；`None` = 快照不在账，
     /// `Err(Unknown)` = 快照在账但 KV 边界已不在树/盘（孤儿快照）。
+#[allow(dead_code)] // low-level test/internal API
     pub fn snap_kv_pair(&self, key: SnapKey) -> StoreResult<Option<crate::pool::SnapKvPair>> {
         let Some(snap_tier) = self.snapshot.state.locate(key) else {
             return Ok(None);
@@ -320,6 +323,7 @@ impl StoreCore {
     ///
     /// 直接由 `SnapKey::at_boundary(chain)` 查 StateStore；返回快照层。
     /// 这是 O(log n) 的精确键查询，不扫全表。
+#[allow(dead_code)] // low-level test/internal API
     pub fn snap_for_kv(&self, chain: ChainHash) -> Option<(SnapKey, Tier)> {
         let key = SnapKey::at_boundary(chain);
         self.snapshot.state.locate(key).map(|tier| (key, tier))
@@ -580,7 +584,7 @@ impl StoreCore {
     }
 
     /// **盘层快照重挂:计划**(`(旧路径, 新路径)`;真 I/O 归 engine 阻塞池)。
-    pub fn plan_rekey_snap_disk(
+    pub(crate) fn plan_rekey_snap_disk(
         &self,
         old: SnapKey,
         new: SnapKey,
@@ -604,7 +608,7 @@ impl StoreCore {
     }
 
     /// **盘层快照重挂:落账**(rename 成功后):盘账 + 状态账一起换键。
-    pub fn commit_rekey_snap_disk(&mut self, old: SnapKey, new: SnapKey) -> StoreResult<()> {
+    pub(crate) fn commit_rekey_snap_disk(&mut self, old: SnapKey, new: SnapKey) -> StoreResult<()> {
         if self.snapshot.state.snap_is_shared(old) {
             return Err(crate::utils::error::StoreError::Busy(format!(
                 "盘层重挂落账:{old:?} 仍被多个 holder 共享"
@@ -689,7 +693,7 @@ impl StoreCore {
     /// **holder 语义**：本函数只服务缓存淘汰/孤儿清理；会 force 移除所有
     /// holder。session 生命周期路径必须用 [`Self::release_snap`]，不能拿
     /// 本函数当“删一个会话引用”。
-    pub fn drop_snap_asset(&mut self, key: SnapKey) -> StoreResult<SnapAssetDrop> {
+    pub(crate) fn drop_snap_asset(&mut self, key: SnapKey) -> StoreResult<SnapAssetDrop> {
         let plan = self.plan_drop_snap(key)?;
         self.commit_drop_snap(&plan)
     }
@@ -699,7 +703,7 @@ impl StoreCore {
     /// 规则与 A4 一致：无主，或唯一 Session 软 holder 可 Drop；
     /// 共享/Turn pin 返回 `Busy`。设备槽不在这里检查（store 不持设备句柄）。
     /// A5：制定无副作用 drop 计划（尊重 holder 判据）。
-    pub fn plan_drop_snap(&self, key: SnapKey) -> StoreResult<SnapDropPlan> {
+    pub(crate) fn plan_drop_snap(&self, key: SnapKey) -> StoreResult<SnapDropPlan> {
         self.plan_drop_snap_impl(key, false)
     }
 
@@ -820,7 +824,7 @@ impl StoreCore {
     ///
     /// 最后一个 holder 释放时调用 [`Self::drop_snap_asset`] 返回物理丢弃
     /// 描述；仍有别的 holder 时只减引用，内容留在原层。
-    pub fn release_snap(
+    pub(crate) fn release_snap(
         &mut self,
         holder: crate::gdn::SnapHolder,
         key: SnapKey,
@@ -974,7 +978,7 @@ impl StoreCore {
     /// 同 [`Self::snap_victim_order`]；`active_sessions` 仅兼容保留，不用于
     /// 整包硬排除快照（快照由角色/Tail 与 `protect` 保护）。**引擎选快照
     /// 受害者的唯一入口**；顺序/保护都在 store。
-    pub fn snap_victim_order_scoped(
+    pub(crate) fn snap_victim_order_scoped(
         &self,
         protect: &[SnapKey],
         active_sessions: &[u64],
@@ -1000,6 +1004,7 @@ impl StoreCore {
     /// **唯一“下一个快照受害者”选择 API**：给定要恢复/捕获的 `key`、点保护键
     /// 与活跃会话事实，按快照专用淘汰策略返回当前受害者。调用方不得自己排序、
     /// 自己兜底 LRU。
+#[allow(dead_code)] // low-level test/internal API
     pub fn select_snap_victim(
         &self,
         key: SnapKey,
@@ -1153,7 +1158,7 @@ impl StoreCore {
     }
 
     /// 状态快照域宿主层总槽数(= 预算 / 单条快照字节;0 = 关层)。
-    pub fn snap_host_total_slots(&self) -> usize {
+    pub(crate) fn snap_host_total_slots(&self) -> usize {
         self.snapshot
             .host
             .budget_bytes()

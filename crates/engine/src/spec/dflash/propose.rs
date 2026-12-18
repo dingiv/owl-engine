@@ -265,7 +265,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         let (sid, grew) = {
             let act = self.ingress.active_turn()?;
             let (sid, turn_id) = (act.session_id, act.id);
-            let before = self.store.session(sid)?.block_table.len();
+            let before = self.store.session_block_table(sid)?.len();
             // **P0-4**：消费本 turn 的准入 Grant（store 按 turn 解析）。
             let len = self
                 .store
@@ -548,9 +548,11 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         let bt = self.device.dev.pool.bt_leaf_flat();
         let (_bt_chain, _) = {
             let act = self.ingress.active_turn()?;
-            let s = self.store.session(act.session_id)?;
             // GDN 行 = turn 域资源(§28)
-            (s.block_table.clone(), act.gdn_slot)
+            (
+                self.store.session_block_table(act.session_id)?.to_vec(),
+                act.gdn_slot,
+            )
         };
         let page = self.device.page();
         // 块表覆盖自保(⑦ propose 跑在 fp = pos+m+1 = 下轮 fed 位,先于
@@ -561,7 +563,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         let (sid, grew) = {
             let act = self.ingress.active_turn()?;
             let (sid, turn_id) = (act.session_id, act.id);
-            let before = self.store.session(sid)?.block_table.len();
+            let before = self.store.session_block_table(sid)?.len();
             // **P0-4**：消费本 turn 的准入 Grant（store 按 turn 解析）。
             let len = self
                 .store
@@ -573,9 +575,11 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         }
         let (bt_chain, _) = {
             let act = self.ingress.active_turn()?;
-            let s = self.store.session(act.session_id)?;
             // GDN 行 = turn 域资源(§28)
-            (s.block_table.clone(), act.gdn_slot)
+            (
+                self.store.session_block_table(act.session_id)?.to_vec(),
+                act.gdn_slot,
+            )
         };
         if self.boot.probes.dflash_probe {
             owl_shared::log_debug!(

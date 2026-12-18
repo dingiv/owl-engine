@@ -350,8 +350,8 @@ impl<D: DeviceClient> Engine<D> {
         protect: &[owl_store::ChainHash],
     ) -> Result<usize> {
         let ledger0 = self.store.kv_ledger_brief();
-        let hashes: Vec<owl_store::ChainHash> = match self.store.session_opt(session_id) {
-            Some(s) if !s.block_hashes.is_empty() => s.block_hashes.clone(),
+        let hashes: Vec<owl_store::ChainHash> = match self.store.session_block_hashes(session_id) {
+            Ok(hashes) if !hashes.is_empty() => hashes.to_vec(),
             _ => return Ok(0),
         };
         if max_blocks.is_some() {
@@ -424,13 +424,13 @@ impl<D: DeviceClient> Engine<D> {
         {
             Ok(t) => t,
             Err(e) => {
-                if let Err(ae) = self.store.abort_offload(&blocks) {
+                if let Err(ae) = self.store.finish_offload(&blocks, None) {
                     owl_shared::log_error!("store-rollback", "回滚再失败(原错误仍上抛):{ae}");
                 }
                 return Err(e);
             }
         };
-        let n = self.store.commit_offload(&blocks, table)?;
+        let n = self.store.finish_offload(&blocks, Some(table))?;
         self.sync_pool_account()?;
         // 下沉后对账：树上 slot=None 的条目必须真有 Host 或 Disk 内容。
         // 清理幽灵，避免下一次召回才炸在 `回灌前置`。

@@ -30,12 +30,12 @@
 //! | S07 | 同一状态重复 plan | 逐字节稳定（防抖动） |
 //! | S08 | 所有出票都可兑现 | 无“计划有票、执行无层” |
 //!
-//! 其余 store 用例的地图见 `crates/store/tests/README.md`。
+//! 其余 store 用例的地图见 `crates/store/src/store_tests/README.md`。
 
 use owl_cpu::CpuFace;
 use owl_iface::contract::Dtype;
 use owl_iface::DeviceClient;
-use owl_store::{
+use crate::{
     BlockClass, ChainHash, EvictOut, KvBlockConfig, KvBlockStore, LruPolicy, Need, NeedWhy,
     PieceSpec, PoolLayout, Room, SnapDurability, SnapKey, SnapRole, StateStore, Tier,
 };
@@ -73,7 +73,7 @@ async fn saturate_device(
         slots,
         block_tokens: PAGE_TOKENS,
         block_bytes: BLOCK_BYTES,
-        cache: owl_store::CachePolicy::Cap(slots + 4),
+        cache: crate::CachePolicy::Cap(slots + 4),
         host_bytes,
         class: BlockClass::KvPage,
         label: "scenarios",
@@ -126,7 +126,7 @@ fn snap(
 }
 
 /// **打印计划**（用户指定的第一手调试面）。`--nocapture` 时可见。
-fn dump_plan(tag: &str, v: &owl_store::Verdict) {
+fn dump_plan(tag: &str, v: &crate::Verdict) {
     eprintln!(
         "[plan:{tag}] out={} in={} deny={}",
         v.out.len(),
@@ -188,7 +188,7 @@ async fn s01_stacked_pressure_drops_snapshots_never_denies() {
         !v.out.iter().any(|o| matches!(
             o,
             EvictOut::Snap {
-                sink: owl_store::Sink::Disk,
+                sink: crate::Sink::Disk,
                 ..
             }
         )),
@@ -248,7 +248,7 @@ async fn s02_no_snapshot_disk_ticket_without_disk_room() {
         !v.out.iter().any(|o| matches!(
             o,
             EvictOut::Snap {
-                sink: owl_store::Sink::Disk,
+                sink: crate::Sink::Disk,
                 ..
             }
         )),
@@ -259,7 +259,7 @@ async fn s02_no_snapshot_disk_ticket_without_disk_room() {
         v.out.iter().any(|o| matches!(
             o,
             EvictOut::Snap {
-                sink: owl_store::Sink::Drop,
+                sink: crate::Sink::Drop,
                 ..
             }
         )),
@@ -305,7 +305,7 @@ async fn s03_snap_slot_pressure_drops_snaps_only() {
         v.out.iter().any(|o| matches!(
             o,
             EvictOut::Snap {
-                sink: owl_store::Sink::Drop,
+                sink: crate::Sink::Drop,
                 ..
             }
         )),
@@ -365,7 +365,7 @@ async fn s04_transient_is_dropped_first_and_never_offloaded() {
             matches!(
                 v.out[i],
                 EvictOut::Snap {
-                    sink: owl_store::Sink::Drop,
+                    sink: crate::Sink::Drop,
                     ..
                 }
             ),
@@ -379,7 +379,7 @@ async fn s04_transient_is_dropped_first_and_never_offloaded() {
         // 缺口被别的票覆盖也可以（只要 Transient 没被 Host/Disk）。
         assert!(
             !v.out.iter().any(
-                |o| matches!(o, EvictOut::Snap { key, sink: owl_store::Sink::Host | owl_store::Sink::Disk } if *key == t)
+                |o| matches!(o, EvictOut::Snap { key, sink: crate::Sink::Host | crate::Sink::Disk } if *key == t)
             ),
             "Transient 绝不下沉：{:?}",
             v.out
@@ -594,7 +594,7 @@ async fn s08_every_ticket_has_an_executable_tier() {
                 matches!(
                     o,
                     EvictOut::Snap {
-                        sink: owl_store::Sink::Disk,
+                        sink: crate::Sink::Disk,
                         ..
                     }
                 )
@@ -605,7 +605,7 @@ async fn s08_every_ticket_has_an_executable_tier() {
             .iter()
             .filter_map(|o| match o {
                 EvictOut::Kv {
-                    sink: owl_store::Sink::Disk,
+                    sink: crate::Sink::Disk,
                     span,
                     ..
                 } => Some(*span),
@@ -619,7 +619,7 @@ async fn s08_every_ticket_has_an_executable_tier() {
                 matches!(
                     o,
                     EvictOut::Snap {
-                        sink: owl_store::Sink::Host,
+                        sink: crate::Sink::Host,
                         ..
                     }
                 )
@@ -689,7 +689,7 @@ async fn s11_disk_tickets_never_overcommit_room() {
             matches!(
                 o,
                 EvictOut::Snap {
-                    sink: owl_store::Sink::Disk,
+                    sink: crate::Sink::Disk,
                     ..
                 }
             )

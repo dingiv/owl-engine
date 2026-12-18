@@ -18,7 +18,7 @@
 
 use owl_cpu::CpuFace;
 use owl_iface::contract::{DeviceClient, Dtype, HeapRegion, PinnedRegion, SwapDir};
-use owl_store::{
+use crate::{
     BlockClass, ChainHash, EvictOut, KvBlockConfig, KvBlockStore, LruPolicy, Need, NeedWhy,
     PieceSpec, PoolLayout, Room, Sink, SkipWhy, StateStore, StoreResult,
 };
@@ -48,12 +48,12 @@ async fn engine_offload(
         Ok(c) => c,
         Err(e) => {
             kv_blocks.abort_offload(&blocks).expect("回滚"); // 内容已丢 ⇒ 条目一并删
-            return Err(owl_store::StoreError::Invariant(format!(
+            return Err(crate::StoreError::Invariant(format!(
                 "swap(Out) 失败:{e}"
             )));
         }
     };
-    let table = owl_store::SlotTable::reclaim(conn)?;
+    let table = crate::SlotTable::reclaim(conn)?;
     kv_blocks.commit_offload(&blocks, table)
 }
 
@@ -72,12 +72,12 @@ async fn engine_onload(
         Ok(c) => c,
         Err(e) => {
             kv_blocks.abort_onload(&cs, &slots).expect("回滚"); // 槽归还 + 条目删
-            return Err(owl_store::StoreError::Invariant(format!(
+            return Err(crate::StoreError::Invariant(format!(
                 "swap(In) 失败:{e}"
             )));
         }
     };
-    let table = owl_store::SlotTable::reclaim(conn)?;
+    let table = crate::SlotTable::reclaim(conn)?;
     kv_blocks.commit_onload(&cs, &slots, table)
 }
 
@@ -104,7 +104,7 @@ fn kv_blocks(slots: usize) -> KvBlockStore {
         slots,
         block_tokens: PAGE_TOKENS,
         block_bytes: PIECE_BYTES * 2, // 两片段 = 一个逻辑块
-        cache: owl_store::CachePolicy::Cap(slots + 8),
+        cache: crate::CachePolicy::Cap(slots + 8),
         host_bytes: 8 << 20, // 宿主面开(8MiB ⇒ 可容 40+ 块)
         class: BlockClass::KvPage,
         label: "store-e2e",
@@ -113,7 +113,7 @@ fn kv_blocks(slots: usize) -> KvBlockStore {
 }
 
 /// 只用 KV 块账房的判据入口(测试辅助:状态快照域空账 + 状态宿主 0 位)。
-fn plan_kv(l: &KvBlockStore, need: Need) -> owl_store::Verdict {
+fn plan_kv(l: &KvBlockStore, need: Need) -> crate::Verdict {
     let state = StateStore::new(1, 0);
     let room = Room {
         host_enabled: l.host_enabled(),
@@ -299,7 +299,7 @@ async fn chain_offload_moves_head_to_tail_and_batch_reloads() {
     for (i, h) in chain.iter().enumerate() {
         assert_eq!(
             l.carrier_of(*h).expect("在账"),
-            owl_store::Carrier::Host,
+            crate::Carrier::Host,
             "第 {i} 块应在宿主"
         );
     }
@@ -341,12 +341,12 @@ async fn engine_offload_blocks(
         Ok(c) => c,
         Err(e) => {
             kv_blocks.abort_offload(&blocks).expect("回滚");
-            return Err(owl_store::StoreError::Invariant(format!(
+            return Err(crate::StoreError::Invariant(format!(
                 "swap(Out) 失败:{e}"
             )));
         }
     };
-    let table = owl_store::SlotTable::reclaim(conn)?;
+    let table = crate::SlotTable::reclaim(conn)?;
     let n = kv_blocks.commit_offload(&blocks, table)?;
     Ok((n, skipped.len()))
 }
@@ -391,7 +391,7 @@ async fn per_block_offload_skips_live_block_without_vetoing_others() {
     assert!(
         matches!(
             l.plan_offload(*a.last().expect("尾")),
-            Err(owl_store::StoreError::Busy(_))
+            Err(crate::StoreError::Busy(_))
         ),
         "链级票的粗化:一块活跃 ⇒ 整链否决(本测试要证的正是它的反面)"
     );
@@ -417,17 +417,17 @@ async fn per_block_offload_skips_live_block_without_vetoing_others() {
     // 活跃块**仍在设备**,另两块在宿主(载体查询是现成面 —— B-3e-2 不需要新造)
     assert_eq!(
         l.carrier_of(a[1]).expect("块1载体"),
-        owl_store::Carrier::Device(live_slot),
+        crate::Carrier::Device(live_slot),
         "活跃块不沉"
     );
     assert_eq!(
         l.carrier_of(a[0]).expect("块0载体"),
-        owl_store::Carrier::Host,
+        crate::Carrier::Host,
         "冷块应沉"
     );
     assert_eq!(
         l.carrier_of(a[2]).expect("块2载体"),
-        owl_store::Carrier::Host,
+        crate::Carrier::Host,
         "冷块应沉"
     );
 
@@ -460,7 +460,7 @@ async fn per_block_offload_skips_live_block_without_vetoing_others() {
     // ── 回灌后它们又回到设备(载体查询可证)⇒ 再请求就又有票(幂等只对"已在宿主"成立)
     assert!(matches!(
         l.carrier_of(a[0]).expect("载体"),
-        owl_store::Carrier::Device(_)
+        crate::Carrier::Device(_)
     ));
 
     // ── 未知身份 ⇒ `Unknown`(不静默当成功)
@@ -572,7 +572,7 @@ async fn host_room_between_goal_and_chain_span_prunes_host_first() {
         slots: 10,
         block_tokens: PAGE_TOKENS,
         block_bytes,
-        cache: owl_store::CachePolicy::Cap(18),
+        cache: crate::CachePolicy::Cap(18),
         host_bytes: block_bytes * 5, // 宿主只装 5 块
         class: BlockClass::KvPage,
         label: "host-room",
@@ -627,7 +627,7 @@ async fn no_disk_tier_collapses_chain_that_cannot_fit_host() {
         slots: 8,
         block_tokens: PAGE_TOKENS,
         block_bytes,
-        cache: owl_store::CachePolicy::Cap(16),
+        cache: crate::CachePolicy::Cap(16),
         host_bytes: block_bytes * 2, // 宿主只装 2 块
         class: BlockClass::KvPage,
         label: "no-disk",
@@ -684,7 +684,7 @@ async fn host_prune_uses_multi_block_span() {
         slots: 12,
         block_tokens: PAGE_TOKENS,
         block_bytes,
-        cache: owl_store::CachePolicy::Cap(24),
+        cache: crate::CachePolicy::Cap(24),
         host_bytes: block_bytes * 12,
         class: BlockClass::KvPage,
         label: "host-span",
@@ -777,7 +777,7 @@ async fn host_prune_uses_multi_block_span() {
     let a_tail = *a_cs.last().expect("A 链尾");
     assert_eq!(
         l.carrier_of(a_tail).expect("A 在账"),
-        owl_store::Carrier::Host
+        crate::Carrier::Host
     );
     assert!(
         l.carrier_of(*h_cs.last().expect("H 链尾")).is_err(),
@@ -798,7 +798,7 @@ async fn host_room_target_sums_the_lru_prefix() {
         slots: 8,
         block_tokens: PAGE_TOKENS,
         block_bytes,
-        cache: owl_store::CachePolicy::Cap(16),
+        cache: crate::CachePolicy::Cap(16),
         host_bytes: block_bytes * 7,
         class: BlockClass::KvPage,
         label: "host-sum",
@@ -1300,7 +1300,7 @@ async fn gpu_only_planner_drops_without_lower_tier() {
         slots: 6,
         block_tokens: PAGE_TOKENS,
         block_bytes,
-        cache: owl_store::CachePolicy::Cap(12),
+        cache: crate::CachePolicy::Cap(12),
         host_bytes: 0, // 单池：宿主关
         class: BlockClass::KvPage,
         label: "gpu-only",
@@ -1366,7 +1366,7 @@ async fn host_relief_evicts_snapshots_before_kv() {
         slots: 3,
         block_tokens: PAGE_TOKENS,
         block_bytes,
-        cache: owl_store::CachePolicy::Cap(6),
+        cache: crate::CachePolicy::Cap(6),
         host_bytes: block_bytes * 3,
         class: BlockClass::KvPage,
         label: "snap-before-kv",
@@ -1387,15 +1387,15 @@ async fn host_relief_evicts_snapshots_before_kv() {
 
     // 宿主里有一张快照（占 2 个 KV 槽的字节量）。
     let mut state = StateStore::new(1, 0);
-    let snap = owl_store::SnapKey::at_boundary(ChainHash::new(0x5AA5));
+    let snap = crate::SnapKey::at_boundary(ChainHash::new(0x5AA5));
     state.register_snap_owned_role(
         snap,
         block_bytes * 2,
-        owl_store::Tier::Host,
-        owl_store::SnapDurability::Durable,
+        crate::Tier::Host,
+        crate::SnapDurability::Durable,
         7,
         PAGE_TOKENS,
-        owl_store::SnapRole::History,
+        crate::SnapRole::History,
     );
 
     let room = |disk_snap: usize| Room {
@@ -1483,7 +1483,7 @@ async fn three_pool_planner_spills_host_to_disk_before_dropping_device() {
         slots: 6,
         block_tokens: PAGE_TOKENS,
         block_bytes,
-        cache: owl_store::CachePolicy::Cap(12),
+        cache: crate::CachePolicy::Cap(12),
         host_bytes: block_bytes * 3, // 宿主只装 3 块
         class: BlockClass::KvPage,
         label: "gpu-host-disk",
@@ -1571,25 +1571,25 @@ async fn three_pool_planner_spills_host_to_disk_before_dropping_device() {
 fn snapshot_cascade_spills_host_before_dropping_gpu() {
     let l = kv_blocks(1); // 宿主层开启（plan 只读几何/开关）
     let mut state = StateStore::new(1, 64);
-    let host_key = owl_store::SnapKey::at_boundary(ChainHash::new(0x11));
-    let gpu_key = owl_store::SnapKey::at_boundary(ChainHash::new(0x22));
+    let host_key = crate::SnapKey::at_boundary(ChainHash::new(0x11));
+    let gpu_key = crate::SnapKey::at_boundary(ChainHash::new(0x22));
     state.register_snap_owned_role(
         host_key,
         64,
-        owl_store::Tier::Host,
-        owl_store::SnapDurability::Durable,
+        crate::Tier::Host,
+        crate::SnapDurability::Durable,
         1,
         1,
-        owl_store::SnapRole::History,
+        crate::SnapRole::History,
     );
     state.register_snap_owned_role(
         gpu_key,
         64,
-        owl_store::Tier::Gpu,
-        owl_store::SnapDurability::Durable,
+        crate::Tier::Gpu,
+        crate::SnapDurability::Durable,
         1,
         2,
-        owl_store::SnapRole::Tail,
+        crate::SnapRole::Tail,
     );
     let room = Room {
         host_enabled: true,
@@ -1625,7 +1625,7 @@ fn snapshot_cascade_spills_host_before_dropping_gpu() {
 
     // 下一拍：宿主快照已在盘上 ⇒ 设备快照下沉到刚腾出的宿主位。
     state
-        .set_tier(host_key, owl_store::Tier::Disk)
+        .set_tier(host_key, crate::Tier::Disk)
         .expect("模拟溢盘落账");
     let room = Room {
         host_enabled: true,
@@ -1667,25 +1667,25 @@ fn snapshot_cascade_spills_host_before_dropping_gpu() {
 fn two_tier_host_snapshot_relief_respects_role() {
     let l = kv_blocks(1); // 宿主开启；磁盘由 Room 显式关掉
     let mut state = StateStore::new(1, 64);
-    let host_key = owl_store::SnapKey::at_boundary(ChainHash::new(0x31));
-    let gpu_key = owl_store::SnapKey::at_boundary(ChainHash::new(0x32));
+    let host_key = crate::SnapKey::at_boundary(ChainHash::new(0x31));
+    let gpu_key = crate::SnapKey::at_boundary(ChainHash::new(0x32));
     state.register_snap_owned_role(
         host_key,
         64,
-        owl_store::Tier::Host,
-        owl_store::SnapDurability::Durable,
+        crate::Tier::Host,
+        crate::SnapDurability::Durable,
         1,
         1,
-        owl_store::SnapRole::History,
+        crate::SnapRole::History,
     );
     state.register_snap_owned_role(
         gpu_key,
         64,
-        owl_store::Tier::Gpu,
-        owl_store::SnapDurability::Durable,
+        crate::Tier::Gpu,
+        crate::SnapDurability::Durable,
         1,
         2,
-        owl_store::SnapRole::Tail,
+        crate::SnapRole::Tail,
     );
     let room = Room {
         host_enabled: true,
@@ -1734,20 +1734,20 @@ fn two_tier_host_snapshot_relief_respects_role() {
     state.register_snap_owned_role(
         host_key,
         64,
-        owl_store::Tier::Host,
-        owl_store::SnapDurability::Durable,
+        crate::Tier::Host,
+        crate::SnapDurability::Durable,
         1,
         1,
-        owl_store::SnapRole::Tail,
+        crate::SnapRole::Tail,
     );
     state.register_snap_owned_role(
         gpu_key,
         64,
-        owl_store::Tier::Gpu,
-        owl_store::SnapDurability::Durable,
+        crate::Tier::Gpu,
+        crate::SnapDurability::Durable,
         1,
         2,
-        owl_store::SnapRole::History,
+        crate::SnapRole::History,
     );
     let v = l
         .plan_capacity(

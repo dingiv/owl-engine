@@ -822,11 +822,52 @@ impl Store {
     /// 与旧闭包语义逐项一致：先归还旧 MTP 表（失败则不改会话），再写
     /// token/位置/快照布局，最后摘下旧 target 表并交还KV 块账房。
     pub fn commit_image_gap(&mut self, sid: u64, c: ImageGapCommit) -> Result<()> {
+        // 先校验再改引用账：失败时绝不留下半截块表/槽引用。
+        if self.sessions.get(sid).is_none() {
+            return Err(ModelError::EngineInvariant {
+                what: format!("commit_image_gap: 会话账缺失(会话 {sid} 不在账)"),
+            });
+        }
+        if c.positions.len() != c.tokens.len() {
+            return Err(ModelError::EngineInvariant {
+                what: format!(
+                    "位置账长度 {} ≠ token 账 {}（会话 {sid}）",
+                    c.positions.len(),
+                    c.tokens.len()
+                ),
+            });
+        }
+        let new_slots: Vec<u32> = c
+            .block_table
+            .iter()
+            .copied()
+            .filter(|s| !crate::KvBlockStore::is_host_placeholder(*s))
+            .collect();
+        let mut added = Vec::with_capacity(new_slots.len());
+        for &slot in &new_slots {
+            if let Err(e) = self.core.kv_blocks.incref(slot) {
+                return Err(match self.rollback_new_slot_refs(&added) {
+                    Ok(()) => e.into(),
+                    Err(rb) => ModelError::EngineInvariant {
+                        what: format!("commit_image_gap: 新槽 incref 失败({e:?}); 回滚失败({rb})"),
+                    },
+                });
+            }
+            added.push(slot);
+        }
+
         let mut old_mtp = {
             let s = self.sessions.session_mut(sid)?;
             std::mem::take(&mut s.mtp_block_table)
         };
-        self.sessions.mtp_release_table(&mut old_mtp)?;
+        if let Err(e) = self.sessions.mtp_release_table(&mut old_mtp) {
+            return Err(match self.rollback_new_slot_refs(&added) {
+                Ok(()) => e.into(),
+                Err(rb) => ModelError::EngineInvariant {
+                    what: format!("commit_image_gap: MTP 释放失败({e:?}); 回滚失败({rb})"),
+                },
+            });
+        }
 
         let mut old_table = {
             let s = self.sessions.session_mut(sid)?;
@@ -847,8 +888,33 @@ impl Store {
             s.local_chain = true;
             old
         };
-        self.core.kv_blocks.release_table(&mut old_table)?;
+        if let Err(e) = self.core.kv_blocks.release_table(&mut old_table) {
+            return Err(match self.rollback_new_slot_refs(&added) {
+                Ok(()) => e.into(),
+                Err(rb) => ModelError::EngineInvariant {
+                    what: format!("commit_image_gap: 旧表释放失败({e:?}); 回滚失败({rb})"),
+                },
+            });
+        }
         Ok(())
+    }
+
+    /// 仅用于 `commit_image_gap` 失败路径：撤销本次预加的槽引用。
+    fn rollback_new_slot_refs(&mut self, slots: &[u32]) -> std::result::Result<(), String> {
+        let mut first: Option<String> = None;
+        for &slot in slots {
+            if let Err(e) = self.core.kv_blocks.decref(slot) {
+                let msg = format!("slot {slot}: {e:?}");
+                owl_shared::log_error!("store-rollback", "leave-gap 槽引用回滚失败: {msg}");
+                if first.is_none() {
+                    first = Some(msg);
+                }
+            }
+        }
+        match first {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     /// **提交中断前缀账**（Abort/中途收口；只改历史账，不碰设备表）。
@@ -933,7 +999,7 @@ impl Store {
     ///
     /// 同时维护 `block_hashes`：长度与游标对齐时追加，旧账超前时截断，
     /// 结构性不齐则清空并禁用 session-local 复用（响亮留痕）。
-    pub fn advance_session_chain(
+    pub(crate) fn advance_session_chain(
         &mut self,
         sid: u64,
         page: usize,
@@ -993,6 +1059,121 @@ impl Store {
     /// 会话链当前块游标（快照边界幂等检查）。
     pub fn session_chain_blocks(&self, sid: u64) -> Result<usize> {
         Ok(self.sessions.session(sid)?.chain.blocks())
+    }
+
+    /// 会话链游标（块数 + 链尾内容身份）的只读快照。
+    pub fn session_chain_cursor(&self, sid: u64) -> Result<(usize, crate::ChainHash)> {
+        let s = self.sessions.session(sid)?;
+        Ok((s.chain.blocks(), s.chain.tail()))
+    }
+
+    /// 会话 id 列表（只读遍历入口；顺序不作语义保证）。
+    pub fn session_ids(&self) -> Vec<u64> {
+        self.sessions.iter().map(|s| s.id).collect()
+    }
+
+    /// 会话 token 账（只读）。
+    pub fn session_tokens(&self, sid: u64) -> Result<&[u32]> {
+        Ok(&self.sessions.session(sid)?.tokens)
+    }
+
+    /// 会话逐 token m-RoPE 位置账（只读；与 token 账同长）。
+    pub fn session_positions(&self, sid: u64) -> Result<&[[i32; 3]]> {
+        Ok(&self.sessions.session(sid)?.positions)
+    }
+
+    /// 会话物理块链（只读；逻辑块序 → 物理块 id）。
+    pub fn session_block_table(&self, sid: u64) -> Result<&[u32]> {
+        Ok(&self.sessions.session(sid)?.block_table)
+    }
+
+    /// 会话逐块内容身份（只读；与完整块数对齐）。
+    pub fn session_block_hashes(&self, sid: u64) -> Result<&[crate::ChainHash]> {
+        Ok(&self.sessions.session(sid)?.block_hashes)
+    }
+
+    /// 会话图像段账（只读）。
+    pub fn session_img_spans(&self, sid: u64) -> Result<&[ImgSpan]> {
+        Ok(&self.sessions.session(sid)?.img_spans)
+    }
+
+    /// 会话 pad 区间账（只读；升序，padded 坐标）。
+    pub fn session_pads(&self, sid: u64) -> Result<&[(usize, usize)]> {
+        Ok(&self.sessions.session(sid)?.pads)
+    }
+
+    /// 会话持久快照布局点（只读；升序，页对齐 token offset）。
+    pub fn session_msg_snaps(&self, sid: u64) -> Result<&[usize]> {
+        Ok(&self.sessions.session(sid)?.msg_snaps)
+    }
+
+    /// 会话持久快照键（只读；与 `session_msg_snaps` 同序）。
+    pub fn session_msg_snap_keys(&self, sid: u64) -> Result<&[Option<crate::SnapKey>]> {
+        Ok(&self.sessions.session(sid)?.msg_snap_keys)
+    }
+
+    /// 会话持久快照角色（只读；与 `session_msg_snaps` 同序）。
+    pub fn session_msg_snap_roles(&self, sid: u64) -> Result<&[crate::SnapRole]> {
+        Ok(&self.sessions.session(sid)?.msg_snap_roles)
+    }
+
+    /// 会话尾锚点 token offset（只读）。
+    pub fn session_tail_at(&self, sid: u64) -> Result<Option<usize>> {
+        Ok(self.sessions.session(sid)?.tail_at)
+    }
+
+    /// 会话尾锚点快照键（只读）。
+    pub fn session_tail_snap(&self, sid: u64) -> Result<Option<crate::SnapKey>> {
+        Ok(self.sessions.session(sid)?.tail_snap)
+    }
+
+    /// 会话尾锚点（offset + 键；只读；任一缺失 = None）。
+    pub fn session_tail(&self, sid: u64) -> Result<Option<(usize, crate::SnapKey)>> {
+        let s = self.sessions.session(sid)?;
+        Ok(s.tail_at.zip(s.tail_snap))
+    }
+
+    /// 会话当前最大绝对位置（只读）。
+    pub fn session_max_pos(&self, sid: u64) -> Result<i32> {
+        Ok(self.sessions.session(sid)?.max_pos)
+    }
+
+    /// 会话 LRU 触达时间（只读；越小越老）。
+    pub fn session_last_use(&self, sid: u64) -> Result<u64> {
+        Ok(self.sessions.session(sid)?.last_use)
+    }
+
+    /// 会话 MTP 草稿链块表（只读）。
+    pub fn session_mtp_block_table(&self, sid: u64) -> Result<&[u32]> {
+        Ok(&self.sessions.session(sid)?.mtp_block_table)
+    }
+
+    /// 会话 MTP 草稿链借来的前缀页数（只读）。
+    pub fn session_mtp_inherited_pages(&self, sid: u64) -> Result<usize> {
+        Ok(self.sessions.session(sid)?.mtp_inherited_pages)
+    }
+
+    /// 会话历史守卫（只读；`guard` 语义留在 store）。
+    pub fn session_guard(&self, sid: u64, prompt: &[u32]) -> Result<bool> {
+        Ok(self.sessions.session(sid)?.guard(prompt))
+    }
+
+    /// 会话首个分叉位置（只读诊断）。
+    pub fn session_first_divergence(&self, sid: u64, prompt: &[u32]) -> Result<Option<usize>> {
+        Ok(self.sessions.session(sid)?.first_divergence(prompt))
+    }
+
+    /// 同会话本地链命中（只读；身份账不齐 = None）。
+    pub fn session_local_chain_hit(
+        &self,
+        sid: u64,
+        page: usize,
+        max_tokens: usize,
+    ) -> Result<Option<crate::ChainHit>> {
+        Ok(self
+            .sessions
+            .session(sid)?
+            .local_chain_hit(page, max_tokens))
     }
 
     /// **快照边界：推进链游标 + 在飞增量登记一次收口**。
