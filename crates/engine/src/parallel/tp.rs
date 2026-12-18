@@ -1,6 +1,6 @@
 //! **TP2 双 rank 装配面**(S4 ⑤-K2;world = 2)。
 //!
-//! 设计出处:`docs/arch/TP2-施工设计.md` §14.2(S4 分刀)/ §15.6(双 actor 形态)。
+//! 设计见 `docs/devlog/comm/tp2-design.md`（TP2 装配与双 rank 形态）。
 //!
 //! 职责四件(顺序有语义,勿重排):
 //! 1. **分档判定**(`owl_cuda::comm::peer::PeerPlan`):UUID + BAR1 + P2P 能力

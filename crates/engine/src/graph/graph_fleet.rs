@@ -1,14 +1,12 @@
-//! 图族域(2026-10-14 拆分自 running.rs:Engine 万能结构体按
-//! 状态域拆解 —— 本模块收编**全部 GraphPlan 实例**:主会话图 + spec
-//! 三族图桶形阵 + 捕获三态结果)。
+//! 图族域：收编**全部 GraphPlan 实例**（主会话图 + spec 三族图桶阵 +
+//! 捕获三态结果）。
 //!
-//! 2026-10-15 第二刀:`EngineBuilder::run()` 的四套图装配(主会话图 forward
-//! 闭包 / verify 桶形图 / fold+propose 族 / DFlash2 propose 单图)整体
-//! 下沉到本模块 —— run() 只留编排,图拓扑知识全部封装在图族域。
+//! `EngineBuilder::run()` 的图装配（主会话图 forward 闭包 / verify 桶形图 /
+//! fold+propose 族 / DFlash2 propose 单图）封装在本模块，`run()` 只留编排。
 //!
-//! 图生命周期纪律(charter A1):实例化后禁 trim/池属性变更;相位
-//! 定相(perf tag 维度)须同步全部图 —— [`GraphFleet::set_phase`] 是
-//! 唯一扇出点,禁止散点逐图设置(漏一张 = perf 归因错相)。
+//! 图生命周期纪律（charter A1）：实例化后禁 trim / 池属性变更；相位定相
+//! （perf tag 维度）须同步全部图 —— [`GraphFleet::set_phase`] 是唯一扇出点，
+//! 禁止散点逐图设置（漏一张 = perf 归因错相）。
 
 use std::sync::Arc;
 
@@ -2469,7 +2467,7 @@ impl<D: DeviceClient> GraphFleet<D> {
             // **采样接受**需要各行目标分布(原先只出 argmax ⇒ spec 臂
             // 完全不采样,请求温度/top_p/seed 失效 = 事实贪心;
             // A7 工具遵循度塌陷 + A8 不可复现的根因,见
-            // docs/arch/agent-服务面-设计与施工.md §7.11)。
+            // `docs/devlog/serving/agent-surface.md`）。
             // 仅采样档回读(贪心档零额外 D2H)。
             sc.output("logits", &logits)?;
             // 逐行 argmax ⇒ **一发**（rows 行进 grid.y；与逐行逐位相同）

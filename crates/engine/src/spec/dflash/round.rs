@@ -1,7 +1,6 @@
 //! **DFlash2 的选择面**：`dflash_select_merged`（切档 propose 的收割）+ 走格自检。
 //!
-//! M3（2026-12-14）从 `exec/draft/round.rs` 搬入；共享的 `verify_forward` 留在
-//! `exec/spec/verify.rs`（两族共用的 eager verify，不属任何族）。
+//! 共享的 `verify_forward` 在 `spec/verify.rs`（各族共用的 eager verify）。
 
 use crate::utils::f32b;
 use owl_iface::contract::{Bytes, DeviceClient, Dtype, ModelError};
@@ -242,7 +241,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             let (vals, cands_f) = (&mcand[..rows * k], &mcand[rows * k..]);
             // 设备槽是 f32 承载的 id（契约 5：词表 id < 2²⁴ 精确）
             let cands: Vec<u32> = cands_f.iter().map(|&v| v as u32).collect();
-            // 名次探针的原料（本轮边际表；`exec/spec.rs` 在 accept 后记账）
+            // 名次探针的原料（本轮边际表；`spec/round.rs` 在 accept 后记账）
             {
                 let t = self.ingress.tspec()?;
                 t.probe_vals = vals.to_vec();

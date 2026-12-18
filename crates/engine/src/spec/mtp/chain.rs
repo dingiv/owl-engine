@@ -1,8 +1,8 @@
 //! **MTP 链页表**（`mtp_blocks` 草稿池 + ring 策略）—— MTP 自己的代码（M2.5）。
 //!
-//! 为什么在 `draft/mtp/`：链页表是**两条 MTP 族**（27B `MtpPredictor` 与 Qwen4
-//! 内建 MTP）共用的同一张 `mtp_blocks` 池账，语义上属于 MTP，不属于共享层。
-//! 草稿塔族有自己的环窗口（`draft_ring`），**不走这里**。
+//! 链页表是**两条 MTP 族**（27B `MtpPredictor` 与 Qwen4 内建 MTP）共用的
+//! `mtp_blocks` 池账，语义上属于 MTP，不属于共享层。
+//! 草稿塔族有自己的环窗口（`spec/draft_ring.rs`），**不走这里**。
 //!
 //! 页面语义（搬家前原注，勿改）：`ring.table(pages)` 的值是**物理环页号**；
 //! 调用方仍按绝对位置 `bt[p/page] * page + p%page` 取 slot，所以写核/读核

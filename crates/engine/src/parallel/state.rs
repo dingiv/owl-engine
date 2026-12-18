@@ -1,42 +1,29 @@
-//! Engine:执行态引擎(请求入口;2026-10-01 拆分自 engine.rs §3)。
+//! Engine：执行态引擎与请求入口核心类型。
 //!
-//! 职责 = turn 生命周期账(submit/close/事件产出)+ pump 主循环
-//! (调度/执行分派)。分工:
-//! - 决策逻辑 = scheduler.rs(`Engine::schedule`,纯主机侧);
-//! - 设备执行 = exec.rs(execute_*/prefill_chunk/采样收口);
-//! - 状态块治理 = state.rs(StatePool:KV 池/GDN 格/快照/块表)。
+//! 职责 = turn 生命周期账（submit / cancel / 事件产出）+ pump 主循环
+//! （调度 / 执行分派）。分工：
+//! - 决策逻辑 = `sched/scheduler.rs`（`Engine::schedule`，纯主机侧）；
+//! - 设备执行 = `sched/prefill`、`sched/decode`、`sched/turn/phases`、`spec`；
+//! - 状态块治理 = `mem/state.rs`（StatePool：KV 池 / GDN 格 / 快照 / 块表）。
 //!
-//! # 结构（2026-11-30 clean-code 第二刀）
+//! # 结构
 //!
-//! `Engine` 不再直接持 10+ 个散字段，而是四个**有状态子户**：
+//! `Engine` 按状态域拆为四个部分：
 //! - [`Ingress`]：`TurnLedger`（排队 / 活跃 / 准入 / 事件队列）；
-//! - `store` / `draft` / `pending_*` / `bt_owner`：原 `Memory` 字段已直接摊回 Engine；
+//! - `store` / `draft` / `pending_*` / `bt_owner`：存储与草稿运行态；
 //! - [`DeviceSet`]：`RankDev` × 1/2 + VLM merged 缓存（logits / 图族 / 相位 /
 //!   swap / D2H 读面）；
 //! - [`Telemetry`]：`SelectRuntime` + `Housekeeping` + `ImgEvictLedger`
 //!   （B 轴 / 保洁 / 删除观测）。
 //!
 //! `Engine` 只留**跨域编排**（submit / pump / generate / 准入与压力入口）；
-//! 各户自己的读写方法在对应模块里实现。四个子户字段公开，调用方直接
-//! `engine.store` / `engine.device.xxx()` / `engine.ingress.xxx()` /
-//! `engine.telemetry.xxx()`，不再经 `Engine` 转一层访问器或转发方法。
+//! 各状态的读写方法分散在对应域模块：
+//! - `sched/turn/`：请求门面、准入、泵循环与终局收口；
+//! - `mem/`：Store 三钩子、容量腾位、快照与磁盘编排；
+//! - `spec/`：草稿装载、轮执行与 verify。
 //!
-//! 子模块文件：
-//! - [`admission`]：submit / 会话身份 / 准入保护；
-//! - [`api`]：Engine 的请求门面（tokenize + submit 重载 + 配置查询）；
-//! - [`store_runtime`]：Store 三钩子（Acquire / Release / Maintain）与池编排；
-//! - [`pool_runtime`]：容量腾位 / 快照回灌的短借用运行域；
-//! - [`snapshot_runtime`]：边界/游标快照的准入、选槽、镜像与登记（Engine 跨域方法）；
-//! - [`turn_runtime`]：abandon / cancel / complete 的终局收口（Engine 跨域方法）；
-//! - [`memory`]：驻留域方法（account/checkpoint/eviction/snapshot/transfer/
-//!   turn_release/verdict/index 子模块）；
-//! - [`eviction`] / [`transfer`]：压力缓解、宿主 staging 预热的薄门面；
-//! - [`pump`]：决策单执行 / 池保洁 / `pump` + `generate`；
-//! - [`ops`]：步预算 / N4 / 队列拒绝。
-//!
-//! 并发:M0.5 单槽串行(一次一个 turn 占 0 号槽;GDN 状态 per-turn 零化,
-//! KV 由「kv_len 窗口 + 先写后打分」语义天然隔离);真并发随调度层铺开
-//! S3 拼批换入,submit/pump 形状不变。
+//! 并发：多会话可同时排队 / 活跃；每 turn 的 GDN 状态独立，KV 按会话块链
+//! 隔离。submit / pump 的接口形状不随批处理形态改变。
 
 use owl_iface::contract::DeviceClient;
 use owl_models::tokenizer::Tokenizer;

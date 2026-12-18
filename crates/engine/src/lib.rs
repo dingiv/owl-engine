@@ -1,43 +1,28 @@
-//! owl-engine —— 编排/内存/图治理层(M0 骨架,2026-09-26 立;旧 engine
-//! 移至 engine-bak 存档,25k 行产品化残留不复用为主干,复用审计见下)。
+//! owl-engine —— 编排 / 内存 / 图治理层。
 //!
-//! 唯一设备标准 = `owl_iface::contract::DeviceClient`(线格式/回执分级/
-//! 顺序语义);模型 = owl-models 声明层(层/Model 纯描述 + 解释器执行)。
-//! engine 的存在理由:把「槽管理 + 步循环 + 图三态 + 内存预算」从每个
-//! 上层调用者手里收编为**治理对象**(charter A1 / session-plan.md)。
+//! 唯一设备标准 = `owl_iface::contract::DeviceClient`（线格式 / 回执分级 /
+//! 顺序语义）；模型 = `owl-models` 声明层（层 / Model 纯描述 + 解释器执行）。
+//! 引擎把「槽管理 + 步循环 + 图三态 + 内存预算」收编为治理对象。
 //!
-//! # 模块地图(M0)
+//! # 模块地图
 //!
-//! - [`graph_plan`]:GraphPlan 图三态编排面(P0 eager 闭环 + M1 捕获/
-//!   回放;原 `Session` 正名,见模块头命名裁定)
-//! - [`session`]:**客户端 Session**(agent 连续会话;引擎侧感知 = KV
-//!   cache 区域 + 会话 token 账。Session/Turn/Step 三层词汇权威定义)
+//! - `engine` / `loader` / `service`：生命周期门面、模型装载、服务线程与泵；
+//! - `graph`：`GraphPlan` 图三态编排与图族账；
+//! - `sched`：调度决策、准入 / 相位状态机、prefill / decode / turn 执行；
+//! - `spec`：投机解码草稿族（DFlash2 / 27B MTP / Qwen4 内建 MTP）与轮机器；
+//! - `mem`：StatePool、Store 钩子、磁盘 / 快照 / 搬移编排；
+//! - `kvmem`：KVMem 选择层与覆盖率诊断；
+//! - `parallel`：TP / PP 并行装配；`ple`：PLE 大表装载与运行态；
+//! - `vision`：VLM 请求态与图像段前缀删除；`debug` / `utils`：诊断与通用工具；
+//! - `tests*` 与 `tests/engine.e2e.rs`：单测与 e2e 场景面。
 //!
-//! # 复用审计(engine-bak → 本 crate)
-//!
-//! | 老模块 | 处置 |
-//! |---|---|
-//! | `session.rs`(464 行流程纪律) | ✅ **移植改写**:warmup 门禁/槽装填/eager 直发保留;ETensor/KernelCtx/CudaPool → TensorOps/DeviceClient |
-//! | graphplan 捕获循环(姿势 6/Governor/租约/哨兵③) | ✅ M1 移植(经 DeviceClient graph_begin/end/launch 泛化) |
-//! | `kvcache/allocator.rs` + `block_manager` | 参考重写 M1(页表/槽位治理;数据面已换 KV 直排) |
-//! | `runner` / `scheduler` / `sequence` | 挂账 M2(每卡一线程 A2.6 + continuous batching) |
-//! | `sampler` | M1(host 贪心已在 models::interpreters::generate;设备采样随 Argmax kernel) |
-//! | `loader`(gguf/safetensors/load_cache) | ❌ 废弃(owl-models loader + specs 流式装载取代) |
-//! | `models/`(candle 旧世界) | ❌ 废弃(owl-models 取代;移植母本价值已录 qwen3-mini-demo §七) |
-//! | `server` | ❌ 废弃(backends/cuda GpuClient actor 取代) |
-//! | `downloader`/`image`/`multi_node`/`transfer`/`distributed`/`env` | ❌ 产品化残留废弃(需要时按 charter 重立) |
-//!
-//! 里程碑对齐 charter:M0 骨架 → M1 图治理最小闭环 → M2 TP2 comm →
-//! M3 模型 + DFlash2 对齐线 → M4 冲刺线。
+//! 目录按域组织，每个域的 `mod.rs` 说明边界；根导出保持对外路径稳定。
 
-// ── 模块归拢(2026-11-03)──────────────────────────────────────────────
-// 目录 = **域**(与 charter / 题面词汇对齐);每个域自己的 `mod.rs` 写"什么进这里"。
-// 根只留**门面**(`engine` 构造/run/submit、`running` 执行态、`loader` 装载)
-// + 跨域叶子(`sampler`:greedy 与 spec 共用)+ 测试面。
+// ── 模块归拢 ─────────────────────────────────────────────────────────
+// 目录 = **域**；根只留门面（`engine` / `loader` / `service`）与测试面。
 //
-// **对外路径一个字都没变**:下面的 `pub use` 把域内模块重新挂回 crate 根
+// **对外路径不变**：下面的 `pub use` 把域内模块重新挂回 crate 根
 // —— 原来平铺时的 `crate::xxx` 与 `owl_engine::xxx` 全部继续有效。
-// 归拢是**物理整理**,不是接口改版。
 mod debug; // 诊断/取证:dump、探针、NaN 定位
 mod graph; // 图治理:plan(三态编排)+ fleet(图族账)
 mod kvmem; // KVMem 选择层:覆盖探针 + B 轴运行态
@@ -50,7 +35,7 @@ mod spec; // 投机解码域:草稿族 + 轮机器 + lookup
 mod utils; // 通用小工具(I/O、转换、metrics、文本)
 mod vision; // 视觉:VLM 请求态 / 塔输出缓存 / 图像段前缀删除
 
-// 测试分层(test-architecture.md):单元测试走 cfg(test);
+// 测试分层（docs/devlog/perf/test-architecture.md）：单元测试走 cfg(test);
 // e2e 场景面(源文件里的 pub async fn,无 #[test])走 feature `e2e`,
 // 由 crates/engine/tests/engine.e2e.rs 手动调用。
 #[cfg(any(test, feature = "e2e"))]
@@ -374,7 +359,7 @@ pub fn safetensors_load_plan(q: owl_shared::config::QuantScheme) -> owl_models::
 /// 本 crate 的结果别名:错误权威 = iface `ModelError`(线上一族,不另立)
 pub type Result<T> = std::result::Result<T, owl_iface::contract::ModelError>;
 
-/// **mem 域的定时探针**（`exec::mrec` 的 crate 级孪生：mem/state.rs 也要记账）。
+/// **mem 域的定时探针**（[`crate::utils::mrec`] 的 crate 级孪生：mem/state.rs 也要记账）。
 pub(crate) fn mem_mrec(tag: &str, dur: std::time::Duration) {
     owl_shared::metrics::with_metrics_store(|s| {
         s.timer_record_tag(tag, dur, file!(), line!());

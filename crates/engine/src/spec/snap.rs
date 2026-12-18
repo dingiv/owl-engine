@@ -1,6 +1,6 @@
 //! 块表写 + GDN 快照拍摄/就位。
 //!
-//! 方法挂在 `Engine`；私有辅助仍在父模块 `exec::spec`。
+//! 方法挂在 `Engine`；共享辅助来自 `spec` 模块。
 
 use super::*;
 
@@ -43,7 +43,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
     /// 命中**别人的状态** = 静默错值(定谳见 store 设计卷 §9.1)。
     /// 边界 token 段来源 = 本 turn 的完整 token 链(`prompt_ids ++ out`;
     /// prefill 期落在 prompt 内,decode 期跨到生成段)—— `fed` 单调不减。
-    /// 槽位选择/LRU 覆盖写在 StatePool::capture_snap(state.rs)。
+    /// 槽位选择/LRU 覆盖写在 `StatePool::capture_snap`（`mem/state.rs`）。
     /// **块边界事件**(唯一入口;一次算身份、三件事共用)。
     ///
     /// 三件(2026-10-19 解耦;原先全被 `snap_device_slots == 0` 一起门掉 —— **语义错**):

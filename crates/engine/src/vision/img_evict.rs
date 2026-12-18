@@ -19,7 +19,7 @@
 //! - 因此可以**无限次**丢弃旧图片缓存,没有叠转漂移,也没有周期整段重建。
 //!
 //! 位置账/拼接的唯一产地 = [`compact_positions`] / [`positions_after_splice`];
-//! 启动/执行面见 `session.rs`、`scheduler.rs`。
+//! 启动/执行面见 `sched/scheduler.rs` 与 `mem/store_ops/snapshot.rs`。
 //!
 //! # 为什么需要"重建"(不是纯 diff)
 //!

@@ -1,18 +1,13 @@
-//! GraphPlan:图三态编排面(P0/M1;`docs/arch/session-plan.md` 的新世界实现)。
+//! GraphPlan：图三态编排面（设计见 `docs/devlog/serving/session-plan.md`）。
 //!
-//! **命名裁定(2026-09-26 用户裁决)**:本类型原名 `Session`,占用了
-//! 应用层会话词汇,正名 **`GraphPlan`** —— 它是 decode 图的捕获/回放
-//! 计划(底层执行概念),与客户端 Session(会话)/ Turn(一条消息)/
-//! Step(推理段)三层应用词汇无关。客户端会话见 [`crate::session`]。
+//! 本类型是 decode 图的捕获 / 回放计划（底层执行概念），与客户端
+//! Session（会话）/ Turn（一条消息）/ Step（推理段）三层应用词汇无关。
+//! 客户端会话账在 `owl_store::{AgentSession, SessionTable}`。
 //!
-//! 编排纪律(session-plan.md §一):算子编排闭包只
-//! 只写一份,执行三态(eager/捕获/回放)由 GraphPlan 承载。
+//! 编排纪律：算子编排闭包只写一份，执行三态（eager / 捕获 / 回放）由
+//! GraphPlan 承载。数据面走 `TensorOps` 声明 + `DeviceClient`。
 //!
-//! **移植自 engine-bak/session.rs(464 行)的流程纪律**,数据面全面换代:
-//! ETensor/KernelCtx/CudaPool/捕获会话 → TensorOps 声明 + DeviceClient
-//! (唯一设备标准)。
-//!
-//! 三态(M1,2026-09-26):
+//! 三态：
 //! - **eager**:槽装填(write_block 原位)→ 闭包声明 → 计算解释器归约;
 //! - **捕获**:plan 尾部 `graph_begin` → 全输出归约(launch 入图,alloc 走
 //!   slab;捕获期 Htod/Dtoh/Sync 拒绝)→ `graph_end`;

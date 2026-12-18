@@ -1,7 +1,6 @@
-//! Engine 的 ops 功能子模块（2026-11-30 自 running.rs 按功能拆分）。
+//! Engine 的 步预算 / N4 / 队列拒绝 方法（impl 块）。
 //!
-//! 方法仍以 `Engine` 的 impl 形式存在；状态归属见 `running/mod.rs`
-//! 与 `spec/draft_ring.rs`、`mem/pending_out.rs`。
+//! 状态直接属于 `Engine` 字段，见 `parallel/state.rs`。
 
 use super::*;
 use crate::sched::{prefill_align_page, prefill_step_chunk_msg};

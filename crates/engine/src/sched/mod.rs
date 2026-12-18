@@ -5,16 +5,12 @@
 //! KVMem/B 轴在 `kvmem/`;`housekeeping` 收节拍与计数。
 //! **执行**在 `prefill/` / `decode/` / `turn/` —— 本域无 I/O、不发命令。
 
-
-
-
-
 mod attention;
 mod decode;
 mod prefill;
 pub mod turn;
 mod housekeeping;
-#[allow(dead_code)] // 准入/相位状态机:接线中(见模块头)
+#[allow(dead_code)] // 纯状态机接口部分仅供测试
 mod sched_policy;
 mod scheduler;
 

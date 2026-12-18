@@ -1,11 +1,11 @@
-// 模块级 `dead_code` 豁免在 `exec/mod.rs` 的 `mod e4_api` 声明处(单点)。
+// 模块级 `dead_code` 豁免在 `utils/mod.rs` 的 `mod e4_api` 声明处(单点)。
 //! **E4 接入面(声明;未实现)** —— 引擎域"少一次 host 往返 / 少一次排空"的接口位。
 //!
 //! ⚠️ 本模块的函数**有意**处于未接线态(声明面先就位;实现挂 E4 轮)
 //! ⇒ 模块级 `dead_code` 豁免:此处的 "never used" 是**设计事实**(见下方纪律),
 //! 不是遗漏。接线后应删掉本豁免,让编译器继续盯新的死代码。
 //!
-//! 设计出处:`docs/arch/三流事件序-设计与迁移.md` §3.2(复合口)/ §6(E4 行)。
+//! 设计背景：把引擎域的三处隐式同步改为显式复合接口。
 //! 一句话:**引擎域今天的三处隐式同步**,各有对应的显式接口位。
 //!
 //! | # | 靶面 | 今天 | E4 形态 | 收益预估 |
@@ -26,7 +26,7 @@ use owl_iface::contract::{Bytes, DeviceClient, ModelError};
 /// 形态 = `LaunchAndHarvest`:一次命令把「采样核发射 + 回读其输出块」串成
 /// 一次 actor 往返,序由 server 内部保证(设备端事件;客户端不出现流/事件/槽)。
 ///
-/// 调用方(未来):`crates/engine/src/exec/phases.rs` 的 decode_step —— 今天
+/// 调用方(未来):`crates/engine/src/sched/decode/mod.rs` 的 decode 步 —— 今天
 /// 那里是 `launch(...)` + `face.dtoh(&logits, &mut buf)`,两次往返、两次序。
 ///
 /// # Errors

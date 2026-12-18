@@ -6,8 +6,9 @@
 //! - **决策**([`Engine::schedule`],本模块):只动主机侧账
 //!   (队列/会话账/块账房/活跃 turn),**零设备 IO**,同步可单测 ——
 //!   输出 = 本 pump 步的完整计划;
-//! - **执行**(exec.rs async 面):设备侧照办(reset/快照恢复/write_bt/
-//!   prefill chunk/decode step/采样),无决策权。
+//! - **执行**（`sched/prefill` / `sched/decode` / `sched/turn` / `spec`）：
+//!   设备侧照办（reset / 快照恢复 / write_bt / prefill chunk / decode step /
+//!   采样），无决策权。
 //!
 //! ≤8 并发收缩口径(需求 §二):无抢占、无优先级、无换出 ——
 //! continuous batching 值得搬的只有档位拼批(S3)。
@@ -755,7 +756,7 @@ impl<D: DeviceClient> Engine<D> {
     /// **排队 turn 的命中重算**（2026-11-25）。
     ///
     /// `submit` 在 `session_busy` 时把 `cached_hit` 冻结为 0（见
-    /// `running.rs::submit_session_checked`），这个 0 会一直被 `facts_of_queued`
+    /// `sched/turn/admission.rs::submit_session_checked`），这个 0 会一直被 `facts_of_queued`
     /// 用于准入预算。对“第一个请求还在 decode、第二个同前缀请求已进入队列”
     /// 的场景，准入会按全量 prompt 预留，池不够时直接 no_memory；即使后来
     /// 首请求结束，也不会重算。

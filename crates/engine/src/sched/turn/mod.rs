@@ -1,7 +1,7 @@
 //! 请求面词汇:Session / Turn / Step 三层(2026-09-26 用户裁定)。
 //!
-//! - **Session**([`crate::session`]):agent 连续会话(多轮 prompt);
-//!   引擎侧感知 = KV cache 区域 + 会话 token 账;
+//! - **Session**（`owl_store::AgentSession` / `SessionTable`）：agent 连续会话
+//!   （多轮 prompt）；引擎侧感知 = KV cache 区域 + 会话 token 账；
 //! - **Turn**(本模块):用户发来一条新消息(全量 prompt)→ 一个推理
 //!   生命周期 —— 提交后入队,引擎推进至产出文本或工具调用;
 //! - **Step**:turn 内一次**推理段** —— 模型推理出工具调用 → 客户端
@@ -11,9 +11,8 @@
 //! 或一个 prefill 块),属实现细节不上层词汇。层级:Session ⊃ Turn ⊃
 //! Step ⊃ 调度步。
 //!
-//! 并发形态:M0.5 = 单槽串行(一次一个 turn 占槽;submit 非阻塞入队,
-//! pump 按事件点推进);真并发(多 turn 共 batch)随 M2 continuous
-//! batching 换入 —— 词汇与 API 形状不变,只换引擎内部。
+//! 并发形态：submit 非阻塞入队，pump 按事件点推进；多 turn 可并存 / 合批，
+//! 词汇与 API 形状不变。
 
 use std::collections::VecDeque;
 
@@ -376,8 +375,7 @@ impl TurnStats {
 }
 
 // ===========================================================================
-// turn 运行账(2026-10-14 拆分自 running.rs:Engine 万能结构体
-// 按状态域拆解 —— 本节收编**排队/活跃/ id 发号/多 token 事件队列**)
+// turn 运行账：排队 / 活跃 / turn id 发号 / 多 token 事件队列
 // ===========================================================================
 
 /// 队列中待跑的 turn(提交面快照)

@@ -114,7 +114,7 @@ pub(crate) struct RankModel {
 
 impl LoadedModel {
     /// 量化方案(装配期护栏消费面;S6 2026-10-17:TP 档暂不支持量化档,
-    /// 见 `tp.rs` 的 ④ 护栏与 `docs/arch/TP2-施工设计.md` §22)。
+    /// 见 `parallel/tp.rs` 的 ④ 护栏与 `docs/devlog/comm/tp2-design.md`）。
     pub fn quant_plan(&self) -> Option<owl_models::module::QuantPlan> {
         self.quant_plan
     }

@@ -1,6 +1,5 @@
 //! **投机解码域**：草稿器族（DFlash2 / 27B MTP / Qwen4-MTP）+ 轮机器 + 查找式草稿。
 //!
-//! 原来的 `draft/`、`spec/`、`exec/spec/` 三处投机代码在此统一定居。
 //! 子模块私有，只由本文件对外暴露有限接口。
 
 use owl_iface::contract::{Bytes, DeviceClient, Dtype, ModelError};

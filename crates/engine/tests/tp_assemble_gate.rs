@@ -1,6 +1,6 @@
 //! **S4 ⑤-K2 装配门** —— 双 rank 引擎装配(真机两卡)。
 //!
-//! 判据(设计 `docs/arch/TP2-施工设计.md` §14.2 S4e / §15.6):
+//! 判据（设计见 `docs/devlog/comm/tp2-design.md`）：
 //! 1. **形状单源**:两侧分片 spec == 全量 spec 的一半(inter/heads/gdn 头),
 //!    `hidden`/`vocab` 不切(几何闭合);
 //! 2. **staging 双块与账**:两侧同额(布局单源 `StagingLayout`)+ 领主账

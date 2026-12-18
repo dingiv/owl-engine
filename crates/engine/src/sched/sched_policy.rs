@@ -125,7 +125,7 @@ pub const RECLAIM_SAFETY_PAGES: usize = 8;
 ///
 /// # 谁用（必须只有这两处）
 ///
-/// 1. `exec/coverage.rs::reconcile_residency` 的**懒沉**门槛
+/// 1. `kvmem/coverage/residency.rs::reconcile_residency` 的**懒沉**门槛
 ///    （池空闲 ≥ 余量 ⇒ 本轮不沉，整链常驻）；
 /// 2. `scheduler.rs::plan_prefix_reuse` 的**命中面裁剪**
 ///    （`命中块 ≤ 池 − 余量`）。

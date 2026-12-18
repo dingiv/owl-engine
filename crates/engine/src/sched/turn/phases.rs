@@ -641,7 +641,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             self.pool.reset_gdn(face, gdn_slot).await?;
             // **QSA carry 也要按 seq 清零**（2026-12-17）：`carry/carry_len` 是
             // open-group 的 raw-K 尾巴，**不进快照、也不在 `reset_gdn` 的四段里**
-            // （conv_q/k/v + rec）。而它的初值是零（`state.rs` 分配处
+            // （conv_q/k/v + rec）。而它的初值是零（`mem/state.rs` 分配处
             // “零初始化 = 首 chunk 无 tail”）—— 新序列必须恢复这条不变量。
             //
             // 不清的后果：上一轮该 seq 的尾 K 还在，`carry_len` 也是旧值 ⇒
@@ -1248,7 +1248,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             // **跨会话页别名取证**(2026-11-26 立案:并发 + 前缀缓存 ⇒ 第二路崩):
             // 两路会话的链尾若落到**同一物理页**,后写者就会互踩。此探针只在本轮
             // 链增长(跨页)时打一行,带会话 id + 尾 4 页 —— 对照两路即见分晓。
-            // 门 = `step_profile`(探针零副作用,见 `exec/spec.rs` 同名注)。
+            // 门 = `step_profile`(探针零副作用,见 `spec/round.rs` 同名注)。
             if prof {
                 let n = table.len();
                 let tail: Vec<u32> = table[n.saturating_sub(4)..].to_vec();

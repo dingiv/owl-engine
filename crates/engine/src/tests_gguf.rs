@@ -7,10 +7,10 @@
 //!
 //! | 门 | 判据 | 挡住什么 |
 //! |---|---|---|
-//! | 冒烟(`gpu_gguf_4b_smoke`) | 装载过 + 出**连贯文本** + 步时合理 | 键漏接 / 错变换 / 词表错 / rope 错 / tied 头错(全是"能跑但输出垃圾") |
-//! | 对拍(`gpu_gguf_4b_greedy_vs_llamacpp`) | 同文件同 prompt greedy **逐 token** 与 llama.cpp 相同 | 数值口径漂移(权重/激活/归约序) |
-//! | TP2(`gpu_gguf_27b_tp2`) | 首 token 硬门 + 两 rank logits **逐位相同** + AR 对称 + 每 rank 半量驻留 | 分片几何(行置换 × 块对齐列切 × v-head 聚合)错 |
-//! | VLM(`gpu_gguf_{4b,27b}_vlm_image_smoke`) | mmproj 装载 + 单图 prefill 出非空文本 | 塔键映射/patch 时间片/mmproj 解量化/图像注入 |
+//! | 冒烟（`gpu_gguf_4b_smoke` / `gpu_gguf_27b_smoke`） | 装载过 + 出**连贯文本** + 步时合理 | 键漏接 / 错变换 / 词表错 / rope 错 / tied 头错（"能跑但输出垃圾"） |
+//! | 对拍（`gpu_gguf_iq4xs_0_8b_vs_q4km` / `gpu_gguf_4b_vs_hf_4b`） | 同模型不同量化 / 与 HF 参考 greedy **逐 token** 对齐 | 数值口径漂移（权重 / 激活 / 归约序） |
+//! | TP2（`gpu_gguf_27b_tp2` / `gpu_gguf_4b_tp2`） | 首 token 硬门 + 两 rank logits **逐位相同** + AR 对称 + 每 rank 半量驻留 | 分片几何（行置换 × 块对齐列切 × v-head 聚合）错 |
+//! | VLM（`gpu_gguf_{4b,27b}_vlm_image_smoke`） | mmproj 装载 + 单图 prefill 出非空文本 | 塔键映射 / patch 时间片 / mmproj 解量化 / 图像注入 |
 //!
 //! ⚠️ **为什么冒烟不是形式主义**:GGUF 档的错法**几乎全是静默错值**(行/列序、
 //! 段偏移、norm 的 ±1、乘错表)→ 输出会立刻退化成乱码/重复串。因此"连贯"
@@ -23,15 +23,9 @@ use crate::sched::turn::TurnEvent;
 use owl_macros::owl_test;
 use owl_shared::testkit::{resource, resource_ok};
 
-///
-/// 4B 档的最简引擎配置(单卡 3090 Ti;池只需装下冒烟会话)。
-///
-/// ⚠️ **两个 knob 是与外部 oracle 对拍的硬前提**:
-/// - `raw_completion = true`:否则 `submit_session` 会先 `chat_wrap`(家族
-///   ChatML)—— 而 llama.cpp 的 `/completion`(裸 prompt) 不做模板
-///   ⇒ 比的是**两个不同的输入**(2026-10-19 实测:模板态首 token = ` thinking`,
-///   裸态 = `" Paris"`,两边都"连贯"但根本不是同一道题)。
-/// - `sampler_enabled = false`:贪心(恒等门口径);temp=0 的对手也是 argmax。 **测试侧 GGUF 臂集**(2026-10-21):引擎已零 env —— 本文件把 `OWL_GGUF_*` 当**用例入参**读一次,显式落到 `EngineKnobs.env.gguf`(语义与原 env 逐字一致: 未设 = 开,`=0` = 关)。A/B 探针因此仍能在同进程逐臂切换。
+/// **测试侧 GGUF 臂集**：引擎热路径不读 env；本文件把 `OWL_GGUF_*` 当
+/// 用例入参读一次，显式落到 `EngineKnobs.env.gguf`（未设 = 开，`=0` = 关），
+/// 让 A/B 探针能在同进程逐臂切换。
 fn gguf_arms_from_env() -> owl_models::env::GgufEnv {
     let flag = |k: &str| !matches!(std::env::var(k).ok().as_deref(), Some("0"));
     owl_models::env::GgufEnv {
@@ -44,6 +38,14 @@ fn gguf_arms_from_env() -> owl_models::env::GgufEnv {
     }
 }
 
+/// 4B 档的最简引擎配置（单卡 3090 Ti；池只需装下冒烟会话）。
+///
+/// ⚠️ **两个 knob 是与外部 oracle 对拍的硬前提**：
+/// - `raw_completion = true`：否则 `submit_session` 会先 `chat_wrap`（家族
+///   ChatML）—— 而 llama.cpp 的 `/completion`（裸 prompt）不做模板
+///   ⇒ 比的是**两个不同的输入**（2026-10-19 实测：模板态首 token = ` thinking`，
+///   裸态 = `" Paris"`）。
+/// - `sampler_enabled = false`：贪心（恒等门口径）；temp=0 的对手也是 argmax。
 fn gguf_cfg(
     ordinal: usize,
     max_context_length: usize,

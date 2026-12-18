@@ -1,15 +1,11 @@
-//! 引擎测试(2026-10-01 拆分自 engine.rs §5;用例逐字保真,仅私有
-//! 字段访问改 StatePool 路径)。
+//! 引擎测试与 e2e 场景面（测试分层见 `docs/devlog/perf/test-architecture.md`）。
 //!
-//! **测试分层(2026-10-13,见 docs/arch/test-architecture.md)**:本文件只留**单元测试**
-//! (CPU/无装载,`cargo test -p owl-engine --lib`);涉及**模型装载**的场景
-//! (下方 `pub async fn gpu_*`,**无 `#[test]`**)由唯一 e2e 入口
-//! `crates/engine/tests/engine.e2e.rs` 手动调用(`--features e2e --test engine_e2e`)。
-//! 装载只做一次:`boot_08b`/`boot_27b_default` 是共享装载工厂(装载本身即一步测试)。
-//!
-//! CPU:构造/装载门禁;GPU 门控(OWL_TEST_DEVICE):双 turn 生命周期 /
-//! 会话连续 / 4k 长 ctx / W4A16 / 27B AWQ / 多会话隔离 / 前缀缓存命中 /
-//! S0 调度决策面。
+//! - **单元测试**（`#[test]` / `#[owl_test]`）：CPU 或门控 GPU 用例，
+//!   `cargo test -p owl-engine --lib` 可直接跑；GPU 用例在 `OWL_TEST_DEVICE`
+//!   未设时 skip。
+//! - **e2e 场景**（`pub async fn gpu_*` 等，无 `#[test]`）：由
+//!   `crates/engine/tests/engine.e2e.rs` 手动顺序调用（`--features e2e
+//!   --test engine_e2e`）。共享装载工厂为 `boot_08b` / `boot_27b_default`。
 
 #![allow(clippy::needless_range_loop)] // 页/维度序循环：下标同时是坐标，zip 会藏住对应关系
 use crate::utils::f32b;
@@ -3333,7 +3329,7 @@ pub async fn cpu_mock_offload_probe() {
 /// 验的是**机制**:①快照账进 `StateStore`(设备/宿主分层)②设备槽满 ⇒ 冷快照
 /// **下沉宿主**(内容留,不是丢)③宿主层快照**回灌**回设备槽(层账跟着走)
 /// ④回灌后能正常 `restore_snap` 到会话格(回灌的字节一致性由 store 侧
-/// `snap_state.rs` 的 CpuFace 门兜底;真机复用由 GPU 三门口兜底)。
+/// `crates/store/tests/snap_state.rs` 的 CpuFace 门兜底;真机复用由 GPU 三门口兜底)。
 async fn state_snapshot_probe_scenario<D: DeviceClient>(running: &mut Engine<D>) {
     // 跑一个 turn:页边界会拍快照(生成段足够长 ⇒ 跨多个 32 边界);
     // snap_device_slots=1 ⇒ churn ⇒ 冷的被挤到宿主。
@@ -3560,15 +3556,8 @@ async fn index_probe_scenario<D: DeviceClient>(running: &mut Engine<D>, expect_n
             .any(|r| r.kind == owl_store::AssetKind::Index),
         "报告应有 Index 行(host 层)"
     );
-    // 幂等:同一 fed 再跑一次采集(直接调采集口)不应重复登记
+    // 幂等：同一 fed 再跑一次采集不应重复登记
     let n0 = blocks;
-    if let Some(k) = running
-        .store
-        .index_ref()
-        .and(None::<owl_store::SnapKey>)
-    {
-        let _ = k; // 占位:幂等由采集口的 `contains` 早退保证(见 exec/spec.rs)
-    }
     assert_eq!(
         running
             .store
@@ -6709,7 +6698,7 @@ pub async fn gpu_dflash2_identity_gate_27b() {
     }
 
     /// 单轮(`spec_depth = 0` = 不投机 baseline;>0 = 投机)。
-    /// spec_depth 是 `pub(crate)` 运行时可切字段(exec/spec.rs 每轮读)。
+    /// spec_depth 是 `pub(crate)` 运行时可切字段（`spec/round.rs` 每轮读）。
     async fn round(
         running: &mut Engine<crate::GpuFace>,
         spec_depth: usize,
@@ -7380,7 +7369,6 @@ async fn cancel_queued_turn_is_precise() {
         .submit_session(Some(22), prompt_b, 8)
         .expect("submit B");
     assert_eq!(running.ingress.queue_len(), 2, "两个 turn 都应排队");
-    // 取消 B(排队中)
     let ev = running.cancel_turn(t2).await.expect("排队 turn 应可取消");
     match ev {
         TurnEvent::Failed { turn, ref err } => {
@@ -7390,9 +7378,7 @@ async fn cancel_queued_turn_is_precise() {
         other => panic!("应为 Failed,得到 {other:?}"),
     }
     assert_eq!(running.ingress.queue_len(), 1, "A 不许连坐");
-    // 幂等:再取消 = None
     assert!(running.cancel_turn(t2).await.is_none(), "重复取消应 None");
-    // A 仍能跑完(取消没伤到队列结构)
     loop {
         match running.pump().await.expect("pump") {
             TurnEvent::Completed { turn, .. } if turn == t1 => break,

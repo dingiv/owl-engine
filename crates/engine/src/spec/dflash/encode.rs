@@ -1,5 +1,5 @@
 //! **DFlash2 的 encode 面**（tap 根块延迟队列 + prefill encode）+ 两段式 propose 的
-//! `PendingPropose` 现场。M3（2026-12-14）从 `exec/draft.rs` 整块搬入。
+//! `PendingPropose` 现场。
 //!
 //! 这里只放"把 prefill 的 hidden 编码进草稿 KV"和"两段式现场"两件事；
 //! propose 单图/选择器在 `propose.rs` / `round.rs`。

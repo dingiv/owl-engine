@@ -1,6 +1,6 @@
 //! **G8-b:vs 单卡功能等价门**(vLLM `check_logprobs_close` 判据)。
 //!
-//! 设计出处:`docs/arch/TP2-施工设计.md` §19.1(vLLM 判例)/ §19.2(门表)/ §20.2 T2。
+//! 设计背景见 `docs/devlog/comm/tp2-design.md`；门表与历史实测见 `tp2-log.md`。
 //!
 //! # 判据(三档,顺序有义)
 //!

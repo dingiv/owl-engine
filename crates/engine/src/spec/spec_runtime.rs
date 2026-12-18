@@ -1,9 +1,8 @@
-//! spec(投机解码)运行域(2026-10-14 拆分自 running.rs:Engine
-//! 万能结构体按状态域拆解 —— 本模块收编**引擎级 spec 状态**:模式/深度/
-//! 草稿器/统计/诊断门/B4 分母保鲜)。
+//! spec（投机解码）运行域：引擎级 spec 状态（模式 / 深度 / 草稿器 / 统计 /
+//! 诊断门 / B4 分母保鲜）。
 //!
 //! 生命周期注记:turn 域 spec 状态(TurnSpecState,七件套)随
-//! ActiveTurn 生死,住 [`crate::turn`];本模块的字段是**跨 turn 引擎级**
+//! ActiveTurn 生死,住 [`crate::sched::turn`];本模块的字段是**跨 turn 引擎级**
 //! 的(草稿器装载一次、统计全程累计、B4 分母跨 turn 保鲜)—— 两层
 //! 不许混居,历史教训见 ActiveTurn::spec 头注(跨 turn 残留 = GDN 污染)。
 
@@ -338,7 +337,7 @@ fn depth_for_pos_of(
 }
 
 // ===========================================================================
-// spec 域装载(2026-10-15 拆分自 engine.rs run():模式裁决 + 草稿器
+// spec 域装载：模式裁决 + 草稿器
 // 装载 + 草稿 rope —— 引擎级 spec 事实的一次性收拢)
 // ===========================================================================
 
@@ -619,7 +618,7 @@ pub(crate) async fn load_spec_runtime<D: DeviceClient + 'static>(
     }
     if inp.lookup {
         // 2026-12-13：**MTP 档也吃 lookup**（抄 Strata `suffix_draft`，见
-        // `exec/spec/verify.rs::acquire_drafts` 的 MTP 分支）；仍要求有投机深度。
+        // `spec/verify.rs::acquire_drafts` 的 MTP 分支）；仍要求有投机深度。
         if !matches!(mode, SpecMode::DFlash2 | SpecMode::Mtp) {
             return Err(ModelError::Msg(format!(
                 "[spec] lookup 只服务 DFlash2/MTP，但当前模式 = {:?}（depth={}, draft={:?}）",

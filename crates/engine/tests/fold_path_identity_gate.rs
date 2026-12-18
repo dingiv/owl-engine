@@ -1,6 +1,6 @@
 //! **fold 路径恒等门（27B / 单卡）**：`fold 图` 与 `eager fold` 必须逐 token 相同。
 //!
-//! 背景（2026-11-25）：exec 拆账显示 fold 图 ≈ **1.0ms**/turn、eager fold ≈ **11.0ms**/turn
+//! 背景（2026-11-25）：拆账显示 fold 图 ≈ **1.0ms**/turn、eager fold ≈ **11.0ms**/turn
 //! （10×）。合批/并发档为了"正确优先"一律走 eager，直接吃掉 ~20ms/轮 —— 但放宽前必须先证
 //! 两条路**数值等价**。历史上观测到"fold 图在部分接受下状态写坏"（文本退化），却拿不出
 //! 可复现的判据；本门就是那个判据：**只换 fold 路径，其余全同，比逐 token 输出**。
@@ -56,23 +56,6 @@ async fn boot(dir: &str, ddir: &str) -> Engine<owl_engine::GpuFace> {
         .await
         .expect("27B 装载");
     engine.run(loaded).await.expect("27B 装配")
-}
-
-#[allow(dead_code)] // 由同文件其余测试按需启用；保留统一驱动函数
-async fn drive(r: &mut Engine<owl_engine::GpuFace>, sid: u64, prompt: &str) -> Vec<u32> {
-    let (sid, turn) = r
-        .submit_session_ex(Some(sid), prompt, MAX_NEW, true)
-        .expect("submit");
-    let plen = r.ingress.turn_prompt_len(turn).expect("prompt len");
-    loop {
-        match r.pump().await.expect("pump") {
-            TurnEvent::Completed { turn: t, .. } if t == turn => break,
-            TurnEvent::Failed { turn: t, err } => panic!("t{t} 失败: {err}"),
-            _ => {}
-        }
-    }
-    let toks = r.session_token_ids(sid).expect("session 账");
-    toks[plen..].to_vec()
 }
 
 /// **两路并发**（max_batch=2 档）：同时 submit、一起 pump。

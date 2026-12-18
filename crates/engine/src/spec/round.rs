@@ -1,14 +1,13 @@
 //! 单轮 spec 执行（准备 + execute_spec_round）。
 //!
-//! 方法挂在 `Engine`；私有辅助仍在父模块 `exec::spec`。
+//! 方法挂在 `Engine`；共享辅助来自 `spec` 模块。
 
 use super::*;
 use crate::spec::{Drafter, RoundSpec};
 
-// ⚠️ M4 起，"A3 短族"的开关不在本文件：判据与铺面全在族内
-// （`draft/qwen4_mtp/mod.rs::PROPOSE_SHORT` + `draft/qwen4_mtp/propose.rs`），
-// 运行期旋钮 = `spec.lookup_skip_propose`。旧常量（已删）留在这里会变成
-// 第二个“看起来是开关、实际无人读”的口子（2026-12-14 评审）。
+// "A3 短族"的开关不在本文件：判据在族内
+// （`spec/native_mtp/mod.rs::PROPOSE_SHORT` + `spec/native_mtp/propose.rs`），
+// 运行期旋钮 = `spec.lookup_skip_propose`。
 
 impl<D: DeviceClient> crate::engine::Engine<D> {
     /// spec 轮准备半：快照、草稿、verify 块与采样账；不做 target verify。
@@ -993,8 +992,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         // ①`act.out` 的提交在本函数更后面 ⇒ 此处 `fed` 领先 `out`,
         // `capture_gdn_snap` 的 `tokens_upto` 立刻报"token N 未喂"(实测);
         // ②即便挪到提交之后,spec 轮**大多跨过**边界、状态已过界 ⇒ 按边界键存
-        // = 静默错值。中段回卷法(用 `fold` 族把状态卷到边界再拍)见
-        // `docs/arch/agent-服务面-设计与施工.md` §9.1(5)a —— 未做。
+        // = 静默错值。中段回卷法（用 `fold` 族把状态卷到边界再拍）尚未实现。
         let _ = sid;
 
         // **延迟收割 early propose**：fold/emit 的 host 段已跑完，propose

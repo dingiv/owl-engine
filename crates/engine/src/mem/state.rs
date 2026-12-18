@@ -1520,7 +1520,7 @@ pub(crate) const M2_BATCH_VERIFY: bool = true;
 /// 图桶数同源 = `t ∈ 1..=MAX_DEPTH+1`（`fleet_faces` / `assemble` 都读它）。
 pub(crate) const QWEN4_MTP_MAX_DEPTH: usize = 4;
 
-/// DFlash2 草稿池几何(**state.rs 内单源**;数值来源 = z-lab 检查点家族定形
+/// DFlash2 草稿池几何(**本文件单源**;数值来源 = z-lab 检查点家族定形
 /// = 5 层 × 8 KV 头 × hd128)。预算项与分配项都必须从这里派生 ——
 /// 原两处各写一遍(`5*2*8*128*2` 逐 token 项 / `(8,128,5)` 分配项)。
 /// (挂账:更远的单源是草稿模型实例自己的 hkv/hd/n_layers —— 需 models 侧
@@ -2768,7 +2768,7 @@ impl StatePool {
 
     /// GDN 快照拍摄(E2c;块边界跨越时调用):会话格状态 → 槽位缓冲
     /// (D2D;每层 4 块按行宽拷贝)。同 key 覆盖写;池满 LRU 换 key。
-    /// (key 解析 = 边界覆盖块,由调用方从会话块链取;见 exec.rs)
+    /// (key 解析 = 边界覆盖块,由调用方从会话块链取;见 `spec/snap.rs`)
     /// 泄漏案探针(2026-10-10):指定 slot 的 GDN 状态区逐块 FNV。
     /// turn(slot0) 前后对比 slot1 指纹 —— 变了 = 跨 slot 写实锤。
     #[allow(dead_code)] // 泄漏案探针,仅单测消费

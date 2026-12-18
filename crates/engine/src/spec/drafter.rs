@@ -1,29 +1,21 @@
-//! **草稿器族面**（M1：MTP 与 DFlash 分道的落点）。
-//!
-//! 施工单 = `roadmap.local/2026-12-14-MTP-与-DFlash-分道-设计.md`。目标结构：
+//! **草稿器行为契约与族分派**。
 //!
 //! ```text
-//! draft/
-//!   mod.rs        ← 本文件：唯一契约 trait `Drafter` + 族模块出口
-//!   common.rs     ← **无族语义纯数据**：RoundSpec / DraftPlan / DraftOut /
+//! spec/
+//!   drafter.rs    ← 本文件：`Drafter` 行为契约 + 族分派
+//!   common.rs     ← 无族语义的纯数据：RoundSpec / DraftPlan / DraftOut /
 //!                   AcceptOut / KvStepRows（页链→槽号/可见长/RoPE 位的算术）
+//!   dflash/       ← 族①：DFlash2 独立草稿塔
 //!   mtp/          ← 族②：27B 的 nextn 头（`MtpPredictor`）
-//!                   mod/propose/chain（链页表）/prefill（prefill 链 extend）
-//!   qwen4_mtp/    ← 族③：Qwen4 35B 内建 MTP（`blk.40.nextn.*`）
+//!   native_mtp/   ← 族③：Qwen4 内建 MTP（`blk.40.nextn.*`）
 //! ```
 //!
-//! ⚠️ **两个 `Drafter` 不是一回事**（别混）：
-//! * [`crate::spec::Drafter`] = **数据枚举**（持三族的 Arc，回答"哪个族在场"），
-//!   族专面经 `DraftHead::as_*()` 下探；
-//! * 本文件的 [`Drafter`] = **行为契约**（`plan / propose / on_accept`），
-//!   轮骨架（`exec/spec/round.rs`）只认它，不认族。
+//! [`crate::spec::DraftSource`] 是**数据枚举**（持三族的 Arc，回答"哪个族在场"），
+//! 族专面经 `DraftHead::as_*()` 下探；本文件的 [`Drafter`] 是**行为契约**
+//! （`plan / propose / on_accept`），轮骨架（`spec/round.rs`）只认它，不认族。
 //!
-//! 搬家纪律（设计文档 §7）：**一次只搬一族**、**纯搬家不许改数值**、
-//! 每族保留自己的 Arc 出口（不许跨族借用）。
-//!
-//! **"自己管自己"（用户 2026-12-14 裁决）**：族的代码（链页表 / prefill extend /
-//! 相位判据）一律住在本族目录里；`common.rs` 只准放**没有族名**的纯数据与算术，
-//! 共享层（`exec/`）里不准再出现族的下探（M2.5 后 `grep -rn as_mtp exec/` = 0）。
+//! 族的代码（链页表 / prefill extend / 相位判据）一律住在本族目录里；
+//! `common.rs` 只准放没有族名的纯数据与算术，共享层不得再出现族的下探。
 
 use crate::spec::common::{AcceptOut, DraftOut, DraftPending, DraftPlan, RoundSpec};
 
@@ -39,7 +31,7 @@ pub(crate) type Result<T> = std::result::Result<T, ModelError>;
 /// **草稿族的唯一行为契约**。
 ///
 /// 为什么是"族实现 trait、共享层只调 trait"而不是继续用 `if let Some(族arc)`：
-/// 轮骨架（`exec/spec/round.rs`）里每出现一个族专符号，就多一处"改甲族碰到乙族"
+/// 轮骨架（`spec/round.rs`）里每出现一个族专符号，就多一处"改甲族碰到乙族"
 /// 的耦合（DFlash 的 taps/ring 门就长在 MTP 必经的路径上，见设计文档 §2）。
 /// 契约收口后，共享层只剩 `plan / propose / on_accept` 三个调用点。
 ///
@@ -97,7 +89,7 @@ pub(crate) trait Drafter {
 
     /// 接受之后的族内收尾（环滚动 / KV 物化 / encode；没有收尾的族 = 空实现）。
     ///
-    /// M1 的 Qwen4-MTP 是空实现、且轮骨架还没接（M3 迁 DFlash 时接上）。
+    /// 当前三族的接受后收尾均为空实现；保留接口供后续需要滚环 / 物化的族使用。
     #[allow(dead_code)]
     async fn on_accept<D: DeviceClient>(&self, eng: &mut Engine<D>, acc: &AcceptOut) -> Result<()>;
 }

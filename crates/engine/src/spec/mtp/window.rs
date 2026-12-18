@@ -4,7 +4,7 @@
 //! `[最老 sink 页] ‖ [最近 window 页]`，并给出 v2 注意力要的
 //! `visible`（压缩后的逻辑长度）。不碰写入、不改池、不重新旋转 RoPE。
 //!
-//! 语义见 `docs/arch/mtp-长上下文抗衰减-设计与施工.md` §4.2；这里保持
+//! 语义见 `docs/devlog/spec/mtp-longctx-windowed.md`；这里保持
 //! 纯函数 + 显式错误，热路径调用方负责把 `blocks` / `visible` 装进
 //! `KvBuffers` 或图输入槽。
 

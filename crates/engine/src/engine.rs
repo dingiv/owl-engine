@@ -1,34 +1,31 @@
-// 引擎面:构造(资源绑定,零执行)→ ModelLoader(模型装载)→
-// run(装配 GraphPlan + warmup,进入执行态)→ submit/pump(turn 流)。
+// 引擎面：构造（资源绑定，零执行）→ ModelLoader（模型装载）→
+// run（装配图族 + warmup，进入执行态）→ submit/pump（turn 流）。
 //
-// 生命周期(用户裁决 2026-09-26):
-// 1. [`EngineBuilder::new`] / [`EngineBuilder::on`] —— 构造:设备绑定 + 容量参数,
-//    **不执行**;
-// 2. [`EngineBuilder::loader`] —— 面向上层的 [`ModelLoader`]:模型(权重 +
-//    tokenizer + rope)按 spec 声明装载;
-// 3. [`EngineBuilder::run`] —— 模型交引擎:状态块/槽/GraphPlan 组建 + warmup,
-//    返回执行态 [`Engine`](仍不跑任何 turn);
-// 4. [`Engine::submit`] —— 提交 turn(非阻塞入队);
-//    [`Engine::pump`] —— 推进到下一个事件点(`Idle` = 队列排空)。
+// 生命周期：
+// 1. [`EngineBuilder::new`] / [`EngineBuilder::on`] —— 构造：设备绑定 + 容量参数，
+//    **不执行**；
+// 2. [`EngineBuilder::loader`] —— 面向上层的 [`ModelLoader`]：模型（权重 +
+//    tokenizer + rope）按 spec 声明装载；
+// 3. [`EngineBuilder::run`] —— 模型交引擎：状态块 / 槽 / 图族组建 + warmup，
+//    返回执行态 [`Engine`]（仍不跑任何 turn）；
+// 4. [`Engine::submit`] —— 提交 turn（非阻塞入队）；
+//    [`Engine::pump`] —— 推进到下一个事件点（`Idle` = 队列排空）。
 //
-// 依赖分工:models 主依赖零后端(纯声明层);**engine 主依赖 owl-cuda**
-// —— 绑定设备本就是引擎职责,`EngineBuilder::on` 保留任意 DeviceClient 注入
-// (CPU 测试/自定义后端)。
+// 依赖分工：models 主依赖零后端（纯声明层）；**engine 主依赖 owl-cuda**
+// —— 绑定设备本就是引擎职责，`EngineBuilder::on` 保留任意 DeviceClient 注入
+// （CPU 测试 / 自定义后端）。
 //
-// **会话接线(S0/S1,2026-09-26)**:SessionTable 入引擎 ——
-// `submit_session(Some(id), …)` = 连续会话(同会话跳过 GDN 重置；
-// 可复用面由 store 内容树回答，历史守卫失配回退全量)；
-// `submit(None)` = 临时会话终了即焚,行为同 M0.5(每 turn 全量重算)。
+// **会话接线**：SessionTable 入引擎 —— `submit_session(Some(id), …)` = 连续会话
+// （同会话跳过 GDN 重置；可复用面由 store 内容树回答，历史守卫失配回退全量）；
+// `submit(None)` = 临时会话终了即焚。
 //
-// # 模块地图(2026-10-01 拆分;原单文件 1782 行 → 六户)
+// # 模块地图
 //
-// - [`crate::engine`](self):EngineBuilder 构造面 + `run()` 装配(状态块经
-//   StatePool、图闭包、GraphPlan warmup)
-// - [`crate::loader`]:LoadedModel + ModelLoader(spec 声明驱动装载)
-// - [`crate::running`]:Engine(turn 账 + submit/pump/generate)
-// - [`crate::scheduler`]:调度决策词汇 + `schedule()` 纯主机侧决策
-// - [`crate::exec`]:执行器(设备侧照办)+ 采样收口 + decode_delta
-// - [`crate::state`]:StatePool 设备状态块治理(KV 池/GDN 格/快照/块表)
+// - `engine`（本文件）：EngineBuilder 构造面 + `run()` 装配；
+// - `loader`：LoadedModel + ModelLoader（spec 声明驱动装载）；
+// - `parallel/state.rs`：执行态 `Engine` 与请求入口；
+// - `sched`：调度决策词汇、`schedule()` 与 prefill / decode / turn 执行；
+// - `spec` / `mem` / `graph` / `kvmem` / `ple` / `vision` / `debug` / `utils`：按域拆分。
 
 use std::sync::Arc;
 
@@ -739,7 +736,7 @@ impl EngineKnobs {
             // 本函数只做 `OwlConfig` → 旋钮的字段搬运,**不读任何 env**
             // (探针档/生产档走同一条路 ⇒ 同一份配置 = 同一套条件)。
             // 测试面只保留"运行器级"env(选卡/资产路径/场景过滤),见
-            // `docs/arch/配置面-单一来源.md`。
+            // `docs/devlog/dev/config.md`。
             // 生产 = 自动(剩余显存);仅测试通过 `EngineKnobs` 直接覆写。
             pool_tokens: None,
             draft: DraftCfg {
@@ -2789,7 +2786,7 @@ fn boot_pool_floor(
         // 旧结论（"可用上下文 = 池容量、64k 起 out=1"）的根因是 **FI 的
         // `ctx_total` 口径错配**（喂核 `ctx_base+t` 绝对口径 vs 建表
         // `view_tokens+t`）⇒ 越 `indptr` 读越界页号。已修 + 硬断守卫
-        // （`exec/prefill_chunk.rs`；台账 `26-10-28-KVMem-位置定谳与三修.md` §6）。
+        // （`sched/prefill/chunk.rs`；台账 `26-10-28-KVMem-位置定谳与三修.md` §6）。
         //
         // 修后实测：108k prompt 在单卡 3090（池 47.7k）上正确答题；160k 需要
         // `workspace_per_req ≥ 8192`（可见性门 7 小节：ws4096 3/7 → ws8192 5/7
@@ -2820,7 +2817,7 @@ fn boot_post_check<D: DeviceClient>(
 ) -> Result<()> {
     // ── DFlash2 spec × 无 verify 图 = **boot 拒启**(2026-10-14 修)──
     // DFlash2 的 verify 路径**硬依赖 verify 图**(taps 取自图的输出槽,
-    // 见 `exec/spec.rs`)。捕获失败 / `[graph] no_graph = true`(含
+    // 见 `spec/verify.rs`)。捕获失败 / `[graph] no_graph = true`(含
     // eager 诊断档)下 verify 图 = None ⇒ 原行为是**首个 spec 轮
     // panic**(`dflash 模式要求 verify 图(taps 输出)`)→ 引擎线程退役
     // (实测:第二个请求收到「引擎退役」)。即"捕获失败 → eager 逃生"
@@ -3431,7 +3428,7 @@ pub(crate) fn boot_kvmem_check(cfg: &EngineConfig) -> Result<()> {
     //    ILLEGAL_ADDRESS(27B Stage2 实测)。本档**自动关 XQA 并响亮告知**。
     // **下沉的前提 = 缓存树在场**(2026-10-19 实测定谳):
     // 下沉机制 = "缓存树 + 会话双持(refs==2) → decref → 缓存独占 → 下沉";
-    // 而 `session.rs` 的 `cache_cap = if paged && prefix_cache { .. } else { 0 }`
+    // 而 Store 的前缀缓存容量 `cache_cap` 在前缀缓存关闭时为 0
     // ⇒ **prefix_cache 关着 ⇒ 缓存树禁用 ⇒ `insert_inc` 返空 ⇒ 块永远 refs==1
     // ⇒ 结构性不可沉**(实测:每 chunk 送 4 片、入树 0、下沉 0 块)。
     // 不许静默:开了 partial 却没开 prefix_cache = 配置错,拒启。

@@ -1,7 +1,7 @@
 //! **Store 运行域**：StoreHook 分派 + 容量/快照/回灌编排。
 //!
-//! 这里把 `store_hook` 与 `pool_housekeeping` 的相互回调装进短生命周期
-//! 运行域，避免借用环；状态全部直接属于 Engine 字段（store/draft/pending_*/device/ingress/telemetry）。
+//! 把 `store_hook` 与容量 / 快照 / 回灌编排装进短生命周期运行域，避免借用环；
+//! 状态全部直接属于 Engine 字段（store/draft/pending_*/device/ingress/telemetry）。
 
 use super::*;
 
@@ -360,7 +360,7 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
         // **Abort 也发**(2026-11-03):客户端中断时 KV 里已经有 `[0, fed)`
         // 的真内容,它的内容身份必须进树 —— 否则下一个同前缀请求按内容
         // 寻址命中 0 ⇒ 整段重算(真机实测 5850 tok 白算 2.39 s)。
-        // 账源由 `exec/turn_end.rs::ledger_written` 在调本钩子前写好
+        // 账源由 `mem/store_ops/turn_release.rs::ledger_written` 在调本钩子前写好
         // (中断路径已把"已写入"写回会话账)。
         // 盘索引/空转拍仍只给 TurnEnd:中断路径要便宜。
         if release.publish && self.engine.device.paged() {

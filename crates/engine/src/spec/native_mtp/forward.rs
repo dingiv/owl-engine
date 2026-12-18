@@ -40,8 +40,8 @@ pub(crate) struct Qwen4DraftIo {
     pub(crate) bt: Vec<u32>,
     /// **草稿池宽（页）**。页表按它补齐 —— 内核拿 stride 当**池页号上界门**
     /// （`phys >= max_pages` 丢 cell），链短时合法页会被成批丢
-    /// （2026-12-17 首 token 漂移案；见 `exec::qsa::pad_bt_to_pool`）。
-    /// 与图档同源：`draft/qwen4_mtp/graph.rs` 用的也是 `pool_nb()`。
+    /// （2026-12-17 首 token 漂移案；见 `sched::attention::qsa::pad_bt_to_pool`）。
+    /// 与图档同源：`spec/native_mtp/graph.rs` 用的也是 `pool_nb()`。
     pub(crate) pool_pages: usize,
 }
 

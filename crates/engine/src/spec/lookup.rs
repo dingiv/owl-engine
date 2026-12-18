@@ -223,11 +223,10 @@ pub(crate) fn fuse_lookup(drafts: &mut [u32], proposal: &LookupProposal, cfg: Lo
 // 引擎侧接线（共享草稿源：后缀 lookup 与族无关，stored/MTP/DFlash 都吃）
 // ===========================================================================
 impl<D: owl_iface::contract::DeviceClient> crate::engine::Engine<D> {
-    // (`mcnt`/`mrec` 是本模块新增接线用到的记账；保持与 exec 其它处同源)
+    // (`mcnt`/`mrec` 为本模块记账，保持与其余域同源)
     /// **本轮的 suffix lookup 提案**（历史 = 文本影子 + out + 本轮块）。
     ///
-    /// 搬家：2026-12-14 M4 从 `draft/dflash/propose.rs` 收上来（此前叫
-    /// `dflash_lookup_for_tail`）——后缀命中与草稿族无关，不该住在某一族里。
+    /// 后缀命中与草稿族无关：历史上曾叫 `dflash_lookup_for_tail`，现上收到共享层。
     /// 当前请求的 token 历史 = `prompt_ids + out`(out 末位 = 当前 token) + 本轮 verify 块 `tail`(首轮空;轮末 = `toks` = ids[0..=m],末位 bonus)。
     /// 只在 `[spec] lookup = true` 且 DFlash2 档调用。
     pub(crate) fn lookup_for_tail(&self, tail: &[u32]) -> crate::Result<Option<LookupProposal>> {

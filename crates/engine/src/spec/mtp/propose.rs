@@ -1,8 +1,7 @@
 //! **27B MTP 的三个草稿入口**（首轮 / 轮末 eager / 轮末图桶）。
 //!
-//! 从 `exec/draft/round.rs` 整族搬入（M2）。本文件只放编排；`Drafter` 实现与
-//! 相位判据在 `mod.rs`。搬家的唯一改动：族的显式下探消失（入口直接收
-//! `&MtpPredictor`）、首轮把草稿**返回**而不是写 `spec_drafts_host` 侧信道。
+//! 本文件只放编排；`Drafter` 实现与相位判据在 `mod.rs`。入口直接收
+//! `&MtpPredictor`，首轮把草稿作为返回值返回。
 
 use crate::utils::f32b;
 use owl_iface::contract::{Bytes, DeviceClient, Dtype, ModelError};

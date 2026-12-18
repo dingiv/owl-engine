@@ -1,6 +1,4 @@
 //! **DFlash2 的 propose 面**：eager propose / 单图 round / lookup / 编码。
-//!
-//! M3（2026-12-14）从 `exec/draft/propose.rs` 整块搬入（判据/算式逐字未动）。
 
 use crate::utils::f32b;
 use crate::spec::DraftHead as _;

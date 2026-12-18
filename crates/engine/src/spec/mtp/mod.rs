@@ -1,6 +1,6 @@
 //! **族②：27B 的 nextn 头（`MtpPredictor`）的草稿面**。
 //!
-//! 从 `exec/draft/round.rs` 整族搬入（M2，2026-12-14 分道）。本目录只放这一族：
+//! 目录分工：
 //!
 //! ```text
 //! mod.rs      ← 族句柄（`MtpPredictor` 本身）+ `Drafter` 实现（本文件）

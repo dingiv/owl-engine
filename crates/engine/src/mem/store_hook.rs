@@ -4,10 +4,10 @@
 //! 一起回灌）。旧的 `Acquire::Load` / `State::Resident` 双入口已删除。
 //!
 //! 本模块只放**请求与回执类型**；执行臂是
-//! [`Engine::store_hook`](crate::engine::Engine::store_hook)
-//! （在 `running.rs`，因为要访问设备/账房的私有方法）。
+//! [`Engine::store_hook`](crate::engine::Engine::store_hook)（在
+//! `mem/store_runtime.rs`）。
 //!
-//! # 当前迁移阶段（2026-10-25，Phase 1–4 全部完成）
+//! # 契约范围
 //!
 //! 已收口：
 //! - `Acquire::Capacity`：准入/增长（原 `Node::Need`）；
@@ -24,7 +24,7 @@
 //!   `Maintain::Pressure` 只在 `PoolExhausted` 后按池自由槽收缩；
 //!   metrics label 已钉住。
 //!
-//! `FIXME(store-hook)` 已清零；coverage 的 `plan_*` 是显式 diag-only。
+//! coverage 的 `plan_*` 是显式 diag-only。
 //!
 //! # 纪律
 //!
@@ -115,7 +115,7 @@ pub(crate) struct Release {
     ///
     /// - `TurnEnd` 恒 `true`;
     /// - `Abort` 分两种(见 [`ReleaseKind::Abort`]):客户端中断 `true`
-    ///   (会话账已由 `exec/turn_end.rs::ledger_written` 写成"已写入"),
+    ///   (会话账已由 `mem/store_ops/turn_release.rs::ledger_written` 写成"已写入"),
     ///   引擎错误 `false`(账面不可信 —— 发布错内容 = 静默错值)。
     pub(crate) publish: bool,
     pub(crate) turn: u64,

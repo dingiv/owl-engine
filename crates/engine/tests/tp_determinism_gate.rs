@@ -1,6 +1,6 @@
 //! **G8-a 配置内不变性门**(TP2;SGLang 判据 —— "Unique samples: 1")。
 //!
-//! 设计出处:`docs/arch/TP2-施工设计.md` §19.2(门表)/ §19.3(纪律)/ §20.2 T1。
+//! 设计背景见 `docs/devlog/comm/tp2-design.md`；门表与历史实测见 `tp2-log.md`。
 //!
 //! # 判据
 //!

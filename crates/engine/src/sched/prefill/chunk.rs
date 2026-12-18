@@ -1639,7 +1639,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             // —— 入队半必须零同步(TP 镜像块契约:对端 stage 未入队时读数 = AR 死锁)。
             // **`[probes] logit_dump`**:首 token 的 top-K(**带 id**)。
             // 必须在归块之前 —— prefill 末块走 eager 路，图槽只在捕获态
-            // 被发布(上方),而 piece 版探针不够对拍(见 perf/logit_dump.rs 头注)。
+            // 被发布(上方),而 piece 版探针不够对拍(见 debug/logit_dump.rs 头注)。
             // L4：readback（生产 logits/token **已物化之后**，只多一次 D2H）
             if probe_mode.on() {
                 let seg = t * d.hidden;

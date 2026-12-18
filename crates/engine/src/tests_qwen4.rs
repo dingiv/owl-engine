@@ -1,21 +1,13 @@
-//! Qwen4 engine TP2 真机门（2026-12-04，P0）。
+//! Qwen4 真机测试：TP1 / TP2 prefill、质量金标、AWQ / FP8 KV、GGUF、视觉与
+//! PP（两段）门。
 //!
-//! 只跑**短上下文 eager prefill**：
-//! - 两 rank 各装半份文本权重（rank0 18.95 GiB 已在模型层验证）；
-//! - `TpEngine` 装配 + `submit_session` 一次 prefill；
-//! - 判据 = turn 完成、token 非空、logits 有限（首 token 语义待 tokenizer
-//!   官方编码器接入后再钉 oracle）。
-//!
-//! 跑法（两张空闲 3090 Ti 的 BDF）：
-//! `OWL_QWEN4_FP8=<官方目录> OWL_QWEN4_TP_DEV_A=41:00.0 \
-//!  OWL_QWEN4_TP_DEV_B=42:00.0 cargo test -p owl-engine --lib \
-//!  gpu_qwen4_35b_tp2_prefill -- --nocapture`
+//! 各用例的判据、所需环境变量与跑法写在对应测试函数头注里；未设所需
+//! 环境变量时用例 skip。
 
 use crate::engine::{EngineBuilder, EngineConfig, EngineKnobs};
 use crate::parallel::TpEngine;
 use crate::engine::Engine;
 use crate::sched::turn::TurnEvent;
-use owl_iface::contract::DeviceClient;
 
 fn dev(name: &str) -> Option<usize> {
     std::env::var(name)
@@ -59,7 +51,10 @@ fn gpu_qwen4_35b_tp2_prefill() {
 /// 是否正常 —— 正常 ⇒ 分片面（MoE expert 窗口 / QSA head 切分 / PLE 复制）；
 /// 同样乱 ⇒ 单 rank 模型语义（QSA/GDN/HC/MoE/lm_head）。
 ///
-/// `OWL_QWEN4_TP_DEV_A=41:00.0 OWL_QWEN4_FP8=<dir> OWL_QWEN4_TP_GEN=6 ///  cargo test -p owl-engine --lib gpu_qwen4_35b_tp1_prefill -- --nocapture`
+/// ```bash
+/// OWL_QWEN4_TP_DEV_A=41:00.0 OWL_QWEN4_FP8=<dir> OWL_QWEN4_TP_GEN=6 \
+///   cargo test -p owl-engine --lib gpu_qwen4_35b_tp1_prefill -- --nocapture
+/// ```
 #[test]
 fn gpu_qwen4_35b_tp1_prefill() {
     let Some(oa) = dev("OWL_QWEN4_TP_DEV_A") else {
@@ -154,8 +149,7 @@ fn gpu_qwen4_quality_canary() {
     // 要复跑旧 raw 口径：`OWL_QWEN4_CANARY_RAW=1`。
     let canary_raw = std::env::var("OWL_QWEN4_CANARY_RAW").ok().as_deref() == Some("1");
     // 思考档：本门量**直接作答**的语义（24 token 预算里跑不完 think 块）。
-    // `admission` 目前直接读 env（FIXME 已在那边标记），故这里显式钉 off；
-    // 外部显式设了 `OWL_QWEN4_REASONING` 则尊重外部。
+    // 未显式指定时默认钉 off；外部显式设置则尊重外部。
     if std::env::var_os("OWL_QWEN4_REASONING").is_none() {
         std::env::set_var("OWL_QWEN4_REASONING", "off");
     }
@@ -258,8 +252,10 @@ fn gpu_qwen4_quality_canary() {
 /// 口径与 `gpu_qwen4_quality_canary` 一致（生产协议档 + effort=off），
 /// 金标片段同源；KV 档由 `OWL_QWEN4_KV=fp8|int8|f16` 决定。
 ///
-/// ```text
-/// OWL_QWEN4_AWQ=<AWQ 目录> OWL_QWEN4_TP_DEV_A=81:00.0 OWL_QWEN4_KV=fp8 ///   cargo test -p owl-engine --lib gpu_qwen4_awq_tp1_fp8kv_canary ///   --features owl-kernels/device,owl-kernels/cublas,owl-kernels/marlin -- \
+/// ```bash
+/// OWL_QWEN4_AWQ=<AWQ 目录> OWL_QWEN4_TP_DEV_A=81:00.0 OWL_QWEN4_KV=fp8 \
+///   cargo test -p owl-engine --lib gpu_qwen4_awq_tp1_fp8kv_canary \
+///   --features owl-kernels/device,owl-kernels/cublas,owl-kernels/marlin -- \
 ///   --nocapture --test-threads=1
 /// ```
 #[test]
@@ -801,7 +797,7 @@ async fn body(dir: std::path::PathBuf, oa: usize, ob: usize) {
         t_run.as_secs_f32()
     );
     // 生成长度：默认 1（P0 纯 prefill 门）；`OWL_QWEN4_TP_GEN=4` 等 = **连 decode**
-    // 一起验（QSA 的 paged decode 步表走 `phases/batch.rs`）。
+    // 一起验（QSA 的 paged decode 步表走 `sched/decode/batch.rs`）。
     let gen: usize = std::env::var("OWL_QWEN4_TP_GEN")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -1360,7 +1356,3 @@ async fn body_vision(dir: std::path::PathBuf, oa: usize, ob: Option<usize>) {
         drop(running);
     }
 }
-
-// 让泛型 `Engine<_>` 具体化（read_output_f32 在 DeviceClient 上）。
-#[allow(dead_code)]
-fn _assert_device<D: DeviceClient>() {}

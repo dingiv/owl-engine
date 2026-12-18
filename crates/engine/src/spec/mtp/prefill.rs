@@ -1,7 +1,6 @@
-//! **27B MTP 的 prefill 链 extend**（`(h_p, emb(t_{p+1})) @ p`，逐 chunk）—— MTP 自己的代码（M2.5）。
+//! **27B MTP 的 prefill 链 extend**（`(h_p, emb(t_{p+1})) @ p`，逐 chunk）。
 //!
-//! 从 `exec/draft.rs` 整块搬入：它既不是草稿塔族的 encode，也不是共享 verify，
-//! 是 27B MTP 把提示词灌进草稿链 KV 的接口。判据与调用点语义**逐字未动**。
+//! 把提示词灌进草稿链 KV；既不是草稿塔族的 encode，也不是共享 verify。
 //!
 //! 前 3 段（首轮/轮末/图桶）在 `propose.rs`；链页表在 `chain.rs`。
 

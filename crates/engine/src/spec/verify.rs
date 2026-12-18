@@ -222,7 +222,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
     /// 活跃会话块表 → 持久 bt 块(设备;StatePool::write_bt 落地,
     /// 本壳只解析会话块链)
     /// XQA 页表实时值 = **会话真块链**(`f32::from_bits(block_id)`;
-    /// XQA 核按 `const uint32_t*` 读,与 state.rs 的 init 编码同源),
+    /// XQA 核按 `const uint32_t*` 读,与 `mem/state.rs` 的 init 编码同源),
     /// 尾部补零到池 nb(与 bt8 同律:kv_lens 限界不读)。
     ///
     /// 为什么必须有它:图里若只用常量恒等链,则**只有单会话独占池**才正确 ——
@@ -853,7 +853,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             let want_lg = sampler_on && !dist_sample;
             let (tok_f, row_logits, cand_rows, accept) = if self.device.is_pipeline() {
                 // **PP（M5-b 步③）**：首段步进（只出 `h{i}`+`r{i}`）→ 逐流 `send→recv`
-                // → 末段步进 + 回读。与 decode 的 PP 臂同律（`exec/phases/decode.rs:386`）：
+                // → 末段步进 + 回读。与 decode 的 PP 臂同律（`sched/decode/mod.rs`）：
                 // `StageLink` 中转缓冲**只有一份** ⇒ **必须逐流 send→recv**（M2 定谳）。
                 // **时间轴（M5-d）**：所有 `spec.tl.vf.*` 都是"距本段起点"的偏移（ms），
                 // p50 拼起来 = 卡1 忙 → 搬运 → 卡2 忙 的真实时间轴。

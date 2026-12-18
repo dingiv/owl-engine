@@ -1,36 +1,28 @@
-//! engine 端到端入口 —— **每 crate 唯一 e2e 入口**(docs/arch/test-architecture.md §二)。
+//! engine 端到端入口 —— **每 crate 唯一 e2e 入口**
+//! （测试分层见 `docs/devlog/perf/test-architecture.md`）。
 //!
-//! 纪律(§二/§三):
-//! - 场景体住在 `crates/engine/src/tests.rs`(看得见私有项),**不挂 `#[test]`**,
-//!   以 `pub async fn` 暴露(由 feature `e2e` 门控,生产构建零改动);
-//! - 本文件是**唯一** `#[tokio::test]`,手动导入并**顺序调用**全部场景;
-//! - env **只在这里读一次**,缺失即整档 skip(场景内不再读 env 的门面在迁移中);
-//! - 无 `futures` 依赖 ⇒ 逐场景 `catch_unwind` 收集为**挂账**;现为
-//!   **串行 + 标签定位**(`[e2e] <name>` 打印后进入,失败即停在该标签处)。
+//! 纪律：
+//! - 场景体住在 `crates/engine/src/tests.rs`（看得见私有项），**不挂 `#[test]`**，
+//!   以 `pub async fn` 暴露（由 feature `e2e` 门控，生产构建零改动）；
+//! - 本文件是唯一 `#[test]` 入口，手动导入并**顺序调用**全部场景；
+//! - 入口负责通用设备 / 资源门控；按需探针的环境开关仍在各场景内读取；
+//! - 无 `futures` 依赖 ⇒ 场景串行、按标签定位（`[e2e] <name>` 打印后进入，
+//!   失败即停在该标签处）。
 //!
-//! 运行:
+//! 运行：
 //! ```bash
 //! OWL_TEST_DEVICE=41:00.0 cargo test -p owl-engine --features e2e --test engine.e2e -- --test-threads=1
-//! (27B/草稿等资源来自 `testdata/resources.toml`;见 docs/dev/fixtures.md)
 //! ```
-//! **GPU 必须串行**(pitfall §16:并行 = 多 CUDA 上下文同卡并发图捕获 → 假挂)。
+//! 27B / 草稿等资源来自 `testdata/resources.toml`（见 `docs/devlog/dev/fixtures.md`）。
+//! **GPU 必须串行**：并行会触发多 CUDA 上下文同卡并发图捕获，导致假挂。
 //!
-//! ## 装载分组(现状 / 下一步)
-//!
-//! 场景**各自装载**(改前就是如此);「一 crate 一入口」已达成(单进程/单入口/一张标签表)。
-//! **下一步(Step B)**:按 boot 期配置把场景归组,组内共用**一次**装载 ——
-//! | 组 | 场景 | 改前装载数 → 目标 |
-//! |---|---|---|
-//! | 0.8B 默认档(默认 knobs,max_context_length ≤4096) | schedule_decision_surface / two_turns / session_continuity / multi_session_isolation / prefix_cache_hit / longctx_4k | 6 → 1 |
-//! | 27B 默认档(默认 knobs,max_context_length 1024) | 27b_chat_inference / awq27b_marlin_e2e | 2 → 1 |
-//! | 独立(配置不同,不可合并) | w4a16_marlin_e2e(另一装载器)/ spec_identity_gate(Dumb 草稿)/ spec_identity_gate_27b(MTP 草稿)/ dflash2_gate(DFlash2+fp8)/ decode_marginal_bench(greedy+slots1)/ raw_completion_diag(greedy+Dumb) | 各 1 |
-//! 合并做法 = 场景签名改收 `&mut Engine<owl_engine::GpuFace>`(删各自 3 行装配),
-//! 由本入口建一次并传入。**改动面大、需逐场景核对借用**,单独立刀。
+//! 装载分组：0.8B 默认档与 27B 默认档各共享一次装载；boot 期配置不同的场景
+//! （草稿类型 / 池 / fp8 / slab 等）各自装载。
 
 use owl_engine::tests as scen;
 
 /// 场景过滤(只跑名字含子串的场景;缺省 = 全跑)。
-/// 用途:①排障单场景 ②按改动面只跑相关场景(test-architecture.md §六)。
+/// 用途：排障单场景，或按改动面只跑相关场景。
 /// 例:`OWL_E2E_ONLY=dflash2 cargo test -p owl-engine --features e2e --test engine_e2e`
 fn wanted(name: &str) -> bool {
     match owl_shared::env_reader::str("OWL_E2E_ONLY") {
@@ -66,16 +58,12 @@ macro_rules! run {
     }};
 }
 
-// ⚠️ **挂账(2026-10-16 定谳,非本仓逻辑错)**:本入口在**单进程**里连开多个
-// 引擎实例,而引擎的设备内存**从不 Free**(设计前提 = "全进程单引擎" ——
-// `vram.rs` 头注;`Bytes` 是句柄,drop 不发 `Command::Free`,归池只发生在
-// 装载收尾 `mem_pool_trim`)⇒ `vram::live` 只增不减,后续实例的
-// `StatePool::alloc` vram 治理把池夹到**几何下限**(0.8B/3080 实测:池槽 0/4)。
-// 现象:`gpu_spec_identity_gate` 套件内红"KV 块池耗尽"、单跑绿(2026-10-13 已记
-// 症状;2026-10-16 定谳 = 池被夹到 4 块,账目本身自洽)。
-// 候选修法(未拍):①收尾给引擎发 Free(`Drop for StatePool/GraphFleet`)②门档
-// `vram_budget=0` 关治理(有真 OOM 风险)③按场景拆进程。**别**用"等 live 回落"
-// 的屏障 —— 实测 20s 也不回落(它压根不释放)。
+// ⚠️ **已知限制（非本仓逻辑错）**：本入口在**单进程**里连开多个引擎实例，而
+// 引擎的设备内存从不 Free（设计前提 = 全进程单引擎，见 `crates/shared/src/vram.rs`；
+// `Bytes` 是句柄，drop 不发 `Command::Free`，归池只发生在装载收尾 `mem_pool_trim`）
+// ⇒ `vram::live` 只增不减，后续实例的 `StatePool::alloc` 治理会把池夹到**几何下限**
+// （0.8B/3080 实测：池槽 0/4），导致 `gpu_spec_identity_gate` 套件内红、单跑绿。
+// 规避：按场景拆进程。**别**用"等 live 回落"的屏障（实测 20s 也不回落）。
 
 /// **非 async 入口**:场景含图捕获的声明树走查(深递归),而入口把多层
 /// async 内联进一个 future → libtest 默认栈(8MiB)实测溢出
@@ -97,7 +85,7 @@ fn e2e() {
 }
 
 async fn e2e_body() {
-    // ── env 一次读(缺失 = 整档 skip;不再往场景里散读) ──
+    // ── 通用门控（缺失 = 整档 skip） ──
     // §18:CPU mock 档**无卡**也可入档(OWL_CPU_MOCK 在 + 无 OWL_TEST_DEVICE
     // ⇒ 只跑 CPU 档场景,GPU 场景一概不触)。
     let dev = owl_cuda::test_device_ordinal_opt();
