@@ -268,6 +268,29 @@ impl ChatRequest {
                 }
             }
         }
+        // vLLM `SamplingParams._verify_args` 同口径：惩罚参数在受理前校验，
+        // 非有限 / 越界一律 400，不许把 NaN/除零静默送进采样器。
+        if let Some(v) = self.presence_penalty {
+            if !v.is_finite() || !(-2.0..=2.0).contains(&v) {
+                return Err(format!(
+                    "presence_penalty 必须是 [-2, 2] 内的有限数(得 {v})"
+                ));
+            }
+        }
+        if let Some(v) = self.frequency_penalty {
+            if !v.is_finite() || !(-2.0..=2.0).contains(&v) {
+                return Err(format!(
+                    "frequency_penalty 必须是 [-2, 2] 内的有限数(得 {v})"
+                ));
+            }
+        }
+        if let Some(v) = self.repetition_penalty {
+            if !v.is_finite() || v <= 0.0 {
+                return Err(format!(
+                    "repetition_penalty 必须是大于 0 的有限数(得 {v})"
+                ));
+            }
+        }
         // 未支持的关键参数:明确拒(而不是当没看见)
         if let Some(n) = self.extra.get("n") {
             if n.as_u64().unwrap_or(1) > 1 {
@@ -979,5 +1002,23 @@ mod tests {
         }))
         .expect("image type request");
         assert!(image_type.has_images());
+    }
+
+    #[test]
+    fn penalty_bounds_match_vllm() {
+        for (i, (body, ok)) in [
+            (json!({"messages":[{"role":"user","content":"hi"}], "presence_penalty": 2.0}), true),
+            (json!({"messages":[{"role":"user","content":"hi"}], "presence_penalty": 2.01}), false),
+            (json!({"messages":[{"role":"user","content":"hi"}], "frequency_penalty": -2.0}), true),
+            (json!({"messages":[{"role":"user","content":"hi"}], "frequency_penalty": -2.01}), false),
+            (json!({"messages":[{"role":"user","content":"hi"}], "repetition_penalty": 0.5}), true),
+            (json!({"messages":[{"role":"user","content":"hi"}], "repetition_penalty": 0.0}), false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let r: ChatRequest = serde_json::from_value(body).expect("parse");
+            assert_eq!(r.validate().is_ok(), ok, "penalty bounds case {i}");
+        }
     }
 }

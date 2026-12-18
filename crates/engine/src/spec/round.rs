@@ -460,9 +460,9 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                     if ONCE.swap(false, Ordering::Relaxed) {
                         owl_shared::log_warn!(
                             "spec",
-                            "采样档未走 cand 候选路（图无 cand 槽或启用了全局惩罚） ⇒ \
+                            "采样档未走 cand 候选路（图无 cand 槽，或 W>1 合批 + 全局惩罚，或 top_k>32） ⇒ \
                              本轮走整行 logits host 采样，每轮约 +2.4ms。\
-                             若无全局惩罚，修法 = profile 写 `[sampling] mode = \"sampling\"` \
+                             若 profile 是 greedy 且图无 cand 槽，修法 = 写 `[sampling] mode = \"sampling\"` \
                              （cand 槽只贵 0.2ms/轮）"
                         );
                     }

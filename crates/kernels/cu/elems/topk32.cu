@@ -7,17 +7,19 @@
 // **包含全局 top-k**,否则采样分布不等价。
 //
 // 入口契约:
-//   owl_topk32_split_f16(x[vocab] f16, hist[H] u32, rep_penalty[1] f32,
-//                        vocab, nparts, rows, hist_cap, vocab_offset,
+//   owl_topk32_split_f16(x[vocab] f16,
+//                        rep_bits/out_bits/out_counts/pen_scalars/drafts 设备指针,
+//                        vocab, nparts, rows, vocab_offset, n_drafts,
 //                        tmp[2*rows*nparts*K])
 //   owl_topk32_merge_f16(tmp, nparts, rows, vocab, out[2*rows*K])
 // 输出:值区 [rows*K) + 索引区 [rows*K, 2*rows*K)(f32 过线)。
 //
-// **设备端重复惩罚(2026-10-26)**:必须在 top-K 选择**之前**施加 —— 被惩罚
-// 的重复 token 可能从第 1 名掉到第 33 名,原第 33 名必须补进候选。hist 是
-// **全局 token id**(升序去重,尾部 u32::MAX);本 rank 的 local index 经
-// `vocab_offset` 映射成全局 id。rep_penalty <= 1.0 时整段跳过(旧路径逐位
-// 不变)。rep_penalty 是**设备指针**(图输入槽内容可逐轮变,不重捕获)。
+// **设备端全局惩罚(2026-12-18,对照 vLLM penalties.py)**:必须在 top-K 选择
+// **之前**施加 —— 被惩罚的 token 可能从第 1 名掉到第 33 名,原第 33 名必须
+// 补进候选。rep_bits = prompt∪output 位图(全局 token id),out_bits/out_counts
+// = output 的位图/计数;drafts[..row] = 本行之前的 spec 草稿前缀。本 rank 的
+// local index 经 `vocab_offset` 映射成全局 id。三惩罚标量全中性时整段跳过
+// (旧路径逐位不变);标量/表是图输入槽内容,可逐轮变而不重捕获。
 // ============================================================================
 #include <cuda_fp16.h>
 

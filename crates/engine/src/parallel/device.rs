@@ -1078,7 +1078,38 @@ impl<D: DeviceClient> DeviceSet<D> {
         // P1.1:词表切档的设备 token 只是**半表局部** argmax ⇒ 用发布进会话图槽的
         // 末行半表(两 rank)拼接出全表,host argmax 重算。
         // 未切档 = 设备 token 原值(逐字节等价)。
-        let token = if self.head_split_active() {
+        //
+        // 采样档（vLLM 同律）：首 token 也必须走完整采样管线，不能用设备 argmax
+        // 代替。prefill 末块把末行 logits 发布进 session 输出槽后，这里复用
+        // `read_full_logits`（TP 词表切自动拼全表），按 prompt/空 output 施加
+        // 全局惩罚，再 temperature / top-k / top-p 采样（RNG 步号 = 0，与后续
+        // decode 的 `seed_base ^ step*C` 同构）。
+        let token = if ingress.active_turn()?.sampler_on {
+            let mut logits = self.read_full_logits("logits").await?;
+            let vocab = self.dev.boot.model.vocab_size();
+            if logits.len() < vocab {
+                return Err(ModelError::EngineInvariant {
+                    what: format!(
+                        "prefill 首 token 采样: logits 槽 {} < 全词表 {}",
+                        logits.len(),
+                        vocab
+                    ),
+                });
+            }
+            let act = ingress.active_turn()?;
+            let seed = act
+                .seed
+                .unwrap_or_else(|| act.id.wrapping_mul(0x9E3779B97F4A7C15));
+            let mut rng = seed; // 首 token = step 0
+            crate::sampling::sample_with_penalties(
+                &mut logits[..vocab],
+                &act.sampler,
+                &mut rng,
+                &act.prompt_ids,
+                &act.out,
+                &[],
+            )
+        } else if self.head_split_active() {
             let logits = self.read_full_logits("logits").await?;
             logits
                 .iter()

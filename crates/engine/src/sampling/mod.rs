@@ -217,8 +217,7 @@ pub struct SamplerCfg {
     /// 按出现次数扣分 `logits -= frequency_penalty * count`；0.0 = 关。
     pub frequency_penalty: f32,
     /// **存在惩罚**（vLLM `presence_penalty` 同语义）：已生成 output 中出现过的
-    /// token 每个扣一次 `logits -= presence_penalty`；0.0 = 关。
-    /// Qwen3.5 模型卡推荐 thinking 文本档 `presence_penalty=1.5`。
+    /// token 每个扣一次 `logits -= presence_penalty`；0.0 = 关（vLLM 缺省）。
     pub presence_penalty: f32,
 }
 
@@ -252,9 +251,10 @@ impl SamplerCfg {
 
     /// 是否有任何全局惩罚启用。
     ///
-    /// 当前设备端 topk32 快路只实现了旧的 256-token 窗口 rep_penalty；
-    /// vLLM 同语义的全局惩罚（全 prompt+output repetition / presence / frequency）
-    /// 走整行 logits 的 host 采样路，确保惩罚在 top-k 选候选**之前**精确生效。
+    /// 设备端 topk32 候选快路已实现 vLLM 同语义的全局惩罚（rep_bits /
+    /// out_bits / out_counts + 行前 draft 前缀），在 top-k 选候选之前施加；
+    /// 仅在无 cand 槽、top_k>32 或 W>1 合批等回退面才走整行 logits 的 host
+    /// 采样路（同样按 vLLM 顺序先惩罚再 temperature/top-k/top-p）。
     pub fn has_penalties(&self) -> bool {
         self.rep_penalty != 1.0
             || self.frequency_penalty != 0.0
