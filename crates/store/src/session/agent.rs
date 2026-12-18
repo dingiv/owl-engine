@@ -46,6 +46,30 @@ pub struct ImgSpan {
 
 impl ImgSpan {}
 
+/// 把 token 前缀切点向前收到**不切进任何图像段 / pad 块内部**的边界。
+///
+/// 图像段内 token 串（`<|image_pad|>` 游程等）必须整段保留：把前缀切在
+/// `start < len < end` 会留下“半张图”的 token 却丢掉 span，下一轮
+/// `positions_after_splice` / 位置账无法拼接（真机 400:
+/// “图像段跨越尾巴起点”）。pad 块是引擎插入的整页对齐空白，切在 pad
+/// 中间同样会让 `pads` 账把半块丢掉、`unpad` 对不上客户端文本。
+/// 命中跨越时退到段/块起点（多个取最早）。
+pub fn clamp_prefix_outside_images(
+    spans: &[ImgSpan],
+    pads: &[(usize, usize)],
+    len: usize,
+) -> usize {
+    let cut_span = spans
+        .iter()
+        .filter(|sp| sp.start < len && len < sp.end)
+        .map(|sp| sp.start);
+    let cut_pad = pads
+        .iter()
+        .filter(|(lo, hi)| *lo < len && len < *hi)
+        .map(|(lo, _)| *lo);
+    cut_span.chain(cut_pad).min().unwrap_or(len)
+}
+
 /// **位置三元组**(与 `MropeCfg` 的 `[T,H,W]` 同序;i32 足够覆盖 262k)。
 pub type Pos3 = [i32; 3];
 
@@ -343,7 +367,7 @@ impl AgentSession {
     ///
     /// 返回新值，调用方必须用 [`SessionTable::put`] 替换旧账 —— 不再提供
     /// `&mut self` 的 reset 公共入口。
-    pub fn reopen_chain(mut self) -> Result<Self> {
+    pub(crate) fn reopen_chain(mut self) -> Result<Self> {
         self.reset();
         // 链游标归零；L1 快照资产保留（它们是同一条对话的历史边界）。
         Ok(self)
@@ -354,7 +378,7 @@ impl AgentSession {
     /// 不再提供 `&mut self` 的 rebase:调用方必须把旧值销毁、把新值放回
     /// 会话表,避免"手里还捏着旧账引用"的半态。L1 资产属于旧链,这里
     /// 一并清掉;前缀命中的续写路径**不得**走本函数。
-    pub fn rebase(mut self) -> Self {
+    pub(crate) fn rebase(mut self) -> Self {
         self.reset();
         // 旧 tail/布局点属于旧链;内容仍可由 L2/L3 按 LRU/角色回收。
         self.tail_snap = None;
@@ -370,7 +394,7 @@ impl AgentSession {
     /// **写入当前前缀的位置账**(删除/前缀命中后、turn 收口前使用)。
     ///
     /// `positions` 必须与 `tokens` 同长;越界 = 结构错(显式拒,不静默截断)。
-    pub fn set_positions(&mut self, positions: &[[i32; 3]]) -> Result<()> {
+    pub(crate) fn set_positions(&mut self, positions: &[[i32; 3]]) -> Result<()> {
         // FIXME: 不推荐可变范式。
         if positions.len() != self.tokens.len() {
             return Err(owl_iface::contract::ModelError::EngineInvariant {
@@ -398,7 +422,7 @@ impl AgentSession {
     ///
     /// 只由 `commit_turn` 的调用点写(单一产地):spans 与 `tokens` 必须
     /// 描述同一份 prompt —— 两处各写一份 = 下一轮删除识别拿错坐标。
-    pub fn set_img_spans(&mut self, spans: Vec<ImgSpan>, pads: Vec<(usize, usize)>) {
+    pub(crate) fn set_img_spans(&mut self, spans: Vec<ImgSpan>, pads: Vec<(usize, usize)>) {
         // FIXME:  不推荐可变范式。
         self.img_spans = spans;
         self.pads = pads;
@@ -424,7 +448,7 @@ impl AgentSession {
     /// 回填账(turn 收口):KV 此刻已含「prompt 全量 + 生成段」,GDN
     /// 状态跨 turn 连续。账本 = prompt ++ generated；历史长度唯一真源
     /// 就是 `tokens.len()`。
-    pub fn commit_turn(
+    pub(crate) fn commit_turn(
         &mut self,
         prompt: &[u32],
         generated: &[u32],
@@ -469,7 +493,7 @@ impl AgentSession {
     /// `keep_tokens` 必须页对齐；本函数只改**会话账**，树上的尾块由调用方
     /// 先 `prune_branch` 掉。L1 快照/消息边界属于被删尾部 ⇒ 一并清空，
     /// 下次按 KV 前缀重新拍（GDN 快照算法独立，不复用这里的规则）。
-    pub fn truncate_prefix(&mut self, keep_tokens: usize, page: usize) -> Result<()> {
+    pub(crate) fn truncate_prefix(&mut self, keep_tokens: usize, page: usize) -> Result<()> {
         if page == 0 || !keep_tokens.is_multiple_of(page) {
             return Err(ModelError::EngineInvariant {
                 what: format!(
@@ -488,6 +512,12 @@ impl AgentSession {
                 ),
             });
         }
+        // 绝不能把前缀截到图像段内部：否则留下半张图的 token 却丢掉 span，
+        // 下一轮位置拼接会响亮 400（“图像段跨越尾巴起点”）。
+        let keep_tokens =
+            (clamp_prefix_outside_images(&self.img_spans, &self.pads, keep_tokens) / page)
+            .saturating_mul(page)
+            .min(keep_tokens);
         let keep_blocks = keep_tokens / page;
         let tail = if keep_blocks == 0 {
             None
@@ -526,7 +556,7 @@ impl AgentSession {
 impl AgentSession {
     /// **本会话最后一个持久快照边界**（关停刷盘/持久资产用）。
     #[cfg(test)]
-    pub fn persistent_snap_at(&self) -> Option<(usize, crate::SnapKey)> {
+    pub(crate) fn persistent_snap_at(&self) -> Option<(usize, crate::SnapKey)> {
         self.msg_snaps
             .iter()
             .zip(self.msg_snap_keys.iter())
@@ -545,7 +575,7 @@ impl AgentSession {
     /// 旧实现会在 80k 处截断，把 155k 的 KV 尾当垃圾丢掉 —— 下一轮只剩
     /// 80k 可复用，75k 重算（2026-12-01 3080 现场）。过期锚点必须取
     /// **最新的可复用边界**，不能拿旧 msg_snap 一票否决新 Tail。
-    pub fn latest_reusable_snap_at(&self) -> Option<(usize, crate::SnapKey)> {
+    pub(crate) fn latest_reusable_snap_at(&self) -> Option<(usize, crate::SnapKey)> {
         let msg = self
             .msg_snaps
             .iter()
@@ -572,7 +602,7 @@ impl AgentSession {
     ///
     /// 同一 turn 内 `block_table` 仍在手时，用 `block_hashes` 直接构造
     /// `ChainHit`，省一次内容树查询。返回 `None` = 身份账不齐，调用方退回共享树。
-    pub fn local_chain_hit(&self, page: usize, max_tokens: usize) -> Option<crate::ChainHit> {
+    pub(crate) fn local_chain_hit(&self, page: usize, max_tokens: usize) -> Option<crate::ChainHit> {
         let chain = self.chain.blocks();
         if page == 0 || self.block_hashes.len() != chain {
             return None;

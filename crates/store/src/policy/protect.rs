@@ -256,16 +256,27 @@ impl Store {
         snap_capacity: usize,
     ) -> Vec<crate::SnapKey> {
         let mut protect = extra_snaps.to_vec();
-        let mut active_last = 0usize;
+        let state = &self.core.snapshot.state;
+        // GPU 槽已锁死的张数 = 共享（多 holder，进不了淘汰序）+ 任一 Turn pin。
+        // 旧算式只扣 `active_last`，漏掉共享快照；4 槽档下「2 活跃 Tail + 1 共享
+        // 前缀 + 1 空闲尾快照」会把最后一张也保护掉 ⇒ 淘汰序为空 ⇒ 新 Tail/History
+        // 捕获永久 Skip（实测两路 agent 多轮 cached_tokens 卡死在旧锚点）。
+        let mut active_last_on_gpu = 0usize;
         for f in &self.turn_gate.active {
             if let Some(key) = f.last_snap {
-                active_last += 1;
+                if state.locate(key) == Some(Tier::Gpu)
+                    && !state.snap_has_any_turn_holder(key)
+                    && state.snap_holder_count(key).is_some_and(|n| n <= 1)
+                {
+                    active_last_on_gpu += 1;
+                }
                 if !protect.contains(&key) {
                     protect.push(key);
                 }
             }
         }
-        let cap = snap_capacity.saturating_sub(1 + active_last);
+        let locked_on_gpu = state.snap_locked_in_tier(Tier::Gpu);
+        let cap = snap_capacity.saturating_sub(1 + locked_on_gpu + active_last_on_gpu);
         if cap > 0 {
             let busy: std::collections::HashSet<u64> = self
                 .turn_gate
@@ -310,6 +321,22 @@ impl Store {
             (Some(a), None) => Some(a),
             (None, b) => b,
         }
+    }
+
+    /// **在飞 turn 仍依赖的快照键**（store 自持 turn 事实）。
+    ///
+    /// capture/restore 早于本 turn 的 KV 链发布：这些键的边界暂时不在树里
+    /// 是正常中间态（设计 §3.4），不是配对失守的孤儿；对账/收口必须等
+    /// turn 终局（`note_turn_finished` + Release）之后才允许强制作废。
+    pub(crate) fn live_turn_snap_keys(&self) -> std::collections::BTreeSet<crate::SnapKey> {
+        let mut out = std::collections::BTreeSet::new();
+        for f in &self.turn_gate.active {
+            out.extend(f.msg_snap_keys.iter().flatten().copied());
+            out.extend(f.last_snap);
+            out.extend(f.reuse_snap);
+            out.extend(self.core.snapshot.state.turn_snap_keys(f.turn));
+        }
+        out
     }
 
     /// **其它在飞 turn 依赖的快照键**（store 自持 turn 事实）。

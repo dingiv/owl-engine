@@ -180,9 +180,23 @@ impl StoreCore {
     /// - 驱逐收口（`false`）：只做「层内容对账」（Host 无内容 / Disk 无文件），
     ///   不因“边界 KV 恰好不在树上”删掉一张刚沉好的快照 —— 2026-12-04
     ///   引擎回归门抓到：apply_verdict 里无条件出账会把手工/边界的快照清空。
+    #[allow(dead_code)] // 测试/内部默认入口；生产经 Store 带在飞保护面调用
     pub fn reconcile_snapshot_layers(
         &mut self,
         drop_unpaired: bool,
+    ) -> StoreResult<(usize, usize)> {
+        self.reconcile_snapshot_layers_protected(
+            drop_unpaired,
+            &std::collections::BTreeSet::new(),
+        )
+    }
+
+    /// 同 [`Self::reconcile_snapshot_layers`]，但跳过 `live` 中的在飞快照
+    /// （capture 早于 KV 发布，边界暂不在树里不是孤儿）。
+    pub(crate) fn reconcile_snapshot_layers_protected(
+        &mut self,
+        drop_unpaired: bool,
+        live: &std::collections::BTreeSet<SnapKey>,
     ) -> StoreResult<(usize, usize)> {
         let mut repaired = 0usize;
         let mut fixed = 0usize;
@@ -236,7 +250,7 @@ impl StoreCore {
                     // 设备槽的最终释放归 engine；这里只让不变量报告可见。
                 }
                 Tier::Host => {
-                    if unpaired && drop_unpaired {
+                    if unpaired && drop_unpaired && !live.contains(&key) {
                         match self.snapshot.host.evict(key) {
                             Ok(_) | Err(StoreError::Unknown(_)) => {}
                             Err(e) => note(Err(e)),
@@ -245,7 +259,7 @@ impl StoreCore {
                         fixed += 1;
                         continue;
                     }
-                    if self.snapshot.host.get(key).is_none() {
+                    if !live.contains(&key) && self.snapshot.host.get(key).is_none() {
                         if self.disk.snap_disk_contains(key) {
                             match self.snapshot.state.set_tier(key, Tier::Disk) {
                                 Ok(()) => fixed += 1,
@@ -260,14 +274,14 @@ impl StoreCore {
                     }
                 }
                 Tier::Disk => {
-                    if unpaired && drop_unpaired {
+                    if unpaired && drop_unpaired && !live.contains(&key) {
                         // `snap_disk_commit_evict` 在 Disk 是最后副本时
                         // 会同步摘掉状态账；不要在这里再 drop 一次。
                         note(self.snap_disk_commit_evict(&[key]).map(|_| ()));
                         fixed += 1;
                         continue;
                     }
-                    if !self.disk.snap_disk_contains(key) {
+                    if !live.contains(&key) && !self.disk.snap_disk_contains(key) {
                         if self.snapshot.host.get(key).is_some() {
                             match self.snapshot.state.set_tier(key, Tier::Host) {
                                 Ok(()) => fixed += 1,
@@ -922,13 +936,25 @@ impl StoreCore {
     }
 
     /// **A5：快照三层账对账**（返回不一致项；空 = 干净）。
+    #[allow(dead_code)] // 测试/内部默认入口；生产经 Store 带在飞保护面调用
     pub fn check_snapshot_invariants(&self) -> Vec<String> {
+        self.check_snapshot_invariants_except(&std::collections::BTreeSet::new())
+    }
+
+    /// 同 [`Self::check_snapshot_invariants`]，但 `live` 中的在飞快照跳过
+    /// 配对失守报告（边界要等 turn 终局发布）。
+    pub(crate) fn check_snapshot_invariants_except(
+        &self,
+        live: &std::collections::BTreeSet<SnapKey>,
+    ) -> Vec<String> {
         let mut out = Vec::new();
         for (key, tier) in self.snapshot.state.snapshot_tiers() {
             match self.carrier_of(key.boundary()) {
                 Ok(_) => {}
                 Err(StoreError::Unknown(_)) => {
-                    out.push(format!("快照无 KV 边界（配对失守）: {key:?}"));
+                    if !live.contains(&key) {
+                        out.push(format!("快照无 KV 边界（配对失守）: {key:?}"));
+                    }
                 }
                 Err(e) => out.push(format!("快照边界查询失败 {key:?}: {e}")),
             }

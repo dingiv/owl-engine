@@ -35,7 +35,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         // 活跃 turn 的最新恢复点不能被同会话的 Replace 顶掉。
         let mut protect_admit: Vec<owl_store::SnapKey> = Vec::new();
         if let Ok(act) = self.ingress.active_turn() {
-            if let Some(k) = act.last_snap {
+            if let Some((_, k)) = self.store.active_turn_last_snap(act.id) {
                 protect_admit.push(k);
             }
         }
@@ -67,7 +67,8 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                 owl_shared::metrics::with_metrics_store(|m| {
                     m.counter_add("snap.admit.replace", 1, file!(), line!());
                 });
-                self.displace_snap_for_admit(sid, victim).await?;
+                // capture 在请求关键路径上：只出账腾位，不做 D2H/写盘（TTFT 红线）。
+                self.displace_snap_for_admit(sid, victim, false).await?;
             }
         }
         let slot = match self
@@ -136,17 +137,13 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         // **P1-2 / A3**:本 turn 的最新边界进入显式硬 pin。
         // capture 成功后替换旧 pin：先 pin 新键，再释放旧键。
         let at = full_blocks.saturating_mul(self.device.page());
-        let (turn_id, old_snap) = {
-            let act = self.ingress.active_turn()?;
-            (act.id, act.last_snap)
-        };
+        let turn_id = self.ingress.active_turn()?.id;
+        let old_snap = self
+            .store
+            .active_turn_last_snap(turn_id)
+            .map(|(_, key)| key);
         self.replace_turn_snap(turn_id, old_snap, Some(key))?;
-        {
-            let act = self.ingress.active_turn_mut()?;
-            act.last_snap = Some(key);
-            act.last_snap_at = Some(at);
-        }
-        self.sync_active_turn_gate();
+        self.store.note_turn_active_last_snap(turn_id, key, at)?;
         Ok(true)
     }
 
@@ -202,12 +199,9 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             // （turn 末 Dense 尾锚点通常在最后一个消息边界之后，不匹配 = 正常）。
             let page = self.device.page1();
             let at = full_blocks * page;
-            if let Ok(act) = self.ingress.active_turn_mut() {
-                if let Ok(i) = act.msg_snaps.binary_search(&at) {
-                    act.msg_snap_keys[i] = Some(key);
-                }
+            if let Ok(act) = self.ingress.active_turn() {
+                self.store.note_turn_active_snap_key(act.id, at, key)?;
             }
-            self.sync_active_turn_gate();
             owl_shared::log_info!(
                 "snap",
                 "cursor 补拍:session={sid:#x} 边界 {full_blocks} 块 的快照已就位(role={role:?})"

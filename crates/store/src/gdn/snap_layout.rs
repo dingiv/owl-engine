@@ -277,6 +277,72 @@ impl Store {
         })
     }
 
+    /// **活跃 turn 的快照布局重算**：从 store 自持的 active 布局读取执行副本，
+    /// 算出目标布局与 drop 票。engine 只执行设备释放，随后调用
+    /// `commit_active_turn_snap_layout` 把结果写回 store。
+    pub fn reconcile_active_turn_snap_layout(
+        &mut self,
+        turn: u64,
+        session: u64,
+        page: usize,
+        prompt_end: usize,
+        matched: usize,
+    ) -> crate::StoreResult<TurnSnapLayout> {
+        let (old_points, old_keys, old_tail, reuse_anchor) = self
+            .turn_gate
+            .active
+            .iter()
+            .find(|a| a.turn == turn)
+            .map(|a| {
+                (
+                    a.msg_snaps.clone(),
+                    a.msg_snap_keys.clone(),
+                    a.last_snap
+                        .and_then(|key| a.last_snap_at.map(|at| (at, key))),
+                    a.reuse_snap
+                        .zip(a.reuse_snap_at)
+                        .filter(|(_, at)| *at > 0)
+                        .map(|(key, at)| (at, key)),
+                )
+            })
+            .ok_or_else(|| {
+                crate::StoreError::Invariant(format!(
+                    "reconcile_active_turn_snap_layout: 活跃 turn {turn} 不在账"
+                ))
+            })?;
+        let active_session = self
+            .turn_gate
+            .active
+            .iter()
+            .find(|a| a.turn == turn)
+            .map(|a| a.session)
+            .unwrap_or(0);
+        if active_session != session {
+            return Err(crate::StoreError::Invariant(format!(
+                "reconcile_active_turn_snap_layout: turn {turn} 会话不符 active={active_session} 请求={session}"
+            )));
+        }
+        let tail_at = old_tail
+            .map(|(at, _)| at)
+            .filter(|at| *at > prompt_end)
+            .unwrap_or(prompt_end);
+        self.apply_turn_snap_layout(
+            session,
+            &TurnSnapLayoutInput {
+                page,
+                tail_at,
+                matched,
+                candidates: &old_points,
+                working: Some((&old_points, &old_keys)),
+                old_tail,
+                reuse_anchor,
+                // turn 末的执行副本坐标就是本 turn 自己的坐标，可映射。
+                offset_carry: true,
+                carry_until: 0,
+            },
+        )
+    }
+
     /// **提交快照布局**：把 `plan_turn_snap_layout` 选中的键重分类到会话
     /// holder/角色。`plan_*` 自身零副作用；engine 拿到计划后调用本方法改账。
     ///

@@ -594,44 +594,31 @@ impl<D: DeviceClient> Engine<D> {
     /// 按 v4 规则重算活跃 turn 的 Tail/History 布局，删除不在目标集合里的
     /// 旧持久键（当前正在拍的最新尾已加入布局，不会被删）。
     pub(crate) async fn reconcile_active_snap_layout(&mut self) -> Result<usize> {
-        let (turn_id, session_id, old_points, old_keys, old_tail, cached_start, reuse_tail) = {
+        let page = self.device.page();
+        let (turn_id, session_id, cached_start, prompt_end) = {
             let act = self.ingress.active_turn()?;
             (
                 act.id,
                 act.session_id,
-                act.msg_snaps.clone(),
-                act.msg_snap_keys.clone(),
-                act.last_snap_at.zip(act.last_snap),
                 act.cached_start,
-                act.reuse_snap
-                    .filter(|_| act.reuse_snap_at > 0)
-                    .map(|k| (act.reuse_snap_at, k)),
+                act.prompt_ids.len() / page * page,
             )
         };
-        let page = self.device.page();
-        let prompt_end = self.ingress.active_turn()?.prompt_ids.len() / page * page;
-        let tail_at = old_tail
-            .map(|(at, _)| at)
-            .filter(|at| *at > prompt_end)
-            .unwrap_or(prompt_end);
-        // **唯一产地**：store 算布局、复用锚点必留、carry/补键、保护面/reclassify、
-        // 布局外旧键出票。engine 只执行设备释放并把结果写回 turn 账。
+        let old_tail_key = self
+            .store
+            .active_turn_last_snap(turn_id)
+            .map(|(_, key)| key);
+        // **唯一产地**：store 从自持 active 布局读执行副本，算布局、复用锚点
+        // 必留、carry/补键、保护面/reclassify、布局外旧键出票。engine 只执行
+        // 设备释放，并把结果写回 store。
         let layout = self
             .store
-            .apply_turn_snap_layout(
+            .reconcile_active_turn_snap_layout(
+                turn_id,
                 session_id,
-                &owl_store::TurnSnapLayoutInput {
-                    page,
-                    tail_at,
-                    matched: cached_start,
-                    candidates: &old_points,
-                    working: Some((&old_points, &old_keys)),
-                    old_tail,
-                    reuse_anchor: reuse_tail,
-                    // turn 末的执行副本坐标就是本 turn 自己的坐标，可映射。
-                    offset_carry: true,
-                    carry_until: 0,
-                },
+                page,
+                prompt_end,
+                cached_start,
             )
             .map_err(|e| ModelError::Msg(format!("快照布局: {e}")))?;
         if layout.degraded {
@@ -679,18 +666,17 @@ impl<D: DeviceClient> Engine<D> {
         // A3：last_snap 换键 ⇒ 替换 Turn pin（先 pin 新，再释放旧）。
         self.replace_turn_snap(
             turn_id,
-            old_tail.map(|(_, key)| key),
+            old_tail_key,
             last_actual.map(|(_, key)| key),
         )?;
-        {
-            let act = self.ingress.active_turn_mut()?;
-            act.msg_snaps = layout.points;
-            act.msg_snap_roles = layout.roles;
-            act.msg_snap_keys = layout.keys;
-            act.last_snap = last_actual.map(|(_, key)| key);
-            act.last_snap_at = last_actual.map(|(at, _)| at);
-        }
-        self.sync_active_turn_gate();
+        self.store.commit_active_turn_snap_layout(
+            turn_id,
+            &layout.points,
+            &layout.roles,
+            &layout.keys,
+            last_actual.map(|(_, key)| key),
+            last_actual.map(|(at, _)| at),
+        )?;
         if layout.reclassified > 0 || layout.reclass_miss > 0 || dropped > 0 {
             owl_shared::metrics::with_metrics_store(|m| {
                 m.counter_add(
@@ -712,19 +698,20 @@ impl<D: DeviceClient> Engine<D> {
         Ok(dropped)
     }
 
-    /// **准入替换时优先保内容**（2026-11-27 ABA 修复）。
+    /// **准入替换/选槽腾位**：`allow_offload` 为真（restore）时优先保内容，
+    /// 把 Durable 快照下沉宿主/盘；为假（capture 请求路径）时**零 I/O**，
+    /// 只释放 holder/出账并清设备槽，绝不触发 159MiB D2H。
     ///
-    /// `admit_snap` 的 `Replace` 只描述“设备槽要腾一个”，不代表内容该丢。
-    /// Durable 快照必须先去宿主/磁盘；只有 offload 失败才回退到真丢。
-    /// 旧实现直接 `drop_snap_asset_for_admit`，B 进场时会把 A 的 tail 快照
-    /// 逐掉 ⇒ A 的 KV 单独留在设备/宿主也无法复用，ABA 回到 A 必然 miss。
+    /// `admit_snap` 的 `Replace` 只描述“设备槽要腾一个”；restore 路径内容
+    /// 有回灌价值（ABA 修复），capture 路径按 TTFT 红线只丢可重算旧快照。
     pub(crate) async fn displace_snap_for_admit(
         &mut self,
         session_id: u64,
         key: owl_store::SnapKey,
+        allow_offload: bool,
     ) -> Result<()> {
         let durable = self.store.snap_durability(key) == Some(owl_store::SnapDurability::Durable);
-        if durable {
+        if durable && allow_offload {
             if let Some(slot) = self.device.dev.pool.snap_slot_of(key) {
                 // **账说 Host/Disk、池里却还绑着设备槽 = 镜像残留**。
                 // 内容已经在更冷层，直接释放设备槽即可；再调 `snap_offload`

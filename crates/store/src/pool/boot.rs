@@ -258,7 +258,9 @@ impl Store {
         &mut self,
         drop_unpaired: bool,
     ) -> crate::StoreResult<(usize, usize)> {
-        self.core.reconcile_snapshot_layers(drop_unpaired)
+        let live = self.live_turn_snap_keys();
+        self.core
+            .reconcile_snapshot_layers_protected(drop_unpaired, &live)
     }
 
     /// 注入 boot 显存计划（与预算入参交叉校验）。
@@ -632,14 +634,20 @@ impl Store {
         self.core.snapshot.state.snapshot_tiers()
     }
 
-    /// 快照孤儿（内容与层账不一致的条目）。
+    /// 快照孤儿（内容与层账不一致的条目；在飞 turn 的未发布边界不算孤儿）。
     pub fn snap_orphans(&self) -> Vec<(crate::SnapKey, crate::Tier)> {
-        self.core.snap_orphans()
+        let live = self.live_turn_snap_keys();
+        self.core
+            .snap_orphans()
+            .into_iter()
+            .filter(|(key, _)| !live.contains(key))
+            .collect()
     }
 
-    /// 快照三层账不变量检查（空 = 干净）。
+    /// 快照三层账不变量检查（空 = 干净；跳过在飞 turn 未发布的边界配对）。
     pub fn check_snapshot_invariants(&self) -> Vec<String> {
-        self.core.check_snapshot_invariants()
+        let live = self.live_turn_snap_keys();
+        self.core.check_snapshot_invariants_except(&live)
     }
 
     /// 给 turn 加快照 holder。

@@ -57,13 +57,18 @@ impl<D: DeviceClient> Engine<D> {
         // ② 活跃集:逐 turn 求目标 token(引擎相位/投机事实),缺口由 store 算。
         let mut targets: Vec<(u64, usize)> = Vec::with_capacity(self.ingress.active_len());
         for act in self.ingress.actives() {
+            let snap_points = self.store.active_turn_snap_points(act.id).ok_or_else(|| {
+                ModelError::EngineInvariant {
+                    what: format!("活跃 turn {} 的快照布局不在 store 账", act.id),
+                }
+            })?;
             let target = match prefill_step_chunk_msg(
                 act.fed,
                 act.prompt_ids.len(),
                 self.boot.cfg.prefill_chunk,
                 crate::engine::PREFILL_TAIL_MERGE,
                 prefill_align_page(self.boot.cfg.knobs.prefix_cache, self.device.page()),
-                &act.msg_snaps,
+                snap_points,
                 &act.evict_snaps,
                 crate::engine::SNAP_MSG_MIN_SPAN,
             ) {

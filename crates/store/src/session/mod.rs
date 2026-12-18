@@ -129,7 +129,8 @@ pub struct TurnSnapLayout {
     pub missing_anchors: usize,
 }
 
-pub use agent::{AgentSession, ImgSpan, Pos3};
+pub(crate) use agent::{clamp_prefix_outside_images, AgentSession};
+pub use agent::{ImgSpan, Pos3};
 pub use table::{carry_msg_snap_keys, SessionAssets, SessionTable, MATCH_TAIL_TOLERANCE};
 
 // ===========================================================================
@@ -226,6 +227,8 @@ impl Default for SessionPrefixEval {
 /// engine 只负责算新链/位置账；旧 target/MTP 表的摘除与释放留在 Store，
 /// 避免调用方同时持有会话、target 块账房和 MTP 块账房三把可变引用。
 pub struct ImageGapCommit {
+    /// 发起本次 leave-gap 的排队 turn（布局写回排队账用；必须与 `sid` 同会话）。
+    pub turn: u64,
     /// 新链的逐块内容身份（与 `block_table` 等长）。
     pub block_hashes: Vec<crate::ChainHash>,
     /// 新链覆盖的 prompt 前缀（padded token）。
@@ -284,9 +287,11 @@ pub struct SnapBoundaryAdvance {
 
 /// **turn 收口时的会话账提交包**（`Store::commit_turn_ledger`）。
 ///
-/// 引用字段由调用方持有；Store 只在 `&mut AgentSession` 上落账，不再把
-/// `session_mut` 借给 engine。
+/// 引用字段由调用方持有；快照布局/尾锚点由 store 自持的 active turn_gate
+/// 按 `turn` 读取，engine 不能另传一套镜像数组。
 pub struct TurnLedgerCommit<'a> {
+    /// 正在收口的活跃 turn id（store 据此读自持的快照布局）。
+    pub turn: u64,
     /// 本 turn 的完整 prompt。
     pub prompt_ids: &'a [u32],
     /// 本 turn 生成段。
@@ -297,40 +302,110 @@ pub struct TurnLedgerCommit<'a> {
     pub img_spans: Vec<ImgSpan>,
     /// pad 区间账。
     pub img_pads: Vec<(usize, usize)>,
-    /// 最后一张快照。
-    pub last_snap: Option<crate::SnapKey>,
-    /// 最后一张快照的 token offset。
-    pub last_snap_at: Option<usize>,
-    /// 持久快照布局点。
-    pub msg_snaps: Vec<usize>,
-    /// 与 `msg_snaps` 同序的角色。
-    pub msg_snap_roles: Vec<crate::SnapRole>,
-    /// 与 `msg_snaps` 同序的键。
-    pub msg_snap_keys: Vec<Option<crate::SnapKey>>,
 }
 
 /// **中断前缀落账包**（`Store::commit_written_prefix`）。
+///
+/// engine 只报**完整事实**（请求写入到 fed、完整位置/图像/pad）；
+/// 快照布局取自 store 自持的 active turn_gate，边界 clamp（不切半张图/半块 pad）、
+/// 过滤（只留前缀内段/布局点）与尾锚点选择全部由 store 内部完成。
 pub struct WrittenPrefixCommit<'a> {
+    /// 正在中断收口的活跃 turn id（store 据此读自持的快照布局）。
+    pub turn: u64,
     /// 本 turn 的完整 prompt。
     pub prompt_ids: &'a [u32],
-    /// 实际写入的 prompt 前缀长度。
-    pub written: usize,
-    /// 位置账。
+    /// 请求写入的 prompt 前缀长度（= act.fed.min(prompt.len())，未 clamp）。
+    pub requested_written: usize,
+    /// 位置账（完整 prompt）。
     pub positions: &'a [[i32; 3]],
-    /// 图像段账。
+    /// 完整图像段账（未过滤）。
     pub img_spans: Vec<ImgSpan>,
-    /// pad 区间账。
+    /// 完整 pad 区间账（未过滤）。
     pub img_pads: Vec<(usize, usize)>,
-    /// 最后一张快照。
-    pub last_snap: Option<crate::SnapKey>,
-    /// 最后一张快照的 token offset。
-    pub last_snap_at: Option<usize>,
-    /// 持久快照布局点。
-    pub msg_snaps: Vec<usize>,
-    /// 与 `msg_snaps` 同序的角色。
-    pub msg_snap_roles: Vec<crate::SnapRole>,
-    /// 与 `msg_snaps` 同序的键。
-    pub msg_snap_keys: Vec<Option<crate::SnapKey>>,
+}
+
+/// 历史账公共不变量校验（写账前，失败不改任何字段）。
+fn validate_media_ledger(
+    what: &str,
+    sid: u64,
+    token_len: usize,
+    spans: &[ImgSpan],
+    pads: &[(usize, usize)],
+) -> Result<()> {
+    let mut cursor = 0usize;
+    let mut pad_total = 0usize;
+    for &(lo, hi) in pads {
+        if lo >= hi || hi > token_len || lo < cursor {
+            return Err(ModelError::EngineInvariant {
+                what: format!(
+                    "{what}: session={sid} pad [{lo},{hi}) 非法(token_len={token_len}, cursor={cursor})"
+                ),
+            });
+        }
+        cursor = hi;
+        pad_total = pad_total.saturating_add(hi - lo);
+    }
+    let visible = token_len.saturating_sub(pad_total);
+    let mut prev_end = 0usize;
+    for sp in spans {
+        if sp.start >= sp.end || sp.end > token_len || sp.start < prev_end {
+            return Err(ModelError::EngineInvariant {
+                what: format!(
+                    "{what}: session={sid} 图像段 [{},{}) 非法(token_len={token_len}, prev_end={prev_end})",
+                    sp.start, sp.end
+                ),
+            });
+        }
+        if sp.text_start >= sp.text_end || sp.text_end > visible {
+            return Err(ModelError::EngineInvariant {
+                what: format!(
+                    "{what}: session={sid} 图像段文本坐标 [{},{}) 非法(visible={visible})",
+                    sp.text_start, sp.text_end
+                ),
+            });
+        }
+        prev_end = sp.end;
+    }
+    Ok(())
+}
+
+fn validate_snap_layout(
+    what: &str,
+    sid: u64,
+    max_at: usize,
+    points: &[usize],
+    roles: &[crate::SnapRole],
+    keys: &[Option<crate::SnapKey>],
+) -> Result<()> {
+    if points.len() != roles.len() || points.len() != keys.len() {
+        return Err(ModelError::EngineInvariant {
+            what: format!(
+                "{what}: session={sid} 快照布局三列不等长 points={} roles={} keys={}",
+                points.len(),
+                roles.len(),
+                keys.len()
+            ),
+        });
+    }
+    let mut prev = 0usize;
+    for (i, &at) in points.iter().enumerate() {
+        if at > max_at {
+            return Err(ModelError::EngineInvariant {
+                what: format!(
+                    "{what}: session={sid} 布局点[{i}]={at} 超出前缀上限 {max_at}"
+                ),
+            });
+        }
+        if i > 0 && at < prev {
+            return Err(ModelError::EngineInvariant {
+                what: format!(
+                    "{what}: session={sid} 布局点非升序 i={i} at={at} prev={prev}"
+                ),
+            });
+        }
+        prev = at;
+    }
+    Ok(())
 }
 
 
@@ -380,11 +455,17 @@ impl Store {
     ///
     /// 所有下标/槽号先全量校验，再统一写入；失败不留半截表。占位槽
     /// (`HOST_PLACEHOLDER`) 合法，真槽必须落在设备池容量内。
-    pub fn patch_block_slots(&mut self, sid: u64, patches: &[(usize, u32)]) -> Result<()> {
+    /// engine 只报**实际回灌/回滚的槽事实**（`(块下标, 内容身份, 槽)`）；
+    /// store 校验身份与下标后写入块表。engine 不得自行改 `block_table`。
+    pub fn patch_block_slots(
+        &mut self,
+        sid: u64,
+        patches: &[(usize, crate::ChainHash, u32)],
+    ) -> Result<()> {
         let total = self.core.kv_blocks.slots_total();
         let s = self.sessions.session_mut(sid)?;
         let mut seen = std::collections::BTreeSet::new();
-        for (idx, slot) in patches {
+        for (idx, hash, slot) in patches {
             if *idx >= s.block_table.len() {
                 return Err(ModelError::EngineInvariant {
                     what: format!(
@@ -398,13 +479,22 @@ impl Store {
                     what: format!("patch_block_slots: session={sid} 下标 {idx} 重复"),
                 });
             }
+            if s.block_hashes.get(*idx) != Some(hash) {
+                return Err(ModelError::EngineInvariant {
+                    what: format!(
+                        "patch_block_slots: session={sid} 下标 {idx} 身份不符(账 {:?} / 报 {:?})",
+                        s.block_hashes.get(*idx),
+                        hash
+                    ),
+                });
+            }
             if !crate::KvBlockStore::is_host_placeholder(*slot) && *slot as usize >= total {
                 return Err(ModelError::EngineInvariant {
                     what: format!("patch_block_slots: session={sid} 槽 {slot} 越界(共 {total} 槽)"),
                 });
             }
         }
-        for (idx, slot) in patches {
+        for (idx, _, slot) in patches {
             s.block_table[*idx] = *slot;
         }
         Ok(())
@@ -754,6 +844,14 @@ impl Store {
                 ),
             });
         }
+        if hashes[m - 1] != tail {
+            return Err(ModelError::EngineInvariant {
+                what: format!(
+                    "commit_session_prefix: session={sid} tail={tail:?} ≠ hashes[m-1]={:?}",
+                    hashes[m - 1]
+                ),
+            });
+        }
         self.core
             .carrier_of(tail)
             .map_err(|e| ModelError::EngineInvariant {
@@ -837,6 +935,60 @@ impl Store {
                 ),
             });
         }
+        if c.page == 0 || c.tokens.len() % c.page != 0 {
+            return Err(ModelError::EngineInvariant {
+                what: format!(
+                    "commit_image_gap: session={sid} token {} 非页对齐(page={})",
+                    c.tokens.len(),
+                    c.page
+                ),
+            });
+        }
+        if c.prompt_boundary > c.tokens.len() {
+            return Err(ModelError::EngineInvariant {
+                what: format!(
+                    "commit_image_gap: session={sid} prompt_boundary={} > tokens={}",
+                    c.prompt_boundary,
+                    c.tokens.len()
+                ),
+            });
+        }
+        let full_blocks = c.tokens.len() / c.page;
+        if c.block_hashes.len() != full_blocks || c.block_table.len() != full_blocks {
+            return Err(ModelError::EngineInvariant {
+                what: format!(
+                    "commit_image_gap: session={sid} 链长不齐 blocks={} hashes={} table={}",
+                    full_blocks,
+                    c.block_hashes.len(),
+                    c.block_table.len()
+                ),
+            });
+        }
+        validate_media_ledger(
+            "commit_image_gap",
+            sid,
+            c.tokens.len(),
+            &c.img_spans,
+            &c.pads,
+        )?;
+        // leave-gap 的布局点可包含“本轮 prompt 末页”（> 已复用前缀 cached_len，
+        // 该点本轮尚未拍到 ⇒ key=None）；这里只校验三列对齐/升序，不按 tokens
+        // 长度截断（tokens 只含已复用前缀）。
+        validate_snap_layout(
+            "commit_image_gap",
+            sid,
+            usize::MAX,
+            &c.msg_snaps,
+            &c.msg_snap_roles,
+            &c.msg_snap_keys,
+        )?;
+        self.check_queued_turn_snap_layout(
+            c.turn,
+            sid,
+            &c.msg_snaps,
+            &c.msg_snap_roles,
+            &c.msg_snap_keys,
+        )?;
         let new_slots: Vec<u32> = c
             .block_table
             .iter()
@@ -869,6 +1021,9 @@ impl Store {
             });
         }
 
+        let gap_snaps = c.msg_snaps.clone();
+        let gap_roles = c.msg_snap_roles.clone();
+        let gap_keys = c.msg_snap_keys.clone();
         let mut old_table = {
             let s = self.sessions.session_mut(sid)?;
             s.block_hashes = c.block_hashes;
@@ -888,6 +1043,12 @@ impl Store {
             s.local_chain = true;
             old
         };
+        self.commit_queued_turn_snap_layout(
+            c.turn,
+            &gap_snaps,
+            &gap_roles,
+            &gap_keys,
+        );
         if let Err(e) = self.core.kv_blocks.release_table(&mut old_table) {
             return Err(match self.rollback_new_slot_refs(&added) {
                 Ok(()) => e.into(),
@@ -917,82 +1078,217 @@ impl Store {
         }
     }
 
-    /// **提交中断前缀账**（Abort/中途收口；只改历史账，不碰设备表）。
+    /// 从 store 自持 active turn_gate 读取某 turn 的快照布局与尾锚点。
     ///
-    /// `positions` 不足时清空位置账（与旧路径同语义）；图像段账由调用方
-    /// 用 `img_evict::ledger_prefix` 算好后传入，Store 不再依赖图像模块。
-    pub fn commit_written_prefix(&mut self, sid: u64, c: WrittenPrefixCommit<'_>) -> Result<()> {
-        if c.written > c.prompt_ids.len() {
+    /// 会话账写入动词只认这个来源：调用方拿不到也不得另造一份布局数组。
+    fn active_turn_snap_facts(
+        &self,
+        what: &str,
+        sid: u64,
+        turn: u64,
+    ) -> Result<(
+        Vec<usize>,
+        Vec<crate::SnapRole>,
+        Vec<Option<crate::SnapKey>>,
+        Option<(usize, crate::SnapKey)>,
+    )> {
+        let Some(a) = self.turn_gate.active.iter().find(|a| a.turn == turn) else {
+            return Err(ModelError::EngineInvariant {
+                what: format!("{what}: session={sid} turn={turn} 无活跃快照账"),
+            });
+        };
+        if a.session != sid {
             return Err(ModelError::EngineInvariant {
                 what: format!(
-                    "commit_written_prefix: session={sid} written={} > prompt={}",
-                    c.written,
-                    c.prompt_ids.len()
+                    "{what}: turn={turn} 会话不符 active={} 请求={sid}",
+                    a.session
                 ),
             });
         }
-        let s = self.sessions.session_mut(sid)?;
-        s.tokens.clear();
-        s.tokens.extend_from_slice(&c.prompt_ids[..c.written]);
-        s.prompt_boundary = c.written;
-        if c.positions.len() >= c.written {
-            s.set_positions(&c.positions[..c.written])?;
+        let last = a
+            .last_snap
+            .and_then(|key| a.last_snap_at.map(|at| (at, key)));
+        Ok((
+            a.msg_snaps.clone(),
+            a.msg_snap_roles.clone(),
+            a.msg_snap_keys.clone(),
+            last,
+        ))
+    }
+
+    /// **提交中断前缀账**（Abort/中途收口；只改历史账，不碰设备表）。
+    ///
+    /// 规则全部在 store：先把 `requested_written` clamp 到不切半张图/半块 pad
+    /// 的合法边界（`clamp_prefix_outside_images`），再过滤 span/pad/布局点，
+    /// 校验不变量后一次落账。布局点来自 store 自持 active turn_gate。
+    pub fn commit_written_prefix(
+        &mut self,
+        sid: u64,
+        c: WrittenPrefixCommit<'_>,
+    ) -> Result<usize> {
+        let WrittenPrefixCommit {
+            turn,
+            prompt_ids,
+            requested_written,
+            positions,
+            img_spans,
+            img_pads,
+        } = c;
+        if requested_written > prompt_ids.len() {
+            return Err(ModelError::EngineInvariant {
+                what: format!(
+                    "commit_written_prefix: session={sid} requested_written={requested_written} > prompt={}",
+                    prompt_ids.len()
+                ),
+            });
+        }
+        let (gate_snaps, gate_roles, gate_keys, _) =
+            self.active_turn_snap_facts("commit_written_prefix", sid, turn)?;
+        let written = clamp_prefix_outside_images(&img_spans, &img_pads, requested_written);
+        let spans: Vec<ImgSpan> = img_spans
+            .into_iter()
+            .filter(|sp| sp.end <= written)
+            .collect();
+        let pads: Vec<(usize, usize)> = img_pads
+            .into_iter()
+            .filter(|&(_, hi)| hi <= written)
+            .collect();
+        validate_media_ledger("commit_written_prefix", sid, written, &spans, &pads)?;
+        let mut msg_snaps = Vec::new();
+        let mut msg_snap_roles = Vec::new();
+        let mut msg_snap_keys = Vec::new();
+        for ((at, role), key) in gate_snaps
+            .iter()
+            .copied()
+            .zip(gate_roles.iter().copied())
+            .zip(gate_keys.iter().copied())
+        {
+            if at <= written {
+                msg_snaps.push(at);
+                msg_snap_roles.push(role);
+                msg_snap_keys.push(key);
+            }
+        }
+        validate_snap_layout(
+            "commit_written_prefix",
+            sid,
+            written,
+            &msg_snaps,
+            &msg_snap_roles,
+            &msg_snap_keys,
+        )?;
+        if positions.is_empty() && written > 0 {
+            return Err(ModelError::EngineInvariant {
+                what: format!(
+                    "commit_written_prefix: session={sid} 位置账为空但前缀 {written} > 0"
+                ),
+            });
+        }
+        let positions: Vec<[i32; 3]> = if positions.len() >= written {
+            positions[..written].to_vec()
         } else {
             owl_shared::log_warn!(
                 "prefix",
                 "中断落账:位置账 {} < prompt 前缀 {} ⇒ 位置账清空(session={sid:#x})",
-                c.positions.len(),
-                c.written
+                positions.len(),
+                written
             );
-            s.positions.clear();
-        }
-        s.set_img_spans(c.img_spans, c.img_pads);
-        // **尾锚点账本规则（G7）**：锚点必须落在**可复用前缀**内。
-        // 生成段中断时调用方给的 `last_snap_at` 可能 > `written`（生成段不入账），
-        // 直接写回会得到 `tail_at > tokens.len()` —— 下一轮 `carry` 按 token
-        // 公共前缀过滤必掉，且破坏会话账不变量。这里统一取
-        // "布局里最后一个带键且 <= written 的点"。
-        let tail = c
-            .msg_snaps
+            Vec::new()
+        };
+        let tail = msg_snaps
             .iter()
             .copied()
-            .zip(c.msg_snap_keys.iter().copied())
-            .rfind(|(at, key)| *at <= c.written && key.is_some());
+            .zip(msg_snap_keys.iter().copied())
+            .rfind(|(_, key)| key.is_some());
+        let s = self.sessions.session_mut(sid)?;
+        s.tokens.clear();
+        s.tokens.extend_from_slice(&prompt_ids[..written]);
+        s.prompt_boundary = written;
+        if positions.is_empty() {
+            s.positions.clear();
+            s.max_pos = 0;
+        } else {
+            s.set_positions(&positions)?;
+        }
+        s.set_img_spans(spans, pads);
         match tail {
             Some((at, Some(key))) => {
                 s.tail_snap = Some(key);
                 s.tail_at = Some(at);
             }
             _ => {
-                // 无可复用锚点：清掉旧尾（它的 offset 已不在本前缀内）。
                 s.tail_snap = None;
                 s.tail_at = None;
             }
         }
-        s.msg_snaps = c.msg_snaps;
-        s.msg_snap_roles = c.msg_snap_roles;
-        s.msg_snap_keys = c.msg_snap_keys;
-        Ok(())
+        s.msg_snaps = msg_snaps;
+        s.msg_snap_roles = msg_snap_roles;
+        s.msg_snap_keys = msg_snap_keys;
+        Ok(written)
     }
 
     /// **提交 turn 收口账**（tokens/位置/图像/快照布局一次落账）。
+    ///
+    /// 快照布局/尾锚点取自 store 自持 active turn_gate；先全量校验
+    /// （位置长度 / 媒体段与 pad 账 / 快照布局三列与边界），任何一项失守
+    /// 都不改会话字段。
     pub fn commit_turn_ledger(&mut self, sid: u64, c: TurnLedgerCommit<'_>) -> Result<()> {
-        let s = self.sessions.session_mut(sid)?;
-        s.commit_turn(c.prompt_ids, c.out, c.positions)?;
-        s.set_img_spans(c.img_spans, c.img_pads);
-        if c.last_snap.is_some() {
-            s.tail_snap = c.last_snap;
-            s.tail_at = c.last_snap_at;
+        let TurnLedgerCommit {
+            turn,
+            prompt_ids,
+            out,
+            positions,
+            img_spans,
+            img_pads,
+        } = c;
+        let total = prompt_ids.len().saturating_add(out.len());
+        if positions.len() != total {
+            return Err(ModelError::EngineInvariant {
+                what: format!(
+                    "commit_turn_ledger: session={sid} 位置账 {} ≠ prompt+generated {total}",
+                    positions.len()
+                ),
+            });
         }
-        s.msg_snaps = c.msg_snaps;
-        s.msg_snap_roles = c.msg_snap_roles;
-        s.msg_snap_keys = c.msg_snap_keys;
+        let (msg_snaps, msg_snap_roles, msg_snap_keys, last_snap) =
+            self.active_turn_snap_facts("commit_turn_ledger", sid, turn)?;
+        let (last_snap, last_snap_at) = match last_snap {
+            Some((at, key)) => (Some(key), Some(at)),
+            None => (None, None),
+        };
+        validate_media_ledger(
+            "commit_turn_ledger",
+            sid,
+            prompt_ids.len(),
+            &img_spans,
+            &img_pads,
+        )?;
+        validate_snap_layout(
+            "commit_turn_ledger",
+            sid,
+            total,
+            &msg_snaps,
+            &msg_snap_roles,
+            &msg_snap_keys,
+        )?;
+        if last_snap_at.is_some_and(|at| at > total) {
+            return Err(ModelError::EngineInvariant {
+                what: format!(
+                    "commit_turn_ledger: session={sid} last_snap_at={last_snap_at:?} > total={total}"
+                ),
+            });
+        }
+        let s = self.sessions.session_mut(sid)?;
+        s.commit_turn(prompt_ids, out, positions)?;
+        s.set_img_spans(img_spans, img_pads);
+        if last_snap.is_some() {
+            s.tail_snap = last_snap;
+            s.tail_at = last_snap_at;
+        }
+        s.msg_snaps = msg_snaps;
+        s.msg_snap_roles = msg_snap_roles;
+        s.msg_snap_keys = msg_snap_keys;
         Ok(())
-    }
-
-    /// **提交会话位置账**（位置压实/测试；长度必须与 tokens 相等）。
-    pub fn commit_session_positions(&mut self, sid: u64, positions: &[[i32; 3]]) -> Result<()> {
-        self.sessions.session_mut(sid)?.set_positions(positions)
     }
 
     /// **推进会话链游标**（spec/prefill 边界唯一入口）。
@@ -1284,7 +1580,19 @@ impl Store {
             });
         }
         let full_blocks = s.tokens.len() / page;
-        let keep_blocks = keep_tokens / page;
+        // 截尾点不得落在图像段内部（同 `AgentSession::truncate_prefix`）。
+        let safe_keep = (clamp_prefix_outside_images(&s.img_spans, &s.pads, keep_tokens)
+            / page)
+            .saturating_mul(page)
+            .min(keep_tokens);
+        if safe_keep != keep_tokens {
+            owl_shared::log_debug!(
+                "session",
+                "截尾切点落在图像段内:session={sid} {keep_tokens}→{safe_keep}（避免半张图残留在 token 账）"
+            );
+        }
+        let keep_blocks = safe_keep / page;
+        let keep_tokens = safe_keep;
         let want_drop = full_blocks.saturating_sub(keep_blocks);
         if want_drop == 0 {
             return Ok(0);

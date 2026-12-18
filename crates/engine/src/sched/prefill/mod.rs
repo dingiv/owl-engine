@@ -140,9 +140,16 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             // 与 `coverage_analyze` 同一份调度算式(接口单源)。
             let (prompt_len, msg_snaps, evict_snaps, img_end_snap) = {
                 let act = self.ingress.active_turn()?;
+                let msg_snaps = self
+                    .store
+                    .active_turn_snap_points(act.id)
+                    .map(|s| s.to_vec())
+                    .ok_or_else(|| ModelError::EngineInvariant {
+                        what: format!("活跃 turn {} 的快照布局不在 store 账", act.id),
+                    })?;
                 (
                     act.prompt_ids.len(),
-                    act.msg_snaps.clone(),
+                    msg_snaps,
                     act.evict_snaps.clone(),
                     act.img_spans.iter().any(|sp| sp.end == new_fed),
                 )
@@ -246,9 +253,16 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         // 轮转选中的可能是 #2，用别家 prompt 长度/快照点会切错块。
         let (prompt_len, msg_snaps, evict_snaps) = {
             let act = self.ingress.active_turn()?;
+            let msg_snaps = self
+                .store
+                .active_turn_snap_points(act.id)
+                .map(|s| s.to_vec())
+                .ok_or_else(|| ModelError::EngineInvariant {
+                    what: format!("活跃 turn {} 的快照布局不在 store 账", act.id),
+                })?;
             (
                 act.prompt_ids.len(),
-                act.msg_snaps.clone(),
+                msg_snaps,
                 act.evict_snaps.clone(),
             )
         };

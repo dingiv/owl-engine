@@ -75,7 +75,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         // 稀疏锚点(见 `phases.rs` 的 `SNAP_EVERY`)。
         // 淘汰优先级档(2026-11-12):末边界 = Dense;消息边界按 dense/binary/extra;
         // 其余 chunk 锚点 = Extra。
-        let role = self.ingress.prefill_snap_role(fed);
+        let role = self.prefill_snap_role(fed);
         self.capture_gdn_snap_tail(
             sid,
             fed,
@@ -194,12 +194,8 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         // 下一轮 submit 只重分类(不搬内容)。消息边界以外的 chunk 锚点
         // 不在 `msg_snaps` 里,`binary_search` 失败即忽略。
         if captured {
-            if let Ok(act) = self.ingress.active_turn_mut() {
-                if let Ok(i) = act.msg_snaps.binary_search(&fed) {
-                    act.msg_snap_keys[i] = Some(key);
-                }
-            }
-            self.sync_active_turn_gate();
+            let turn = self.ingress.active_turn()?.id;
+            self.store.note_turn_active_snap_key(turn, fed, key)?;
         }
         // **B 轴 B-0:同一处顺手采索引**(同一"块边界 + 链尾身份"事件 ⇒
         // 一次算身份、一次推进游标;索引与 GDN 快照共享边界身份)。

@@ -173,7 +173,15 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
         let session_id = active
             .map(|a| a.session_id)
             .unwrap_or(owl_store::NO_SESSION);
-        let (turn_id, active_last_snap) = active.map(|a| (a.id, a.last_snap)).unwrap_or((0, None));
+        let turn_id = active.map(|a| a.id).unwrap_or(0);
+        let active_last_snap = if turn_id != 0 {
+            self.engine
+                .store
+                .active_turn_last_snap(turn_id)
+                .map(|(_, key)| key)
+        } else {
+            None
+        };
         // **Snap 票**：快照设备槽也进同一本 ReservationLedger（turn 生命周期）。
         // 无活跃 turn（测试/纯 store 路径）⇒ 不发；正常 capture/restore 都有 turn。
         if let Ok(act) = self.engine.ingress.active_turn() {
@@ -247,7 +255,7 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                     if protect.contains(&victim) {
                         // **单并发 / 一槽语义（2026-11-30）**：新 Tail 是下一轮
                         // follow-up 的唯一复用点；Tail capture/restore 允许回收
-                        // 旧 Tail / 消息锚点（先保内容下沉，失败才丢）。
+                        // 旧 Tail / 消息锚点（restore 允许搬内容；capture 零 I/O）。
                         let superseded =
                             allow_supersede && victim != key && !extra_snaps.contains(&victim);
                         if superseded {
@@ -255,15 +263,17 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                                 "store",
                                 "快照槽满:Tail 捕获回收保护面 {victim:?}（{key:?}）"
                             );
-                            let used0 = self.engine.device.snap_used();
-                            self.engine
-                                .displace_snap_for_admit(session_id, victim)
-                                .await?;
-                            self.engine.reconcile_idle_session_pairs().await?;
-                            if self.engine.device.snap_used() < used0 {
-                                continue;
+                            if allow_offload {
+                                let used0 = self.engine.device.snap_used();
+                                self.engine
+                                    .displace_snap_for_admit(session_id, victim, true)
+                                    .await?;
+                                self.engine.reconcile_idle_session_pairs().await?;
+                                if self.engine.device.snap_used() < used0 {
+                                    continue;
+                                }
                             }
-                            // 无进展 ⇒ 落到下面的强制丢弃（不再空转）。
+                            // 无进展 / capture 零 I/O ⇒ 落到下面的强制丢弃（不再空转）。
                         } else {
                             owl_shared::log_debug!(
                                 "store",
@@ -296,16 +306,15 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                         }
                     }
 
-                    // **先保内容，再丢**（2026-11-27 ABA 修复）：Durable 快照
-                    // 必须先尝试下沉宿主（可回灌），失败才真丢。capture 路径
-                    // 也不能直接丢 Durable：4 槽档下别的会话一句追问就会把
-                    // 长会话的尾快照打掉，下一次召回直接 cached=0。
-                    // （`HostBlock::zeroed` 已 prefault；下沉成本 ~10ms，远小于重算。）
+                    // **restore 专属保内容**（2026-11-27 ABA 修复）：Durable 快照
+                    // 先尝试下沉宿主（可回灌），失败才真丢。
+                    // **capture 必须零 I/O**（2026-12-21 TTFT 红线）：`allow_offload=false`
+                    // 时连 Durable 也不许在请求路径做 159MiB D2H，直接丢可重算旧快照。
                     let victim_durable = self.engine.store.snap_durability(victim)
                         == Some(owl_store::SnapDurability::Durable);
-                    if allow_offload || victim_durable {
+                    if allow_offload && victim_durable {
                         self.engine
-                            .displace_snap_for_admit(session_id, victim)
+                            .displace_snap_for_admit(session_id, victim, true)
                             .await?;
                         self.engine.reconcile_idle_session_pairs().await?;
                         if self.engine.device.snap_used() < used0 {
@@ -771,11 +780,11 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
             self.engine.store.kv_stats().host_blocks,
             self.engine.store.kv_disk_resident_count()
         );
-        let patches: Vec<(usize, u32)> = req
+        let patches: Vec<(usize, owl_store::ChainHash, u32)> = req
             .blocks
             .iter()
             .zip(&slots)
-            .map(|((idx, _), slot)| (*idx, *slot))
+            .map(|((idx, chain), slot)| (*idx, *chain, *slot))
             .collect();
         self.engine.store.patch_block_slots(req.session, &patches)?;
         self.engine.telemetry.sel.note_stage_in(
@@ -806,10 +815,9 @@ impl<D: DeviceClient> Engine<D> {
     /// **账本自愈的唯一收口点**（2026-12-21）：store 是账本 + 策略状态机，
     /// **不会自己动**，全靠上层维护；而“上层记得调对账”是不可靠的约定 ——
     /// 旧实现只有 turn 收尾/中断两处调 `audit_snapshot_invariants`，其余写入
-    /// 路径（capture / 归还 / 准入 / 保洁）根本没对过账 ⇒ 脏账永久留存：
-    /// 现场一次 boot 同一个 WARN 打了 384 次、最多一次 119 项，孤儿快照
-    /// 把设备槽吃满。现在改成**每次写账之后都对一次账**（失败路径也对账，
-    /// 半态最容易出现在那里），调用方不再需要“自觉”。
+    /// 路径（capture / 归还 / 准入 / 保洁）根本没对过账 ⇒ 脏账永久留存。
+    /// 现在统一收口到 `Release` 之后对账（链已发布，允许作废带 holder 的孤儿；
+    /// capture/restore 期间在飞 turn 的快照由 store 的在飞保护面跳过）。
     pub(crate) async fn store_hook(&mut self, hook: StoreHook) -> Result<StoreOutcome> {
         // **只在 Release（turn 收尾/中断）后对账**：那时本 turn 的 KV 链已发布
         // ⇒ 才允许把“带 holder 的孤儿”当场作废（设计 §3.4 的时序约束：

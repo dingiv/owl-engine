@@ -1202,7 +1202,10 @@ fn leave_gap_prefix_plan_counts_reused_suffix_and_protects_only_reused() {
         Some(del.a),
         &[del],
         &[],
-    );
+        &[],
+        &[],
+    )
+    .expect("note_turn_queued");
     let protect = bank
         .protect_admission(page, true, turn)
         .expect("protect_admission");
@@ -1225,4 +1228,199 @@ fn leave_gap_prefix_plan_counts_reused_suffix_and_protects_only_reused() {
             .contains(&SnapKey::at_boundary(hashes[old_blocks - 1])),
         "leave-gap 恢复点快照必须在保护面"
     );
+}
+
+/// **图像段不可被前缀切点截半**：`clamp_prefix_outside_images` 必须把落
+/// 在图像段内部的切点退到段首；`truncate_prefix` 同律（真机 400：
+/// abort 落账半张图后 `positions_after_splice: 图像段跨越尾巴起点`）。
+#[test]
+fn truncate_prefix_never_cuts_inside_image_span() {
+    let spans = [img_span(16, 32), img_span(48, 70)];
+    let pads = [(16usize, 18usize)];
+    assert_eq!(super::clamp_prefix_outside_images(&spans, &pads, 8), 8);
+    assert_eq!(super::clamp_prefix_outside_images(&spans, &pads, 16), 16);
+    assert_eq!(
+        super::clamp_prefix_outside_images(&spans, &pads, 17),
+        16,
+        "pad 块内切点必须退到块首"
+    );
+    assert_eq!(
+        super::clamp_prefix_outside_images(&spans, &pads, 24),
+        16,
+        "段内切点必须退到段首"
+    );
+    assert_eq!(super::clamp_prefix_outside_images(&spans, &pads, 32), 32);
+    assert_eq!(super::clamp_prefix_outside_images(&spans, &pads, 60), 48);
+
+    let mut s = AgentSession::new(1, 0);
+    s.tokens = (0..64).collect();
+    s.positions = (0..64).map(|i| [i as i32; 3]).collect();
+    s.block_hashes = vec![crate::ChainHash::new(1); 4];
+    s.img_spans = vec![img_span(16, 48)];
+    s.truncate_prefix(32, 16).expect("截前缀");
+    assert_eq!(s.tokens.len(), 16, "必须退到图像段起点，不留下半张图");
+    assert!(s.img_spans.is_empty(), "被截掉的图像 span 不得残留");
+    assert_eq!(s.block_hashes.len(), 1);
+}
+
+/// **session 历史数组只能经 store 动词写入**：`commit_written_prefix` 从
+/// store 自持 turn_gate 读布局，自行 clamp 合法切点、过滤 span/pad/布局并校验。
+#[test]
+fn commit_written_prefix_clamps_and_filters_in_store() {
+    let mut bank = bank_of(plan(8, 32, false, false));
+    let sid = bank.get_or_create(Some(1)).expect("建会话");
+    let prompt: Vec<u32> = (0..96).collect();
+    let positions: Vec<[i32; 3]> = (0..96).map(|i| [i as i32; 3]).collect();
+    let span = ImgSpan {
+        start: 32,
+        end: 64,
+        text_start: 8,
+        text_end: 40,
+        pad_before: 0,
+        pad_after: 0,
+        grid: (1, 1, 1),
+        evict: true,
+        img_tag: 1,
+    };
+    let k0 = crate::SnapKey::at_boundary(crate::ChainHash::new(0xA0));
+    let k1 = crate::SnapKey::at_boundary(crate::ChainHash::new(0xA1));
+    let turn = 77;
+    bank.note_turn_queued(
+        turn,
+        sid,
+        32,
+        &prompt,
+        &[],
+        &positions,
+        false,
+        None,
+        &[],
+        &[0, 32, 48, 64],
+        &[
+            crate::SnapRole::History,
+            crate::SnapRole::Tail,
+            crate::SnapRole::Tail,
+            crate::SnapRole::Tail,
+        ],
+        &[Some(k0), Some(k1), None, None],
+    )
+    .expect("queued 布局");
+    bank.note_turn_active(turn, sid, None, 0)
+        .expect("活跃化");
+    let written = bank
+        .commit_written_prefix(
+            sid,
+            WrittenPrefixCommit {
+                turn,
+                prompt_ids: &prompt,
+                requested_written: 48, // 落在图像段 [32,64) 内部
+                positions: &positions,
+                img_spans: vec![span],
+                img_pads: Vec::new(),
+            },
+        )
+        .expect("中断落账");
+    bank.note_turn_finished(turn);
+    assert_eq!(written, 32, "store 必须把切点退到图像段起点");
+    assert_eq!(bank.session_tokens(sid).expect("tokens").len(), 32);
+    assert_eq!(bank.session_positions(sid).expect("pos").len(), 32);
+    assert!(bank.session_img_spans(sid).expect("spans").is_empty());
+    assert_eq!(bank.session_msg_snaps(sid).expect("snaps"), &[0, 32]);
+    assert_eq!(bank.session_tail(sid).expect("tail"), Some((32, k1)));
+}
+
+/// **turn_gate 自持 queued/active 快照布局**：engine 不再保存镜像数组，
+/// 所有读写都经 store 动词；非法布局更新必须响亮拒且不污染旧账。
+#[test]
+fn turn_gate_owns_queued_and_active_snapshot_layout() {
+    let mut bank = bank_of(plan(8, 32, false, false));
+    let sid = bank.get_or_create(Some(1)).expect("建会话");
+    let prompt: Vec<u32> = (0..64).collect();
+    let positions: Vec<[i32; 3]> = (0..64).map(|i| [i, i, i]).collect();
+    let k0 = crate::SnapKey::at_boundary(crate::ChainHash::new(0xB0));
+    let k1 = crate::SnapKey::at_boundary(crate::ChainHash::new(0xB1));
+
+    bank.note_turn_queued(
+        9,
+        sid,
+        32,
+        &prompt,
+        &[],
+        &positions,
+        false,
+        None,
+        &[],
+        &[0, 32],
+        &[crate::SnapRole::Tail, crate::SnapRole::History],
+        &[Some(k0), None],
+    )
+    .expect("queued 布局登记");
+    assert_eq!(bank.queued_turn_snap_points(9), Some(&[0usize, 32][..]));
+
+    // 非法（非升序）queued 更新：响亮拒且不得替换旧布局。
+    assert!(bank
+        .note_turn_queued(
+            9,
+            sid,
+            32,
+            &prompt,
+            &[],
+            &positions,
+            false,
+            None,
+            &[],
+            &[0, 64, 32],
+            &[crate::SnapRole::Tail; 3],
+            &[None; 3],
+        )
+        .is_err());
+    assert_eq!(
+        bank.queued_turn_snap_points(9),
+        Some(&[0usize, 32][..]),
+        "失败更新不得污染已入队布局"
+    );
+
+    // queued → active：布局原样迁移，起跑恢复点同时成为 last/reuse 锚点。
+    bank.note_turn_active(9, sid, Some(k0), 32)
+        .expect("queued → active");
+    assert_eq!(bank.queued_turn_snap_points(9), None);
+    assert_eq!(bank.active_turn_snap_points(9), Some(&[0usize, 32][..]));
+    assert_eq!(
+        bank.active_turn_snap_role(9, 32),
+        Some(crate::SnapRole::History)
+    );
+    assert_eq!(bank.active_turn_last_snap(9), Some((32, k0)));
+    assert_eq!(bank.active_turn_reuse_anchor(9), Some((32, k0)));
+
+    // 运行中更新（capture / L1 回填）只走 store 动词。
+    bank.note_turn_active_snap_point(9, 64)
+        .expect("追加布局点");
+    bank.note_turn_active_snap_key(9, 32, k1)
+        .expect("回填布局键");
+    bank.note_turn_active_last_snap(9, k1, 64)
+        .expect("更新 last_snap");
+    let layout = bank.active_turn_snap_layout(9).expect("活跃布局");
+    assert_eq!(layout.points, vec![0, 32, 64]);
+    assert_eq!(layout.keys, vec![Some(k0), Some(k1), None]);
+    assert_eq!(bank.active_turn_last_snap(9), Some((64, k1)));
+
+    // 三列不等长的收口布局：校验失败不得改旧账。
+    assert!(bank
+        .commit_active_turn_snap_layout(
+            9,
+            &[0, 48],
+            &[crate::SnapRole::Tail],
+            &[None, None],
+            None,
+            None,
+        )
+        .is_err());
+    let unchanged = bank.active_turn_snap_layout(9).expect("活跃布局仍在");
+    assert_eq!(unchanged.points, layout.points);
+    assert_eq!(unchanged.roles, layout.roles);
+    assert_eq!(unchanged.keys, layout.keys);
+
+    bank.note_turn_finished(9);
+    assert_eq!(bank.active_turn_snap_points(9), None);
+    assert_eq!(bank.active_turn_last_snap(9), None);
 }

@@ -53,6 +53,65 @@ fn assert_snap_layout_invariants(store: &owl_store::Store, sid: u64) {
     }
 }
 
+/// 测试专用：按真实生命周期（queued→active→commit→finished）向 store 种一段
+/// 会话历史；commit 的快照布局由 store 自持 turn_gate 提供。
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn seed_turn_ledger(
+    store: &mut owl_store::Store,
+    page: usize,
+    sid: u64,
+    turn: u64,
+    prompt_ids: &[u32],
+    out: &[u32],
+    positions: &[[i32; 3]],
+    img_spans: Vec<owl_store::ImgSpan>,
+    img_pads: Vec<(usize, usize)>,
+    snaps: &[usize],
+    roles: &[owl_store::SnapRole],
+    keys: &[Option<owl_store::SnapKey>],
+    last: Option<(usize, owl_store::SnapKey)>,
+) {
+    store
+        .note_turn_queued(
+            turn,
+            sid,
+            page,
+            prompt_ids,
+            &img_spans,
+            positions,
+            false,
+            None,
+            &[],
+            snaps,
+            roles,
+            keys,
+        )
+        .expect("seed note_turn_queued");
+    store
+        .note_turn_active(
+            turn,
+            sid,
+            last.map(|(_, key)| key),
+            last.map(|(at, _)| at).unwrap_or(0),
+        )
+        .expect("seed note_turn_active");
+    store
+        .commit_turn_ledger(
+            sid,
+            owl_store::TurnLedgerCommit {
+                turn,
+                prompt_ids,
+                out,
+                positions,
+                img_spans,
+                img_pads,
+            },
+        )
+        .expect("seed commit_turn_ledger");
+    store.note_turn_finished(turn);
+}
+
 /// **单图捕获 + 双回放门**(原 piecewise 段驱动件门;2026-10-18 W5 改单图)——
 /// **不装模型**,纯 `GraphPlan` 面。
 ///
@@ -235,36 +294,31 @@ async fn admission_protect_uses_turn_snapshot_layout_not_stale_session_layout() 
     // session 账故意停留在旧分支布局（旧 tail 快照在账上）。
     let toks = [10u32, 11, 12, 13];
     let pos: Vec<[i32; 3]> = (0..4).map(|i| [i, i, i]).collect();
-    running
-        .store
-        .commit_turn_ledger(
-            7,
-            owl_store::TurnLedgerCommit {
-                prompt_ids: &toks,
-                out: &[],
-                positions: &pos,
-                img_spans: Vec::new(),
-                img_pads: Vec::new(),
-                last_snap: Some(k_old),
-                last_snap_at: Some(0),
-                msg_snaps: vec![0],
-                msg_snap_roles: vec![SnapRole::Tail],
-                msg_snap_keys: vec![Some(k_old)],
-            },
-        )
-        .expect("旧布局入 session 账");
+    let seed_page = running.device.page1();
+    seed_turn_ledger(
+        &mut running.store,
+        seed_page,
+        7,
+        7001,
+        &toks,
+        &[],
+        &pos,
+        Vec::new(),
+        Vec::new(),
+        &[0],
+        &[SnapRole::Tail],
+        &[Some(k_old)],
+        Some((0, k_old)),
+    );
     // 排队 turn 已经算出新布局（只含 k_new，不含旧分支 k_old）。
     let page = running.device.page1();
     let (prompt_ids, img_spans, positions, positions_gap) = {
         let t = running
             .ingress
             .queue
-            .iter_mut()
+            .iter()
             .find(|t| t.id == tid)
             .expect("queued turn");
-        t.msg_snaps = vec![0];
-        t.msg_snap_roles = vec![SnapRole::Tail];
-        t.msg_snap_keys = vec![Some(k_new)];
         (
             t.prompt_ids.clone(),
             t.img_spans.clone(),
@@ -272,18 +326,23 @@ async fn admission_protect_uses_turn_snapshot_layout_not_stale_session_layout() 
             t.positions_gap,
         )
     };
-    running.store.note_turn_queued(
-        tid,
-        7,
-        page,
-        &prompt_ids,
-        &img_spans,
-        &positions,
-        positions_gap,
-        None,
-        &[],
-        &[Some(k_new)],
-    );
+    running
+        .store
+        .note_turn_queued(
+            tid,
+            7,
+            page,
+            &prompt_ids,
+            &img_spans,
+            &positions,
+            positions_gap,
+            None,
+            &[],
+            &[0],
+            &[SnapRole::Tail],
+            &[Some(k_new)],
+        )
+        .expect("queued 布局登记");
     let protect = running
         .store
         .protect_admission(page, true, tid)
@@ -602,24 +661,21 @@ async fn keyless_continuation_matches_session_by_prefix() {
     let sid = {
         let id = running.store.get_or_create(None).expect("建会话");
         let pos: Vec<[i32; 3]> = (0..ids1.len() as i32).map(|i| [i, i, i]).collect();
-        running
-            .store
-            .commit_turn_ledger(
-                id,
-                owl_store::TurnLedgerCommit {
-                    prompt_ids: &ids1,
-                    out: &[],
-                    positions: &pos,
-                    img_spans: Vec::new(),
-                    img_pads: Vec::new(),
-                    last_snap: None,
-                    last_snap_at: None,
-                    msg_snaps: Vec::new(),
-                    msg_snap_roles: Vec::new(),
-                    msg_snap_keys: Vec::new(),
-                },
-            )
-            .expect("种账");
+        seed_turn_ledger(
+            &mut running.store,
+            running.device.page1(),
+            id,
+            7002,
+            &ids1,
+            &[],
+            &pos,
+            Vec::new(),
+            Vec::new(),
+            &[],
+            &[],
+            &[],
+            None,
+        );
         id
     };
 
@@ -1490,15 +1546,41 @@ async fn position_consolidation_resets_high_water() {
         }
     }
 
-    // 模拟“删图留下的大 gap”：把位置账抬到 319（末位）。
+    // 模拟“删图留下的大 gap”：把位置账抬到 319（末位）后按正常收口口落账。
     {
         let n = running.store.session_positions(sid).expect("会话").len();
         let base = 319 - (n as i32 - 1);
         let positions: Vec<[i32; 3]> = (0..n).map(|i| [base + i as i32; 3]).collect();
-        running
+        let toks = running.store.session_tokens(sid).expect("tokens").to_vec();
+        let spans = running.store.session_img_spans(sid).expect("spans").to_vec();
+        let pads = running.store.session_pads(sid).expect("pads").to_vec();
+        let snaps = running.store.session_msg_snaps(sid).expect("snaps").to_vec();
+        let roles = running
             .store
-            .commit_session_positions(sid, &positions)
-            .expect("位置账");
+            .session_msg_snap_roles(sid)
+            .expect("roles")
+            .to_vec();
+        let keys = running
+            .store
+            .session_msg_snap_keys(sid)
+            .expect("keys")
+            .to_vec();
+        let page = running.device.page1();
+        seed_turn_ledger(
+            &mut running.store,
+            page,
+            sid,
+            7003,
+            &toks,
+            &[],
+            &positions,
+            spans,
+            pads,
+            &snaps,
+            &roles,
+            &keys,
+            None,
+        );
     }
 
     // 下一 turn：pos_hi 319 + max_new 8 = 327 ≥ 320 ⇒ 本次压实。
@@ -1615,12 +1697,11 @@ async fn restore_slot_under_pressure_evicts_instead_of_rejecting() {
     );
 }
 
-/// **capture 槽位挤兑不得直接丢 Durable 快照**：必须下沉宿主保留召回可能。
-/// 回归现场：4 槽档多会话轮转时，别家 capture 把长会话尾快照 force-drop，
-/// 下一轮追问 cached 塌到旧点（整段重算 75s）。
+/// **capture 槽位挤兑零 I/O**（2026-12-21 TTFT 红线）：capture 路径不得
+/// 下沉/写盘 Durable 旧快照，只丢可重算旧快照并腾槽（restore 才允许搬）。
 #[cfg(test)] // 单元档专属(dev-dep tokio/macros);e2e 档不编该用例
 #[tokio::test]
-async fn capture_slot_pressure_offloads_durable_instead_of_dropping() {
+async fn capture_slot_pressure_drops_durable_without_offload() {
     let mut running = mock_snap_engine(1).await;
     let bytes = running.store.snap_bytes();
     assert!(bytes > 0, "状态快照域布局应在 boot 注册");
@@ -1638,14 +1719,19 @@ async fn capture_slot_pressure_offloads_durable_instead_of_dropping() {
         .try_snap_ensure_slot(k_new, true)
         .await
         .expect("槽位挤兑不是错误")
-        .expect("Durable 下沉后应腾出槽");
+        .expect("丢旧快照后应腾出槽");
     assert_eq!(slot, 0);
     assert_eq!(
         running.store.snap_locate(k_old),
-        Some(owl_store::Tier::Host),
-        "Durable 旧快照必须下沉宿主而不是被强丢"
+        None,
+        "capture 零 I/O：旧快照应直接出账"
     );
-    assert!(running.store.snap_host_contains(k_old), "宿主必须真有内容");
+    assert!(!running.store.snap_host_contains(k_old), "capture 不得下沉宿主");
+    assert_eq!(
+        running.store.snap_disk_resident_count(),
+        0,
+        "capture 不得写盘"
+    );
 }
 
 /// **idle 锚点按最近使用排序且给 capture 留槽**：会话表是 HashMap，
@@ -1657,28 +1743,26 @@ async fn idle_session_snap_anchors_are_lru_sorted_and_leave_headroom() {
     let bytes = running.store.snap_bytes();
     assert!(bytes > 0);
     let mut keys = Vec::new();
+    let page = running.device.page1();
     for sid in 1..=6u64 {
         running.store.get_or_create(Some(sid)).expect("建会话");
         let toks = [sid as u32, sid as u32 + 1, sid as u32 + 2, sid as u32 + 3];
         let pos: Vec<[i32; 3]> = (0..4).map(|i| [i, i, i]).collect();
-        running
-            .store
-            .commit_turn_ledger(
-                sid,
-                owl_store::TurnLedgerCommit {
-                    prompt_ids: &toks,
-                    out: &[],
-                    positions: &pos,
-                    img_spans: Vec::new(),
-                    img_pads: Vec::new(),
-                    last_snap: None,
-                    last_snap_at: None,
-                    msg_snaps: Vec::new(),
-                    msg_snap_roles: Vec::new(),
-                    msg_snap_keys: Vec::new(),
-                },
-            )
-            .expect("种会话 tokens");
+        seed_turn_ledger(
+            &mut running.store,
+            page,
+            sid,
+            0x7000 + sid,
+            &toks,
+            &[],
+            &pos,
+            Vec::new(),
+            Vec::new(),
+            &[],
+            &[],
+            &[],
+            None,
+        );
         let key = owl_store::SnapKey::at_boundary(owl_store::ChainHash::new(0x1000 + sid));
         running
             .store
@@ -1706,6 +1790,108 @@ async fn idle_session_snap_anchors_are_lru_sorted_and_leave_headroom() {
         vec![keys[5], keys[4], keys[3]],
         "必须按最近使用优先选出 6/5/4，而不是 HashMap 随机序"
     );
+}
+
+/// **4 槽档：共享前缀 + 两路活跃 Tail 不能把最后一张可腾挪快照也保护掉。**
+///
+/// 修复前：`protect_snapshot_slot` 只扣 active turn 数，忽略共享快照（多 holder
+/// 不进 `evict_candidates`）占用的 GPU 槽 ⇒ 保护面覆盖最后一张空闲尾快照，
+/// `snap_victim_order` 为空，新 Tail/History 捕获永久 Skip。
+#[cfg(test)]
+#[tokio::test]
+async fn shared_snap_and_turn_pins_leave_slot_headroom() {
+    let mut running = mock_snap_engine(4).await;
+    let bytes = running.store.snap_bytes();
+    assert!(bytes > 0);
+    let page = running.device.page1();
+    for sid in 1..=3u64 {
+        running.store.get_or_create(Some(sid)).expect("建会话");
+        let toks = [sid as u32, sid as u32 + 1, sid as u32 + 2, sid as u32 + 3];
+        let pos: Vec<[i32; 3]> = (0..4).map(|i| [i, i, i]).collect();
+        seed_turn_ledger(
+            &mut running.store,
+            page,
+            sid,
+            0x7100 + sid,
+            &toks,
+            &[],
+            &pos,
+            Vec::new(),
+            Vec::new(),
+            &[],
+            &[],
+            &[],
+            None,
+        );
+    }
+    let mk = |raw: u64| owl_store::SnapKey::at_boundary(owl_store::ChainHash::new(raw));
+    let shared = mk(0x2101);
+    let idle = mk(0x2102);
+    let a1 = mk(0x2103);
+    let a2 = mk(0x2104);
+    for sid in 1..=2u64 {
+        running
+            .store
+            .register_snap_captured(
+                shared,
+                bytes,
+                owl_store::SnapDurability::Durable,
+                sid,
+                1,
+                owl_store::SnapRole::History,
+            )
+            .expect("共享快照");
+    }
+    running
+        .store
+        .register_snap_captured(
+            idle,
+            bytes,
+            owl_store::SnapDurability::Durable,
+            3,
+            1,
+            owl_store::SnapRole::Tail,
+        )
+        .expect("空闲尾快照");
+    for (sid, key, turn) in [(1u64, a1, 1u64), (2, a2, 2)] {
+        running
+            .store
+            .register_snap_captured(
+                key,
+                bytes,
+                owl_store::SnapDurability::Durable,
+                sid,
+                2,
+                owl_store::SnapRole::Tail,
+            )
+            .expect("活跃尾快照");
+        running.store.pin_snap_for_turn(turn, key).expect("turn pin");
+        running
+            .store
+            .note_turn_queued(
+                turn,
+                sid,
+                running.device.page1(),
+                &[],
+                &[],
+                &[],
+                false,
+                None,
+                &[],
+                &[],
+                &[],
+                &[],
+            )
+            .expect("queued");
+        running
+            .store
+            .note_turn_active(turn, sid, Some(key), 0)
+            .expect("active");
+    }
+    let protect = running.store.protect_snapshot_slot(&[], 4);
+    assert!(!protect.contains(&idle), "最后一个可逐槽必须留给新捕获: {protect:?}");
+    let order = running.store.snap_victim_order(&protect).expect("淘汰序");
+    assert_eq!(order.first(), Some(&idle), "应能选出空闲尾快照腾槽: {order:?}");
 }
 
 /// **两个账域统一调度器门(engine 侧;§30)**:store 的 `plan_need` 出 `Snap{Host}` 票
@@ -1751,8 +1937,8 @@ async fn idle_node_offloads_device_snapshot_via_store_plan() {
     assert_eq!(running.device.snap_used(), 0, "设备槽应释放");
 }
 
-/// **Phase 3 状态钩子门**：`Acquire(State::Slot)` 选槽时把受害者沉宿主，
-/// `Acquire(State::Resident)` 再把它回灌到设备；两条都只经 `store_hook`。
+/// **Phase 3 状态钩子门**：`Acquire(State::Slot)`（capture）零 I/O 丢旧
+/// 快照腾槽；`Maintain::Idle` 把设备快照沉宿主；`Recall` 再把它回灌设备。
 #[cfg(test)]
 #[tokio::test]
 async fn state_hook_slot_offload_and_resident_roundtrip() {
@@ -1774,22 +1960,51 @@ async fn state_hook_slot_offload_and_resident_roundtrip() {
     running.device.dev.pool.snap_place(1, k_b);
     assert_eq!(running.device.snap_used(), 2, "两槽已满");
 
-    // Slot hook：为 k_new 选槽 ⇒ 按 store 序逐一条到宿主（内容留）
+    // Slot hook（capture）：零 I/O 直接丢一张可重算旧快照腾槽。
     let slot = running.snap_ensure_slot(k_new).await.expect("State::Slot");
-    let victim = [k_a, k_b]
+    let dropped = [k_a, k_b]
         .into_iter()
-        .find(|k| running.store.snap_locate(*k) == Some(owl_store::Tier::Host))
-        .expect("应有一条被沉到宿主");
-    assert!(running.store.snap_host_contains(victim), "宿主应有内容");
-    assert_eq!(running.device.snap_used(), 1, "受害者设备槽已释放");
-    eprintln!("[state-hook] slot={slot} victim={victim:?}");
+        .find(|k| running.store.snap_locate(*k).is_none())
+        .expect("应丢一条旧快照");
+    let survivor = if dropped == k_a { k_b } else { k_a };
+    assert_eq!(
+        running.store.snap_locate(survivor),
+        Some(owl_store::Tier::Gpu),
+        "另一条旧快照保持原层"
+    );
+    assert!(!running.store.snap_host_contains(dropped), "capture 不得下沉宿主");
+    assert_eq!(
+        running.store.snap_disk_resident_count(),
+        0,
+        "capture 不得写盘"
+    );
+    assert_eq!(running.device.snap_used(), 1, "丢一张后释放一个设备槽");
+    assert_eq!(
+        running.device.dev.pool.snap_slot_of(dropped),
+        None,
+        "被丢快照设备槽应清"
+    );
+    eprintln!("[state-hook] slot={slot} dropped={dropped:?}");
+
+    // Idle hook：把剩余设备快照沉到宿主（保留内容）。
+    running
+        .store_hook(crate::mem::StoreHook::idle(0))
+        .await
+        .expect("Idle");
+    assert_eq!(
+        running.store.snap_locate(survivor),
+        Some(owl_store::Tier::Host),
+        "Idle 应把设备快照沉宿主"
+    );
+    assert!(running.store.snap_host_contains(survivor), "宿主应有内容");
+    assert_eq!(running.device.snap_used(), 0, "Idle 后设备槽释放");
 
     // Resident hook：Host → Device，槽号经 StoreOutcome.state_slot 返回
     let resident = running
         .store_hook(crate::mem::StoreHook::recall_session(
             0,
             0,
-            Some(victim),
+            Some(survivor),
             vec![],
         ))
         .await
@@ -1797,17 +2012,17 @@ async fn state_hook_slot_offload_and_resident_roundtrip() {
         .state_slot
         .expect("State::Resident");
     assert_eq!(
-        running.store.snap_locate(victim),
+        running.store.snap_locate(survivor),
         Some(owl_store::Tier::Gpu),
         "回灌后层账应回设备"
     );
     assert_eq!(
-        running.device.dev.pool.snap_slot_of(victim),
+        running.device.dev.pool.snap_slot_of(survivor),
         Some(resident),
         "槽索引应记上"
     );
-    assert!(!running.store.snap_host_contains(victim), "宿主副本已取走");
-    assert_eq!(running.device.snap_used(), 2, "两槽重新占满");
+    assert!(!running.store.snap_host_contains(survivor), "宿主副本已取走");
+    assert_eq!(running.device.snap_used(), 1, "回灌后占回一槽");
 }
 
 /// **孤儿快照收口门**（2026-12-21 用户裁决：不许只降噪，要真收）：
@@ -1866,6 +2081,72 @@ async fn audit_force_drops_held_orphan_snapshot() {
     running
         .release_snap_for_turn(9, orphan)
         .expect("已出账的 holder 释放必须幂等");
+}
+
+/// **并发 Release 对账不得误删在飞 turn 的未发布边界快照**。
+///
+/// 两路 agent 并发时，B 的生成段快照边界要到 B 的 Release 才发布；A 的
+/// Release 对账把 B 的 Turn pin 快照当孤儿强删 ⇒ B 尾锚点丢失，下一轮
+/// cached 塌到旧点/整段重算（TTFT 超时）。在飞 turn 引用/持有的键在
+/// store 对账与不变量报告里都必须跳过，直到 B 自己终局。
+#[cfg(test)]
+#[tokio::test]
+async fn audit_keeps_live_turn_orphan_until_turn_finishes() {
+    let mut running = mock_snap_engine(2).await;
+    let bytes = running.store.snap_bytes();
+    assert!(bytes > 0, "状态快照域布局应在 boot 注册");
+    let orphan = owl_store::SnapKey::at_boundary(owl_store::ChainHash::new(0x0BAD_0011));
+    running.store.register_snap(
+        orphan,
+        bytes,
+        owl_store::Tier::Gpu,
+        owl_store::SnapDurability::Durable,
+    );
+    assert!(running.store.pin_snap_for_turn(7, orphan).expect("pin"));
+    running.device.dev.pool.snap_place(0, orphan);
+    running
+        .store
+        .note_turn_queued(
+            7,
+            77,
+            running.device.page1(),
+            &[1, 2, 3, 4],
+            &[],
+            &[[0, 0, 0]; 4],
+            false,
+            None,
+            &[],
+            &[0],
+            &[owl_store::SnapRole::Tail],
+            &[Some(orphan)],
+        )
+        .expect("queued");
+    running
+        .store
+        .note_turn_active(7, 77, Some(orphan), 0)
+        .expect("active");
+
+    assert!(
+        running.store.check_snapshot_invariants().is_empty(),
+        "在飞 turn 的未发布边界不是配对失守"
+    );
+    assert!(
+        running.store.snap_orphans().is_empty(),
+        "在飞快照不得进孤儿清单"
+    );
+    running.audit_snapshot_invariants(true);
+    assert_eq!(
+        running.store.snap_locate(orphan),
+        Some(owl_store::Tier::Gpu),
+        "另一个 turn 的 Release 对账不得强删在飞 turn 的快照"
+    );
+    assert_eq!(running.device.snap_used(), 1, "设备槽必须仍在");
+
+    // B 终局：gate 移除后，同一张无 KV 边界的快照才允许被收口。
+    running.store.note_turn_finished(7);
+    running.audit_snapshot_invariants(true);
+    assert_eq!(running.store.snap_locate(orphan), None, "终局后孤儿应出账");
+    assert_eq!(running.device.snap_used(), 0, "设备槽必须清掉");
 }
 
 /// **磁盘层门(S6)**:宿主装不下 ⇒ 溢写到磁盘(内容不丢),再能读回宿主。
@@ -3148,22 +3429,21 @@ pub async fn gpu_schedule_decision_surface() {
         eng.ingress.select(None);
         eng.close_admission(act.id);
         eng.store
-            .commit_turn_ledger(
-                act.session_id,
-                owl_store::TurnLedgerCommit {
-                    prompt_ids: &act.prompt_ids,
-                    out: &[],
-                    positions: &act.positions[..act.prompt_ids.len()],
-                    img_spans: Vec::new(),
-                    img_pads: Vec::new(),
-                    last_snap: None,
-                    last_snap_at: None,
-                    msg_snaps: Vec::new(),
-                    msg_snap_roles: Vec::new(),
-                    msg_snap_keys: Vec::new(),
-                },
-            )
-            .expect("提交位置账");
+            .commit_active_turn_snap_layout(act.id, &[], &[], &[], None, None)
+            .expect("清空模拟器活跃布局");
+        let ledger = eng.store.commit_turn_ledger(
+            act.session_id,
+            owl_store::TurnLedgerCommit {
+                turn: act.id,
+                prompt_ids: &act.prompt_ids,
+                out: &[],
+                positions: &act.positions[..act.prompt_ids.len()],
+                img_spans: Vec::new(),
+                img_pads: Vec::new(),
+            },
+        );
+        eng.store.note_turn_finished(act.id);
+        ledger.expect("提交位置账");
     }
     eng.submit_session(Some(sid), "一二三四五六七八九十", 2)
         .unwrap();

@@ -177,39 +177,35 @@ impl<D: DeviceClient> Engine<D> {
         if !self.device.dev.pool.geom.paged {
             return Ok(());
         }
-        let written = act.fed.min(act.prompt_ids.len());
-        if written == 0 {
+        let raw_written = act.fed.min(act.prompt_ids.len());
+        if raw_written == 0 {
             return Ok(());
         }
         let generated = act.fed.saturating_sub(act.prompt_ids.len());
-        let (spans, pads) = crate::vision::ledger_prefix(&act.img_spans, &act.img_pads, written);
-        let kept: Vec<(usize, owl_store::SnapRole, Option<owl_store::SnapKey>)> = act
-            .msg_snaps
-            .iter()
-            .copied()
-            .zip(act.msg_snap_roles.iter().copied())
-            .zip(act.msg_snap_keys.iter().copied())
-            .filter(|((b, _), _)| *b <= written)
-            .map(|((b, role), key)| (b, role, key))
-            .collect();
-        // 尾锚点的取舍（"必须落在可复用前缀内"）是**账本规则**，由
-        // `Store::commit_written_prefix` 统一判定；这里只把本 turn 的执行结果
-        // （布局点/角色/键）原样交给账本。
-        self.store.commit_written_prefix(
+        // 边界 clamp（不切半张图/半块 pad）、span/pad/布局过滤与尾锚点选择
+        // **全部在 store 内完成**；快照布局由 store 自持 active turn_gate 读取，
+        // engine 只报本 turn 的完整事实，不再自己裁/拼会话数组后再交给 store 落账。
+        let written = self.store.commit_written_prefix(
             act.session_id,
             owl_store::WrittenPrefixCommit {
+                turn: act.id,
                 prompt_ids: &act.prompt_ids,
-                written,
+                requested_written: raw_written,
                 positions: &act.positions,
-                img_spans: spans,
-                img_pads: pads,
-                last_snap: act.last_snap,
-                last_snap_at: act.last_snap_at,
-                msg_snaps: kept.iter().map(|(b, _, _)| *b).collect(),
-                msg_snap_roles: kept.iter().map(|(_, role, _)| *role).collect(),
-                msg_snap_keys: kept.into_iter().map(|(_, _, key)| key).collect(),
+                img_spans: act.img_spans.clone(),
+                img_pads: act.img_pads.clone(),
             },
         )?;
+        if written != raw_written {
+            owl_shared::log_debug!(
+                "prefix",
+                "中断落账切点由 store 收回到合法边界:session={:#x} turn={} fed={} written={}（不缓存半张图/半块 pad）",
+                act.session_id,
+                act.id,
+                raw_written,
+                written
+            );
+        }
         owl_shared::log_info!(
             "prefix",
             "中断落账:session={:#x} turn={} prompt 前缀 {} tok 入账(生成段 {generated} tok 不入缓存)⇒ 交给 Release(Abort) 发布链身份",

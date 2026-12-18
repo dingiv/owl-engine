@@ -383,12 +383,9 @@ impl<D: DeviceClient> Engine<D> {
                 self.boot.cfg.knobs.snap_session_cap
             );
         }
-        let msg_snaps = layout.points;
-        let msg_snap_roles = layout.roles;
-        let msg_snap_keys = layout.keys;
         debug_assert_eq!(
-            msg_snap_keys.len(),
-            msg_snap_roles.len(),
+            layout.keys.len(),
+            layout.roles.len(),
             "L1 keys/roles 必须同序等长"
         );
         // store 出的 drop 票：engine 只执行释放（设备槽+账）。
@@ -427,8 +424,10 @@ impl<D: DeviceClient> Engine<D> {
             positions_gap,
             deletion_first_a,
             deletion_ranges,
-            &msg_snap_keys,
-        );
+            &layout.points,
+            &layout.roles,
+            &layout.keys,
+        )?;
         self.ingress.enqueue(Turn {
             id,
             session_id,
@@ -439,9 +438,6 @@ impl<D: DeviceClient> Engine<D> {
             },
             reserve_new,
             prompt_ids,
-            msg_snaps,
-            msg_snap_roles,
-            msg_snap_keys,
             evict_snaps,
             img_spans,
             img_pads,

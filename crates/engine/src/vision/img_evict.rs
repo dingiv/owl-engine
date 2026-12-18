@@ -960,7 +960,7 @@ pub fn positions_after_splice(
         return Err("positions_after_splice: 新序列为空".to_string());
     }
     let mut pos: Vec<Pos3> = Vec::with_capacity(new_ids.len());
-    let tail_start;
+    let mut tail_start;
     if let Some(del) = deletion {
         let (a, b) = (del.a, del.b);
         if a > b || b > old_tokens.len() || a > new_ids.len() {
@@ -990,16 +990,33 @@ pub fn positions_after_splice(
         pos.extend_from_slice(&old_pos[..k]);
         tail_start = k;
     }
-    // 位置账只能从旧账**连续**拼;跨 tail_start 的图像段说明删除点落在图内,
-    // 这种形状不允许(页对齐 pad 律保证删点在图段边界)。
-    if spans
+    // 位置账只能从旧账**连续**拼；若新图像段跨过 tail_start（旧账尾落在
+    // 图像内：例如历史 abort 半张图、或同一位置图像网格长度变化），不能
+    // 复用该图像段内的旧位置 —— 把拼接点退到该段起点，整段按新网格重算。
+    // 删除点落在图像段内部（span.start < del.a）仍是结构错，响亮拒。
+    if let Some(sp) = spans
         .iter()
-        .any(|s| s.start < tail_start && s.end > tail_start)
+        .filter(|s| s.start < tail_start && s.end > tail_start)
+        .min_by_key(|s| s.start)
+        .copied()
     {
-        return Err(format!(
-            "positions_after_splice: 图像段跨越尾巴起点 {tail_start}(spans={:?})",
-            spans.iter().map(|s| (s.start, s.end)).collect::<Vec<_>>()
-        ));
+        if deletion.is_some_and(|d| sp.start < d.a) {
+            return Err(format!(
+                "positions_after_splice: 图像段跨越尾巴起点 {tail_start}(spans={:?})",
+                spans.iter().map(|s| (s.start, s.end)).collect::<Vec<_>>()
+            ));
+        }
+        owl_shared::log_warn!(
+            "img-evict",
+            "位置拼接点落在图像段内: tail_start={tail_start} → {}（该图像段按新网格重算；spans={:?}）",
+            sp.start,
+            spans
+                .iter()
+                .map(|s| (s.start, s.end))
+                .collect::<Vec<_>>()
+        );
+        pos.truncate(sp.start);
+        tail_start = sp.start;
     }
     // **紧凑文本的截断/改写 = 无洞**（2026-11-06 双并发门定谳）：
     // 纯文本会话的位置就是下标；客户端把旧尾巴截短（最常见：不带上一轮生成段
@@ -1982,6 +1999,37 @@ mod tests {
         let (s, p) = ledger_prefix(&spans, &pads, 10);
         assert_eq!(s.len(), 1, "只保留完整落在前缀内的 span");
         assert_eq!(p, vec![(0, 4)], "超出前缀尾的 pad 必须丢掉");
+    }
+
+    /// 旧账尾落在新图像段内部（例如历史 abort 半张图 / 图像网格长度变化）：
+    /// 不得整请求 400，必须把拼接点退到图像段起点并按新网格重算该段。
+    #[test]
+    fn positions_after_splice_recomputes_image_crossed_by_tail_start() {
+        let mrope = MropeCfg::new([11, 11, 10], 64, 1e7, 2).expect("mrope");
+        let ids = build(&[1, 1], 5);
+        let seq = pad(&ids, &[true, true], &[grid(), grid()]);
+        let (old_pos, _) =
+            compact_positions(&seq.ids, &seq.spans, IMG, &mrope).expect("旧位置账");
+        let cut = seq.spans[1].start + 16;
+        assert!(seq.spans[1].start < cut && cut < seq.spans[1].end);
+        let (pos, _max, gap) = positions_after_splice(
+            &seq.ids[..cut],
+            &old_pos[..cut],
+            &seq.ids,
+            &seq.spans,
+            None,
+            IMG,
+            &mrope,
+        )
+        .expect("图像段内尾巴必须可恢复，不得 400");
+        assert_eq!(pos.len(), seq.ids.len());
+        assert!(gap, "重建图像尾巴必须标位置洞");
+        let safe = seq.spans[1].start;
+        assert_eq!(
+            &pos[..safe],
+            &old_pos[..safe],
+            "图像段之前位置保持不动"
+        );
     }
 
     #[test]

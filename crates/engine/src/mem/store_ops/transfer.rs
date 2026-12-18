@@ -38,8 +38,8 @@ impl<D: DeviceClient> Engine<D> {
                     if let Err(ae) = self.store.finish_offload(&pairs, None) {
                         owl_shared::log_error!("store-rollback", "回滚再失败(原错误仍上抛):{ae}");
                     }
-                    let patches: Vec<(usize, u32)> =
-                        p.blocks.iter().map(|(i, _, slot)| (*i, *slot)).collect();
+                    let patches: Vec<(usize, owl_store::ChainHash, u32)> =
+                        p.blocks.iter().map(|(i, h, slot)| (*i, *h, *slot)).collect();
                     if let Err(pe) = self.store.patch_block_slots(p.sid, &patches) {
                         owl_shared::log_warn!(
                             "store",

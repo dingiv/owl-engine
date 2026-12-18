@@ -1688,11 +1688,28 @@ impl Attention {
         }
         let partial_out = s2.tmp_out.slice_view(0, vec![partial_elems]);
         let partial_stat = s2.tmp_out.slice_view(partial_elems, vec![stat_elems]);
+        // **页链数**：`ctx.seq_cu` 形状 = `[页链数 + 1]` —— 单 turn verify 是
+        // `[0, T]`（1 条链），M2 多 turn 合批 verify 是 `[0, rows_per, 2·rows_per, …]`
+        // （每 turn 一条独立链）。
+        //
+        // `pth` / `pth2` / `pth4` 三个 PTH pack 核只读 `block_table[b0]` 一条页链，
+        // 契约明确要求**相邻行共享同一条页链**；M2 合批 verify 把多个 turn 的行
+        // 拼在同一批里，行组边界（如 depth+1=7 时的行 7）会跨 turn，若仍走 pack
+        // 核就会让后一路读前一路的 KV 页链 ⇒ 并发串话/胡言乱语（2026-12-19
+        // 真机复现：两路独立 system/user，B 路输出 A 路私密 token）。多链必须走
+        // 逐行页表的 `gqa_tc`（grp≤8 的几何由 `pth_ok`/`tc_ok` 门保证）。
+        let verify_chains = ctx
+            .seq_cu
+            .and_then(|t| t.shape().last().copied())
+            .map(|n| n.saturating_sub(1))
+            .filter(|&n| n > 0)
+            .unwrap_or(1);
+        let single_chain = verify_chains == 1;
         // verify 的 bt8 是同一页链的 depth1 行平铺(逐行 kv_lens 不同),
-        // 相邻行共享 K/V ⇒ tokens>1 走 pack 核(K/V 只读一遍)。
+        // 相邻行共享 K/V ⇒ 单链时 tokens>1 走 pack 核(K/V 只读一遍)。
         // 2026-11-23:四行 pack 在 3090 上比两行再快 12–15%;
         // `tokens >= 4` 才启用,不足四行走两行/单行。
-        let pack4 = ctx.env.int8_verify_pack4 && tokens >= 4;
+        let pack4 = single_chain && ctx.env.int8_verify_pack4 && tokens >= 4;
         // **滑动窗口层在 int8 verify 上没有核**（2026-12-17 补齐门）：
         // 四个分片臂（`pth`/`pth2`/`pth4`/`gqa_tc`）的签名里**都没有窗口标量**，
         // 旧码把窗口塞进 `base_pos` 那根，`>0` 会被当 causal 基准、`=0` 会切
@@ -1714,7 +1731,10 @@ impl Attention {
         // (fp8 走另一套核，所以只有 int8 池档命中；单卡 3090 / TP2 3080 同病)。
         // 另：`pth` / `gqa_tc` 两个臂的签名**只有 6 根**(没有 base_pos)，
         // 旧码对它们也多传一根 —— 那条路 `lower_kernel` 组合期会响亮 panic。
-        let split_kernel = if pth_ok && pack4 {
+        let split_kernel = if !single_chain {
+            // M2 多 turn 合批：每行各自 `bt8` 页链；pack 核的共享链假设不成立。
+            SemanticKernel::Int8DecodeGqaTcSplit
+        } else if pth_ok && pack4 {
             SemanticKernel::Int8DecodePth4PcSplit
         } else if pth_ok && tokens > 1 {
             SemanticKernel::Int8DecodePth2PcSplit

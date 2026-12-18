@@ -832,7 +832,12 @@ impl<D: DeviceClient> Engine<D> {
             self.rollback_failed_start(turn.id, Some(gdn_row), turn.session_id);
             return Err(e.into());
         }
-        self.start_one_committed(turn, gdn_row).await
+        let turn_id = turn.id;
+        let started = self.start_one_committed(turn, gdn_row).await;
+        if started.is_err() {
+            self.store.note_turn_finished(turn_id);
+        }
+        started
     }
 
     /// **已提交准入后的启动**（plan/commit 路径）：
@@ -844,7 +849,12 @@ impl<D: DeviceClient> Engine<D> {
         applied: owl_store::AdmissionApplied,
     ) -> Result<BeginPlan> {
         self.ingress.clear_admit_wait();
-        self.start_one_committed(turn, applied.gdn_row).await
+        let turn_id = turn.id;
+        let started = self.start_one_committed(turn, applied.gdn_row).await;
+        if started.is_err() {
+            self.store.note_turn_finished(turn_id);
+        }
+        started
     }
 
     async fn start_one_committed(
@@ -869,6 +879,13 @@ impl<D: DeviceClient> Engine<D> {
         //
         // 锁①后半(2026-10-19):非虚拟化档覆盖整条 prompt;虚拟化档只长到
         // 首个 chunk 的那几页,后续由 `execute_prefill` 逐 chunk 增量长。
+        let queued_snap_points = self
+            .store
+            .queued_turn_snap_points(turn.id)
+            .ok_or_else(|| ModelError::EngineInvariant {
+                what: format!("turn {} 起跑:排队快照布局不在 store 账", turn.id),
+            })?
+            .to_vec();
         let start_target = if self.boot.cfg.knobs.kvmem_virtualization {
             prefill_step_chunk_msg(
                 0,
@@ -876,7 +893,7 @@ impl<D: DeviceClient> Engine<D> {
                 self.boot.cfg.prefill_chunk,
                 prefill_tail_merge_for(self.boot.cfg.prefill_chunk),
                 prefill_align_page(self.boot.cfg.knobs.prefix_cache, self.device.page()),
-                &turn.msg_snaps,
+                &queued_snap_points,
                 &turn.evict_snaps,
                 crate::engine::SNAP_MSG_MIN_SPAN,
             )
@@ -1215,26 +1232,17 @@ impl<D: DeviceClient> Engine<D> {
         self.store.note_turn_active(
             turn.id,
             turn.session_id,
-            &turn.msg_snap_keys,
             restore_key,
-            restore_key,
-        );
+            cached_len,
+        )?;
         self.ingress.push_active(crate::sched::turn::ActiveTurn {
             id: turn.id,
             session_id: turn.session_id,
             gdn_slot: gdn_row,
-            // 回滚键 = 当前 turn 的第一个已知边界;capture 后会被更新。
-            last_snap: restore_key,
-            last_snap_at: restore_key.map(|_| cached_len),
-            reuse_snap: restore_key,
-            reuse_snap_at: restore_key.map(|_| cached_len).unwrap_or(0),
             started_ms,
             prompt_ids: turn.prompt_ids,
             draft_text_ids: draft_text.ids,
             draft_text_prefix: draft_text.prefix,
-            msg_snaps: turn.msg_snaps,
-            msg_snap_roles: turn.msg_snap_roles,
-            msg_snap_keys: turn.msg_snap_keys,
             evict_snaps: turn.evict_snaps,
             max_new: turn.spec.max_new,
             reserve_new: turn.reserve_new,
@@ -1483,6 +1491,8 @@ impl<D: DeviceClient> Engine<D> {
     /// 围栏没跑完，响亮 WARN）。不二次归还：重复归还必定 `Invariant`，
     /// 拿错误当控制流会把真故障一起吞掉。
     fn rollback_failed_start(&mut self, turn_id: u64, gdn_row: Option<usize>, session_id: u64) {
+        // 启动失败 turn 不再进入活跃账：同时摘掉仍未迁移的 queued turn_gate 事实。
+        self.store.note_turn_finished(turn_id);
         // **计划阶段已把复用链挂进会话表**（`plan_prefix_reuse` 对 m 块 incref）：
         // start 失败必须原样还掉，否则这些块 refs>1 ⇒ `sync_pool_account` 把整条
         // 链算进"会话持有面"（不可动面）⇒ 之后腾位搬不动、准入被拒。
@@ -2612,6 +2622,7 @@ impl<D: DeviceClient> Engine<D> {
         self.store.commit_image_gap(
             turn.session_id,
             owl_store::ImageGapCommit {
+                turn: turn.id,
                 block_hashes: d.hashes,
                 tokens: turn.prompt_ids[..d.cached_len].to_vec(),
                 block_table: d.table,
@@ -2647,9 +2658,6 @@ impl<D: DeviceClient> Engine<D> {
                 );
             });
         }
-        turn.msg_snaps = snap_points;
-        turn.msg_snap_roles = snap_roles;
-        turn.msg_snap_keys = snap_keys;
         self.telemetry.img_evict.absorbed += 1;
         self.telemetry.img_evict.last = Some(crate::engine::ImgEvictTrace {
             a: d.a,
@@ -3351,13 +3359,12 @@ impl<D: DeviceClient> Engine<D> {
                 if let Some(turn) = picked {
                     let facts = facts_of_queued(&turn);
                     let turn_id = turn.id;
-                    self.store.note_turn_dequeued(turn_id);
-                    let applied =
-                        planned_start
-                            .take()
-                            .ok_or_else(|| ModelError::EngineInvariant {
-                                what: "准入放行但无 plan 提交结果（store 账未落）".into(),
-                            })?;
+                    let Some(applied) = planned_start.take() else {
+                        self.store.note_turn_finished(turn_id);
+                        return Err(ModelError::EngineInvariant {
+                            what: "准入放行但无 plan 提交结果（store 账未落）".into(),
+                        });
+                    };
                     let start_result = self.start_one_planned(turn, applied).await;
                     match start_result {
                         Ok(b) => {
@@ -3381,6 +3388,7 @@ impl<D: DeviceClient> Engine<D> {
                                     "turn {turn_id} 启动失败收尾失败：{rb}（原错误：{e}）"
                                 );
                             }
+                            self.store.note_turn_finished(turn_id);
                             owl_shared::log_warn!(
                                 "sched",
                                 "turn {turn_id} 启动失败（只弃本 turn）：{e}"
@@ -3665,13 +3673,20 @@ impl<D: DeviceClient> Engine<D> {
                 .iter()
                 .any(|a| a.fed >= a.prompt_ids.len());
             let chunk_cap = crate::sched::prefill_cap(self.boot.cfg.prefill_chunk, has_gen);
+            let snap_points = self
+                .store
+                .active_turn_snap_points(act.id)
+                .map(|s| s.to_vec())
+                .ok_or_else(|| ModelError::EngineInvariant {
+                    what: format!("活跃 turn {} 的快照布局不在 store 账", act.id),
+                })?;
             let mut chunk = prefill_step_chunk_msg(
                 base,
                 act.prompt_ids.len(),
                 chunk_cap,
                 prefill_tail_merge_for(chunk_cap),
                 prefill_align_page(self.boot.cfg.knobs.prefix_cache, page),
-                &act.msg_snaps,
+                &snap_points,
                 &act.evict_snaps,
                 crate::engine::SNAP_MSG_MIN_SPAN,
             )

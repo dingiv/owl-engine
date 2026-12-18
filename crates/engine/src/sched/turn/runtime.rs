@@ -168,7 +168,6 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         publish: AbandonPublish,
     ) {
         debug_assert_eq!(act.id, turn_id, "abandon_active: turn id 与 act 不同源");
-        self.store.note_turn_finished(act.id);
         // **弃置乒乓载荷（M4 步②）**：中断可能停在 stage0 入队之后的任意位置 ——
         // 管道里的 4 条流已经没有末段消费者（块随 `Release(Abort)` 归还），
         // 必须就地丢掉并告警；否则下一次 prefill 会撞「载荷身份不匹配」而报错。
@@ -202,6 +201,9 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         if let Err(e) = self.release_turn_snaps(act.id) {
             owl_shared::log_warn!("snap", "turn {} 中断:释放快照 pin 失败: {e}", act.id);
         }
+        // 落账完成后再摘 turn_gate（保护面随终局收口；先前提前摘会让
+        // `ledger_written` 读不到 store 自持的布局事实）。
+        self.store.note_turn_finished(act.id);
         // ⚠️ **不在这里对账**（2026-12-21 现场：TTFT 从 0.2s 涨到 11~20s）：
         // 本 turn 的 KV 链要到紧随其后的 `StoreHook::Release(...)` 才发布，
         // 此刻它自己的新快照边界还不在树里 ⇒ 对账会把它们判成孤儿**强制作废**
@@ -267,16 +269,17 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         //
         // `at == fed` 也走同一条快路径：那里已有持久快照就是同一边界的
         // 同内容，不必再拷一次 159 MiB。
-        let promoted = act
-            .last_snap
-            .filter(|_| act.last_snap_at == Some(at))
+        let promoted = self
+            .store
+            .active_turn_last_snap(turn)
+            .filter(|(at_last, _)| *at_last == at)
+            .map(|(_, key)| key)
             .is_some_and(|key| {
                 self.store
                     .promote_snap_durable(key, owl_store::SnapRole::Tail)
             });
         if promoted {
-            self.ingress.add_active_snap_point(at)?;
-            self.sync_active_turn_gate();
+            self.add_active_snap_point(at)?;
             self.reconcile_active_snap_layout().await?;
             owl_shared::metrics::with_metrics_store(|m| {
                 m.counter_add("snap.capture.abort_promote", 1, file!(), line!());
@@ -297,8 +300,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             );
             return Ok(());
         }
-        self.ingress.add_active_snap_point(at)?;
-        self.sync_active_turn_gate();
+        self.add_active_snap_point(at)?;
         let captured = self
             .capture_snap_at_cursor(
                 sid,
@@ -346,9 +348,10 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                 // **G7 同款修复（2026-12-03）**：`at < fed` 时 `at` 处往往已有
                 // 一张 Transient 生成段快照 —— 必须**升级**它，否则旧路径
                 // 的 reconcile 对 Transient 恒拒，尾锚点实际没被保护。
-                let promoted = act
-                    .last_snap
-                    .filter(|_| act.last_snap_at == Some(at))
+                let last_snap = self.store.active_turn_last_snap(act.id);
+                let promoted = last_snap
+                    .filter(|(at_last, _)| *at_last == at)
+                    .map(|(_, key)| key)
                     .is_some_and(|key| {
                         self.store
                             .promote_snap_durable(key, owl_store::SnapRole::Tail)
@@ -359,26 +362,22 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                     act.fed,
                     act.prompt_ids.len() / page * page,
                     act.cached_start,
-                    act.last_snap_at
+                    last_snap.map(|(at_last, _)| at_last)
                 );
                 if promoted && at != act.fed {
-                    if let Err(e) = self.ingress.add_active_snap_point(at) {
+                    if let Err(e) = self.add_active_snap_point(at) {
                         owl_shared::log_warn!("snap", "turn 末布局点追加失败: {e}");
+                    } else if let Err(e) = self.reconcile_active_snap_layout().await {
+                        owl_shared::log_warn!("snap", "turn 末布局压缩失败: {e}");
                     } else {
-                        self.sync_active_turn_gate();
-                        if let Err(e) = self.reconcile_active_snap_layout().await {
-                            owl_shared::log_warn!("snap", "turn 末布局压缩失败: {e}");
-                        } else {
-                            owl_shared::metrics::with_metrics_store(|m| {
-                                m.counter_add("snap.capture.complete_promote", 1, file!(), line!());
-                            });
-                        }
+                        owl_shared::metrics::with_metrics_store(|m| {
+                            m.counter_add("snap.capture.complete_promote", 1, file!(), line!());
+                        });
                     }
                 } else if at > 0 && at == act.fed {
-                    if let Err(e) = self.ingress.add_active_snap_point(at) {
+                    if let Err(e) = self.add_active_snap_point(at) {
                         owl_shared::log_warn!("snap", "turn 末布局点追加失败: {e}");
                     } else {
-                        self.sync_active_turn_gate();
                         match self
                             .capture_snap_at_cursor(
                                 sid,
@@ -421,7 +420,6 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             .ok_or_else(|| ModelError::EngineInvariant {
                 what: "turn_end:无活跃 turn".into(),
             })?;
-        self.store.note_turn_finished(act.id);
         // **单 turn 诊断账**:在 take_exec 之后、任何收口动作之前取快照。
         // `started_ms` = start_one 起跑;首 token 时间由 `sample_and_emit` 写。
         let now = crate::utils::now_ms();
@@ -455,22 +453,21 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         // spec 轮机器状态随 act(TurnSpecState)销毁 —— 跨 turn 残留
         // 结构性消失(2026-10-10 生命周期收口;原手动 spec_drafts_host 清)
         // 会话账落地(S1 收口):KV 此刻 = prompt 全量 + 生成段;GDN 状态
-        // 跨 turn 连续。临时会话终了即焚(表不随 turn 数无界增长)
-        self.store.commit_turn_ledger(
+        // 跨 turn 连续。快照布局/尾锚点由 store 从自持 active turn_gate 读取，
+        // 落账后再摘 gate（失败也不能把 gate 留在账上）。
+        let ledger = self.store.commit_turn_ledger(
             act.session_id,
             owl_store::TurnLedgerCommit {
+                turn: act.id,
                 prompt_ids: &act.prompt_ids,
                 out: &act.out,
                 positions: &act.positions,
                 img_spans: act.img_spans.clone(),
                 img_pads: act.img_pads.clone(),
-                last_snap: act.last_snap,
-                last_snap_at: act.last_snap_at,
-                msg_snaps: act.msg_snaps.clone(),
-                msg_snap_roles: act.msg_snap_roles.clone(),
-                msg_snap_keys: act.msg_snap_keys.clone(),
             },
-        )?;
+        );
+        self.store.note_turn_finished(act.id);
+        ledger?;
         // A3：会话账已收口，释放本 turn 的快照硬 pin（最后一个 holder 才清内容）。
         self.release_turn_snaps(act.id)?;
         // ⚠️ **不在这里对账**（2026-12-21 现场：TTFT 从 0.2s 涨到 11~20s）：

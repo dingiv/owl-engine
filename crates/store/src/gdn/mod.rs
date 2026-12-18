@@ -835,6 +835,24 @@ impl StateStore {
         self.snaps.iter().map(|(k, s)| (*k, s.tier)).collect()
     }
 
+    /// 指定层中**不会进入全局淘汰候选**的快照数：共享（>1 holder）或任一 Turn pin。
+    ///
+    /// 与 [`Self::evict_candidates`] 的过滤条件同源；快照槽保护面据此留出至少
+    /// 一个可腾挪槽位，避免共享快照 + 活跃 Turn pin 占满设备槽后，把最后一张
+    /// 空闲/单 holder 快照也保护掉，导致新 Tail/History 捕获永久被跳过。
+    pub(crate) fn snap_locked_in_tier(&self, tier: Tier) -> usize {
+        self.snaps
+            .values()
+            .filter(|e| {
+                e.tier == tier
+                    && (e.holders.len() > 1
+                        || e.holders
+                            .iter()
+                            .any(|h| matches!(h, SnapHolder::Turn(_))))
+            })
+            .count()
+    }
+
     /// 是否被两个及以上 holder 共享（不在账 = `false`）。
     pub(crate) fn snap_is_shared(&self, key: SnapKey) -> bool {
         self.snaps.get(&key).is_some_and(|s| s.holders.len() >= 2)

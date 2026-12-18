@@ -353,7 +353,12 @@ impl<D: DeviceClient> Engine<D> {
         for a in self.ingress.active_slice() {
             let mut fed = a.fed.min(a.prompt_ids.len());
             if snap_gate {
-                fed = fed.min(a.last_snap_at.unwrap_or(0));
+                fed = fed.min(
+                    self.store
+                        .active_turn_last_snap(a.id)
+                        .map(|(at, _)| at)
+                        .unwrap_or(0),
+                );
             }
             if fed == 0 {
                 continue;

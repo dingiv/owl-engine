@@ -187,55 +187,6 @@ impl TurnLedger {
 }
 
 impl TurnLedger {
-    /// 把当前游标的最后完整页加入活跃 turn 的布局点（幂等）。
-    ///
-    /// Tail/History 布局按 token offset 计算；turn 结束/中断时生成段末尾
-    /// 可能尚未出现在 submit 的候选里，必须先把 `at` 纳入再拍 Tail。
-    pub(crate) fn add_active_snap_point(&mut self, at: usize) -> Result<()> {
-        if at == 0 {
-            return Ok(());
-        }
-        let act = self.active_mut()?;
-        if let Err(pos) = act.msg_snaps.binary_search(&at) {
-            act.msg_snaps.insert(pos, at);
-            act.msg_snap_roles.insert(pos, owl_store::SnapRole::Tail);
-            act.msg_snap_keys.insert(pos, None);
-        }
-        Ok(())
-    }
-}
-
-impl TurnLedger {
-    /// prefill 边界的快照角色：prompt 末页 / 消息边界按布局角色；
-    /// 可删图锚点与普通 chunk 边界都落 History。
-    ///
-    /// **可删图锚点（`evict_snaps`）恒落 `History`**（2026-11-13）：它们是
-    /// 删除发生时的恢复面，但**不是长期资产** —— 不进 `msg_snap_keys` /
-    /// `tail_snap` / `Protected`；槽位/宿主/盘紧张时与其它 History 一样先走。
-    pub(crate) fn prefill_snap_role(&self, fed: usize) -> owl_store::SnapRole {
-        let Ok(act) = self.active() else {
-            return owl_store::SnapRole::History;
-        };
-        if fed >= act.prompt_ids.len() {
-            return owl_store::SnapRole::Tail;
-        }
-        // 布局角色优先：消息边界点可能同时是可删图锚点，但它在
-        // msg_snaps 里被标成 Tail/History，不能按图锚点降成 History。
-        if let Ok(i) = act.msg_snaps.binary_search(&fed) {
-            return act
-                .msg_snap_roles
-                .get(i)
-                .copied()
-                .unwrap_or(owl_store::SnapRole::History);
-        }
-        if act.evict_snaps.binary_search(&fed).is_ok() {
-            return owl_store::SnapRole::History;
-        }
-        owl_store::SnapRole::History
-    }
-}
-
-impl TurnLedger {
     pub(crate) fn active_is_empty(&self) -> bool {
         self.active.is_empty()
     }
@@ -394,27 +345,36 @@ impl Default for TurnLedger {
 }
 
 impl<D: DeviceClient> crate::engine::Engine<D> {
-    /// **把当前活跃 turn 快照事实同步给 store**（store 自持 active/queued 账）。
+    /// 把当前游标的最后完整页加入活跃 turn 的布局点（幂等；写 store 账）。
     ///
-    /// 多活跃批相位里 `active_turn()` 没有执行选择器会报错；这里按活跃集
-    /// 逐个同步，确保每个 active turn 的保护面都与 engine 账一致。
-    pub(crate) fn sync_active_turn_gate(&mut self) {
-        let snaps: Vec<_> = self
-            .ingress
-            .actives()
-            .map(|a| {
-                (
-                    a.id,
-                    a.session_id,
-                    a.msg_snap_keys.clone(),
-                    a.last_snap,
-                    a.reuse_snap,
-                )
-            })
-            .collect();
-        for (id, session, keys, last_snap, reuse_snap) in snaps {
-            self.store
-                .note_turn_active(id, session, &keys, last_snap, reuse_snap);
+    /// Tail/History 布局按 token offset 计算；turn 结束/中断时生成段末尾
+    /// 可能尚未出现在 submit 的候选里，必须先把 `at` 纳入再拍 Tail。
+    pub(crate) fn add_active_snap_point(&mut self, at: usize) -> Result<()> {
+        if at == 0 {
+            return Ok(());
         }
+        let id = self.ingress.active()?.id;
+        self.store.note_turn_active_snap_point(id, at)?;
+        Ok(())
+    }
+
+    /// prefill 边界的快照角色：prompt 末页 / 消息边界按 store 布局角色；
+    /// 可删图锚点与普通 chunk 边界都落 History。
+    pub(crate) fn prefill_snap_role(&self, fed: usize) -> owl_store::SnapRole {
+        let Ok(act) = self.ingress.active() else {
+            return owl_store::SnapRole::History;
+        };
+        if fed >= act.prompt_ids.len() {
+            return owl_store::SnapRole::Tail;
+        }
+        // 布局角色优先：消息边界点可能同时是可删图锚点，但它在
+        // store 布局里被标成 Tail/History，不能按图锚点降成 History。
+        if let Some(role) = self.store.active_turn_snap_role(act.id, fed) {
+            return role;
+        }
+        if act.evict_snaps.binary_search(&fed).is_ok() {
+            return owl_store::SnapRole::History;
+        }
+        owl_store::SnapRole::History
     }
 }

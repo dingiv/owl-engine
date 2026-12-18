@@ -91,7 +91,7 @@ pub struct SessionTable {
 
 impl SessionTable {
     /// **会话账查询**(显式 `Result`;2026-10-17 裁决:账缺失**不 panic**)。
-    pub fn session(&self, id: u64) -> Result<&AgentSession> {
+    pub(crate) fn session(&self, id: u64) -> Result<&AgentSession> {
         self.sessions
             .get(&id)
             .ok_or_else(|| owl_iface::contract::ModelError::EngineInvariant {
@@ -136,7 +136,7 @@ impl SessionTable {
     }
 
     /// 同上(可变)。
-    pub fn session_mut(&mut self, id: u64) -> Result<&mut AgentSession> {
+    pub(crate) fn session_mut(&mut self, id: u64) -> Result<&mut AgentSession> {
         self.sessions
             .get_mut(&id)
             .ok_or_else(|| owl_iface::contract::ModelError::EngineInvariant {
@@ -146,7 +146,7 @@ impl SessionTable {
 
     /// 把会话从账中取出（所有权转移；用于"销毁旧账 → 新建替换"路径）。
     /// 取出后调用方必须在所有成功/失败路径把新账 `put` 回来。
-    pub fn take(&mut self, id: u64) -> Result<AgentSession> {
+    pub(crate) fn take(&mut self, id: u64) -> Result<AgentSession> {
         self.sessions
             .remove(&id)
             .ok_or_else(|| owl_iface::contract::ModelError::EngineInvariant {
@@ -155,7 +155,7 @@ impl SessionTable {
     }
 
     /// 把新账放回表中（`take` 的配对口；重复 id = 结构错，响亮拒绝）。
-    pub fn put(&mut self, session: AgentSession) -> Result<()> {
+    pub(crate) fn put(&mut self, session: AgentSession) -> Result<()> {
         let id = session.id;
         if self.sessions.insert(id, session).is_some() {
             return Err(owl_iface::contract::ModelError::EngineInvariant {
@@ -176,7 +176,7 @@ impl SessionTable {
     /// **S2b(§28)**:会话**不再占 GDN 行**(行 = 活跃 turn 的资源,随 turn 借还)
     /// ⇒ 建会话不再有"格耗尽"这条路,也不再需要"LRU 逐出会话"来腾格。
     /// 能挂多少会话只受**缓存面 + 宿主预算**约束(§2.3 的目标形态)。
-    pub fn get_or_create(&mut self, id: Option<u64>) -> Result<(u64, &mut AgentSession)> {
+    pub(crate) fn get_or_create(&mut self, id: Option<u64>) -> Result<(u64, &mut AgentSession)> {
         // **临时会话**（`id == None` = 客户端没给会话 id ⇒ 不会有下一轮）：
         // turn 收尾要连草稿链一起还（草稿链不可按内容复用，留着只会把
         // 单链容量的 MTP 页池吃干）。显式 id 的会话照旧跨 turn 保留。
@@ -389,7 +389,7 @@ impl SessionTable {
     }
 
     /// 按 id 查会话账(可变;不存在 = `None`)。
-    pub fn get_mut(&mut self, id: u64) -> Option<&mut AgentSession> {
+    pub(crate) fn get_mut(&mut self, id: u64) -> Option<&mut AgentSession> {
         self.sessions.get_mut(&id)
     }
 
@@ -420,7 +420,7 @@ impl SessionTable {
     }
 
     /// 会话结束(客户端显式关闭;KV 区域归还 —— M0.5 单槽 = 账本清理)
-    pub fn close(&mut self, id: u64) -> Result<()> {
+    pub(crate) fn close(&mut self, id: u64) -> Result<()> {
         self.sessions
             .remove(&id)
             .map(|_| ())
