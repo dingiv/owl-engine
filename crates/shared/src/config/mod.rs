@@ -93,7 +93,7 @@
 //! | spec | mtp_window_min_ctx | usize / 0(短 ctx 不压缩的门槛) |
 //! | spec | adaptive_depth / depth_min / depth_max / depth_switch_ctx / adaptive_min_tpr | flag / false、3、0、49152、3.0(MTP 多档图族 + T1b 门；depth_max = 长窗口上限) |
 //! | sampling | mode | SamplerMode 枚举("greedy"\\|"sampling")/ sampling |
-//! | sampling | temp / topk / topp / rep_penalty | 1.0 / 20 / 0.95 / 1.0 |
+//! | sampling | temp / topk / topp / rep_penalty / frequency_penalty / presence_penalty | 1.0 / 20 / 0.95 / 1.0 / 0.0 / 0.0 |
 //! | load | verify / debug_tap | flag / false |
 //! | dispatch | qkv_fuse / gdn_fused_decode / gdn_fused_decode_v2 | bool / 全真(**正语义**) |
 //! | dispatch | force_naive_prefill | flag / false(原 `prefill_split` 已退役:FI 恒在用,分支不可达) |
@@ -2097,7 +2097,12 @@ pub struct SamplingCfg {
     pub temp: f32,
     pub topk: usize,
     pub topp: f32,
+    /// vLLM `repetition_penalty`（prompt∪output，每个不同 token 一次；1.0=关）
     pub rep_penalty: f32,
+    /// vLLM `frequency_penalty`（output 出现次数线性扣分；0.0=关）
+    pub frequency_penalty: f32,
+    /// vLLM `presence_penalty`（output 出现过即扣一次；0.0=关）
+    pub presence_penalty: f32,
 }
 
 /// 装载域(校验/观测)
@@ -2976,6 +2981,8 @@ impl Default for SamplingCfg {
             topk: 20,
             topp: 0.95,
             rep_penalty: 1.0,
+            frequency_penalty: 0.0,
+            presence_penalty: 0.0,
         }
     }
 }

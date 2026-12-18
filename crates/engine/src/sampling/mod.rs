@@ -30,9 +30,11 @@ pub(crate) use candidates::*;
 ///
 /// 为什么要固定:图槽形状是捕获期契约,长度不能随请求/上下文变 —— 变长就
 /// 要新建图桶(本刀明确禁止)。语义 = 最近 256 个**已提交** token(去重排序)。
+#[cfg(test)]
 pub const REP_HISTORY_WINDOW: usize = 256;
 
 /// 空槽/尾部填充值。真实词表 id < 2²⁴(见 argmax 契约),不会碰撞。
+#[cfg(test)]
 pub const REP_HISTORY_SENTINEL: u32 = u32::MAX;
 
 /// 构建设备端惩罚集:最近 [`REP_HISTORY_WINDOW`] 个已提交 token,
@@ -41,6 +43,7 @@ pub const REP_HISTORY_SENTINEL: u32 = u32::MAX;
 /// 输入拆成 prompt/generated 两段只是为了避免调用点各拼一份 Vec;语义上就是
 /// `prompt_ids ++ generated` 的尾部窗口。草稿 token 不进入 v1 的历史(它们是
 /// speculative,尚未提交;见交接文档 §3.1)。
+#[cfg(test)]
 #[must_use]
 pub fn penalty_history(prompt_ids: &[u32], generated: &[u32]) -> Vec<u32> {
     let total = prompt_ids.len().saturating_add(generated.len());
@@ -59,30 +62,176 @@ pub fn penalty_history(prompt_ids: &[u32], generated: &[u32]) -> Vec<u32> {
     hist
 }
 
-/// 采样配置(generation_config 同款三维 + 反循环惩罚)
+/// **设备端全局惩罚的宿主账本缓存**（2026-12-18，turn 生命周期）。
+///
+/// 存储形式直接是**图输入槽的 f32 位型载体**（U32 槽按位型承载；与旧
+/// `rep_hist` 同约定），从而每轮零转换直接 `write_block`：
+/// - `rep_bits`   : prompt ∪ output 的 presence 位图（ceil(vocab/32) u32）
+/// - `out_bits`   : output 的 presence 位图（presence-only 快路）
+/// - `out_counts` : output 逐 token 计数（frequency != 0 才建；精确 u32）
+///
+/// 增量更新：prompt 只扫一次；`out` 追加新 token 时只补增量（`out.len()`
+/// 增长由 `sample_and_emit` 完成）。语义与 [`apply_vllm_penalties`] 一致。
+#[derive(Default)]
+pub(crate) struct PenaltyCache {
+    vocab: usize,
+    prompt_len: usize,
+    rep_prompt_built: usize,
+    rep_out_built: usize,
+    out_bits_built: usize,
+    out_counts_built: usize,
+    rep_bits: Vec<f32>,
+    out_bits: Vec<f32>,
+    out_counts: Vec<f32>,
+}
+
+/// 一到多槽的装填值（仅包含本步真正要写的槽；未写槽由内核标量关掉）。
+pub(crate) struct PenaltySlotValues {
+    pub scalars: Vec<f32>,
+    pub rep_bits: Option<Vec<f32>>,
+    pub out_bits: Option<Vec<f32>>,
+    pub out_counts: Option<Vec<f32>>,
+}
+
+impl PenaltyCache {
+    fn set_bit(table: &mut [f32], t: usize) {
+        let idx = t >> 5;
+        let bits = table[idx].to_bits() | (1u32 << (t & 31));
+        table[idx] = f32::from_bits(bits);
+    }
+
+    /// 计算本步要装填的惩罚槽（未启用时只返回中性 scalar，不碰大表）。
+    pub(crate) fn build_slots(
+        &mut self,
+        sampler_on: bool,
+        cfg: &SamplerCfg,
+        prompt_ids: &[u32],
+        out: &[u32],
+        vocab: usize,
+    ) -> PenaltySlotValues {
+        let active = sampler_on && cfg.has_penalties();
+        if !active {
+            return PenaltySlotValues {
+                scalars: vec![1.0, 0.0, 0.0],
+                rep_bits: None,
+                out_bits: None,
+                out_counts: None,
+            };
+        }
+        if self.vocab != vocab || self.prompt_len != prompt_ids.len() {
+            self.vocab = vocab;
+            self.prompt_len = prompt_ids.len();
+            let bits = vocab.div_ceil(32).max(1);
+            self.rep_bits = vec![0.0; bits];
+            self.out_bits = vec![0.0; bits];
+            self.out_counts = vec![0.0; vocab.max(1)];
+            self.rep_prompt_built = 0;
+            self.rep_out_built = 0;
+            self.out_bits_built = 0;
+            self.out_counts_built = 0;
+        }
+        let rep = cfg.rep_penalty;
+        let pres = cfg.presence_penalty;
+        let freq = cfg.frequency_penalty;
+        let need_rep = rep != 1.0;
+        let need_freq = freq != 0.0;
+        let need_out_bits = !need_freq && pres != 0.0;
+        let bits = vocab.div_ceil(32).max(1);
+        let mut out_rep = None;
+        let mut out_bits = None;
+        let mut out_counts = None;
+
+        if need_rep {
+            if self.rep_bits.len() != bits
+                || out.len() < self.rep_out_built
+                || prompt_ids.len() < self.rep_prompt_built
+            {
+                self.rep_bits = vec![0.0; bits];
+                self.rep_prompt_built = 0;
+                self.rep_out_built = 0;
+            }
+            for &t in &prompt_ids[self.rep_prompt_built..] {
+                let t = t as usize;
+                if t < vocab {
+                    Self::set_bit(&mut self.rep_bits, t);
+                }
+            }
+            self.rep_prompt_built = prompt_ids.len();
+            for &t in &out[self.rep_out_built..] {
+                let t = t as usize;
+                if t < vocab {
+                    Self::set_bit(&mut self.rep_bits, t);
+                }
+            }
+            self.rep_out_built = out.len();
+            out_rep = Some(self.rep_bits.clone());
+        }
+        if need_out_bits {
+            if self.out_bits.len() != bits || out.len() < self.out_bits_built {
+                self.out_bits = vec![0.0; bits];
+                self.out_bits_built = 0;
+            }
+            for &t in &out[self.out_bits_built..] {
+                let t = t as usize;
+                if t < vocab {
+                    Self::set_bit(&mut self.out_bits, t);
+                }
+            }
+            self.out_bits_built = out.len();
+            out_bits = Some(self.out_bits.clone());
+        }
+        if need_freq {
+            if self.out_counts.len() != vocab.max(1) || out.len() < self.out_counts_built {
+                self.out_counts = vec![0.0; vocab.max(1)];
+                self.out_counts_built = 0;
+            }
+            for &t in &out[self.out_counts_built..] {
+                let t = t as usize;
+                if t < vocab {
+                    let c = self.out_counts[t].to_bits().saturating_add(1);
+                    self.out_counts[t] = f32::from_bits(c);
+                }
+            }
+            self.out_counts_built = out.len();
+            out_counts = Some(self.out_counts.clone());
+        }
+        PenaltySlotValues {
+            scalars: vec![rep, pres, freq],
+            rep_bits: out_rep,
+            out_bits,
+            out_counts,
+        }
+    }
+}
+
+/// 采样配置(generation_config 同款三维 + vLLM 同语义全局惩罚)
 #[derive(Clone, Copy, Debug)]
 pub struct SamplerCfg {
     pub temp: f32,
     pub topk: usize,
     pub topp: f32,
-    /// 重复惩罚(llama.cpp 同语义:**每个不同 token 只施加一次**;正 logit 除,
-    /// 负 logit 乘;1.0 = 关)。
-    ///
-    /// ⚠️ 默认 **1.0(关)**(2026-10-14 由 1.15 改回):该旋钮是 owl 自加的
-    /// "反循环服务档",而 checkpoint `generation_config`、OpenAI 协议、
-    /// vLLM(pi 侧无 `samplingParams`)都不施加 ⇒ 属**对参考实现的单方偏离**。
-    /// 实测(pi 真机):1.15 之下长思考/长输出必崩(复读→词沙拉),1.0 恢复正常。
+    /// **重复惩罚**（vLLM `repetition_penalty` 同语义）：对 prompt ∪ 已生成 output
+    /// 出现过的每个不同 token 施加一次；正 logit 除、负 logit 乘；1.0 = 关。
     pub rep_penalty: f32,
+    /// **频率惩罚**（vLLM `frequency_penalty` 同语义）：对已生成 output 每个 token
+    /// 按出现次数扣分 `logits -= frequency_penalty * count`；0.0 = 关。
+    pub frequency_penalty: f32,
+    /// **存在惩罚**（vLLM `presence_penalty` 同语义）：已生成 output 中出现过的
+    /// token 每个扣一次 `logits -= presence_penalty`；0.0 = 关。
+    /// Qwen3.5 模型卡推荐 thinking 文本档 `presence_penalty=1.5`。
+    pub presence_penalty: f32,
 }
 
 impl Default for SamplerCfg {
-    /// 缺省 = generation_config 同款三维,**不做重复惩罚**(rep_penalty = 1.0)
+    /// 缺省 = generation_config 同款三维 + 全部惩罚关闭
     fn default() -> Self {
         SamplerCfg {
             temp: 1.0,
             topk: 20,
             topp: 0.95,
             rep_penalty: 1.0,
+            frequency_penalty: 0.0,
+            presence_penalty: 0.0,
         }
     }
 }
@@ -96,6 +245,70 @@ impl SamplerCfg {
             topk: s.topk,
             topp: s.topp,
             rep_penalty: s.rep_penalty,
+            frequency_penalty: s.frequency_penalty,
+            presence_penalty: s.presence_penalty,
+        }
+    }
+
+    /// 是否有任何全局惩罚启用。
+    ///
+    /// 当前设备端 topk32 快路只实现了旧的 256-token 窗口 rep_penalty；
+    /// vLLM 同语义的全局惩罚（全 prompt+output repetition / presence / frequency）
+    /// 走整行 logits 的 host 采样路，确保惩罚在 top-k 选候选**之前**精确生效。
+    pub fn has_penalties(&self) -> bool {
+        self.rep_penalty != 1.0
+            || self.frequency_penalty != 0.0
+            || self.presence_penalty != 0.0
+    }
+}
+
+/// 按 vLLM 惩罚管线（`penalties.py` / `apply_sampling_params`）在 **host 全词表
+/// logits** 上施加惩罚；调用顺序必须在 temperature / min_p / top-k / top-p 之前。
+///
+/// 语义与 vLLM 对齐：
+/// - `repetition_penalty`：prompt ∪ output（含本轮已接受的 speculative draft
+///   前缀）中出现过的每个 token 罚一次；正除负乘；
+/// - `frequency_penalty`：只统计已生成 output（含 draft 前缀）的出现次数；
+/// - `presence_penalty`：已生成 output 中出现过即扣一次。
+fn apply_vllm_penalties(
+    logits: &mut [f32],
+    cfg: &SamplerCfg,
+    prompt_ids: &[u32],
+    output_ids: &[u32],
+    draft_prefix: &[u32],
+) {
+    let n = logits.len();
+    if n == 0 {
+        return;
+    }
+    if cfg.rep_penalty != 1.0 {
+        let mut seen = std::collections::HashSet::<u32>::new();
+        for &t in prompt_ids.iter().chain(output_ids).chain(draft_prefix) {
+            let idx = t as usize;
+            if idx < n && seen.insert(t) {
+                let v = logits[idx];
+                logits[idx] = if v > 0.0 {
+                    v / cfg.rep_penalty
+                } else {
+                    v * cfg.rep_penalty
+                };
+            }
+        }
+    }
+    if cfg.presence_penalty != 0.0 || cfg.frequency_penalty != 0.0 {
+        let mut counts = std::collections::HashMap::<u32, u32>::new();
+        for &t in output_ids.iter().chain(draft_prefix) {
+            if (t as usize) < n {
+                let e = counts.entry(t).or_insert(0);
+                *e = e.saturating_add(1);
+            }
+        }
+        for (t, c) in counts {
+            let idx = t as usize;
+            if idx < n {
+                logits[idx] -=
+                    cfg.presence_penalty + cfg.frequency_penalty * c as f32;
+            }
         }
     }
 }
@@ -122,27 +335,27 @@ fn uniform(state: &mut u64) -> f32 {
 /// 单点 one-hot。投机拒绝采样需要这个稀疏表示：目标分布 p 的支撑最多
 /// topk（缺省 20）项，残差 `max(p-q,0)` 也只在这个支撑上有值。
 pub fn distribution(logits: &mut [f32], cfg: &SamplerCfg, history: &[u32]) -> Vec<(u32, f32)> {
+    apply_vllm_penalties(logits, cfg, &[], history, &[]);
+    distribution_core(logits, cfg)
+}
+
+/// 采样分布（**完整 vLLM 惩罚语义**）：prompt/output/draft_prefix 分开传入，
+/// 先施加 repetition/frequency/presence 惩罚，再做 temperature → top-k →
+/// softmax → top-p 重归一。
+pub fn distribution_with_penalties(
+    logits: &mut [f32],
+    cfg: &SamplerCfg,
+    prompt_ids: &[u32],
+    output_ids: &[u32],
+    draft_prefix: &[u32],
+) -> Vec<(u32, f32)> {
+    apply_vllm_penalties(logits, cfg, prompt_ids, output_ids, draft_prefix);
+    distribution_core(logits, cfg)
+}
+
+fn distribution_core(logits: &mut [f32], cfg: &SamplerCfg) -> Vec<(u32, f32)> {
     let n = logits.len();
     debug_assert!(n > 0);
-    // ── repetition penalty(在 temperature 之前;llama.cpp 同语义:正除负乘)──
-    //
-    // **去重律**:每个**不同** token 只施加一次（详见 `sample` 历史注记）。
-    if cfg.rep_penalty > 1.0 && !history.is_empty() {
-        let mut uniq: Vec<u32> = history.to_vec();
-        uniq.sort_unstable();
-        uniq.dedup();
-        for &t in &uniq {
-            let t = t as usize;
-            if t < n {
-                let v = logits[t];
-                logits[t] = if v > 0.0 {
-                    v / cfg.rep_penalty
-                } else {
-                    v * cfg.rep_penalty
-                };
-            }
-        }
-    }
     if cfg.temp <= 0.0 {
         // greedy 臂(temp ≤ 0):纯 argmax(平局取小索引,与设备核同语义)
         let mut best = 0usize;
@@ -296,7 +509,26 @@ pub fn distribution_of_cands(cands: &[(f32, u32)], cfg: &SamplerCfg) -> Vec<(u32
 /// logits → 采样 token（[`distribution`] + 多项式抽样）。
 /// repeat-penalty 会原地修改 `logits`（与旧行为一致）。
 pub fn sample(logits: &mut [f32], cfg: &SamplerCfg, rng: &mut u64, history: &[u32]) -> u32 {
-    let keep = distribution(logits, cfg, history);
+    sample_with_penalties(logits, cfg, rng, &[], history, &[])
+}
+
+/// **vLLM 同语义的整行采样**：prompt / output / 本轮 draft 前缀分别传入，
+/// 先施加全局惩罚再采样。用于惩罚启用时回退的整行 logits 路。
+pub fn sample_with_penalties(
+    logits: &mut [f32],
+    cfg: &SamplerCfg,
+    rng: &mut u64,
+    prompt_ids: &[u32],
+    output_ids: &[u32],
+    draft_prefix: &[u32],
+) -> u32 {
+    let keep = distribution_with_penalties(
+        logits,
+        cfg,
+        prompt_ids,
+        output_ids,
+        draft_prefix,
+    );
     let u = uniform(rng);
     let mut acc = 0f32;
     for (idx, p) in keep.iter() {
@@ -354,6 +586,8 @@ mod candidate_tests {
             topk: 20,
             topp: 0.92,
             rep_penalty: 1.0,
+            frequency_penalty: 0.0,
+            presence_penalty: 0.0,
         };
         check(&x, &cfg, 32, 500);
     }
@@ -368,6 +602,8 @@ mod candidate_tests {
             topk: 20,
             topp: 0.95,
             rep_penalty: 1.0,
+            frequency_penalty: 0.0,
+            presence_penalty: 0.0,
         };
         check(&x, &cfg, 32, 500);
     }
@@ -383,6 +619,8 @@ mod candidate_tests {
                 topk: 1,
                 topp: 0.95,
                 rep_penalty: 1.0,
+                frequency_penalty: 0.0,
+                presence_penalty: 0.0,
             },
             32,
             200,
@@ -394,6 +632,8 @@ mod candidate_tests {
                 topk: 20,
                 topp: 1.0,
                 rep_penalty: 1.0,
+                frequency_penalty: 0.0,
+                presence_penalty: 0.0,
             },
             32,
             200,
@@ -404,6 +644,51 @@ mod candidate_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn penalty_cache_builds_global_tables_incrementally() {
+        let mut c = PenaltyCache::default();
+        let prompt = [1u32, 2, 2, 5];
+        let mut out = vec![3u32, 3, 7];
+        let cfg = SamplerCfg {
+            temp: 1.0,
+            topk: 20,
+            topp: 0.95,
+            rep_penalty: 1.3,
+            frequency_penalty: 0.8,
+            presence_penalty: 0.5,
+        };
+        let v = c.build_slots(true, &cfg, &prompt, &out, 16);
+        let rb = v.rep_bits.expect("rep bits");
+        let oc = v.out_counts.expect("freq counts");
+        for t in [1usize, 2, 3, 5, 7] {
+            assert_ne!(rb[t / 32].to_bits() & (1 << (t % 32)), 0, "rep bit {t}");
+        }
+        assert_eq!(oc[3].to_bits(), 2);
+        assert_eq!(oc[7].to_bits(), 1);
+        assert_eq!(oc[0].to_bits(), 0);
+        assert_eq!(v.out_bits.is_none(), true, "freq!=0 走 counts，不建 out_bits");
+        // 增量追加 out:新 token 只补增量,旧计数保留。
+        out.push(3);
+        out.push(9);
+        let cfg2 = SamplerCfg {
+            rep_penalty: 1.0,
+            frequency_penalty: 0.0,
+            presence_penalty: 1.5,
+            ..cfg
+        };
+        let v2 = c.build_slots(true, &cfg2, &prompt, &out, 16);
+        assert!(v2.rep_bits.is_none() && v2.out_counts.is_none());
+        let ob = v2.out_bits.expect("presence bits");
+        for t in [3usize, 7, 9] {
+            assert_ne!(ob[t / 32].to_bits() & (1 << (t % 32)), 0, "out bit {t}");
+        }
+        assert_eq!(ob[1 / 32].to_bits() & (1 << 1), 0, "prompt 不进 presence");
+        // 关采样/全中性:只出中性 scalar。
+        let v3 = c.build_slots(false, &cfg2, &prompt, &out, 16);
+        assert_eq!(v3.scalars, vec![1.0, 0.0, 0.0]);
+        assert!(v3.rep_bits.is_none() && v3.out_bits.is_none() && v3.out_counts.is_none());
+    }
 
     /// 与 production `distribution` 同式的 host 惩罚(仅测试参考用)。
     fn apply_rep(logits: &mut [f32], rep: f32, history: &[u32]) {
@@ -468,6 +753,8 @@ mod tests {
             topk: 20,
             topp: 0.92,
             rep_penalty: 1.3,
+            frequency_penalty: 0.0,
+            presence_penalty: 0.0,
         };
 
         let mut penalized = x.clone();
@@ -504,6 +791,8 @@ mod tests {
             topk: 20,
             topp: 0.95,
             rep_penalty: 1.0,
+            frequency_penalty: 0.0,
+            presence_penalty: 0.0,
         };
         assert_eq!(sample(&mut logits, &g, &mut 1, &[]), 1, "temp=0 → argmax");
     }
@@ -519,6 +808,8 @@ mod tests {
             topk: 20,
             topp: 0.95,
             rep_penalty: 1.0,
+            frequency_penalty: 0.0,
+            presence_penalty: 0.0,
         };
         let mut rng = 42u64;
         let (h7, h100) = (0..400).fold((0, 0), |(a, b), _| {
@@ -540,6 +831,8 @@ mod tests {
             topk: 20,
             topp: 0.95,
             rep_penalty: 1.0,
+            frequency_penalty: 0.0,
+            presence_penalty: 0.0,
         };
         let (mut a, mut b) = (12345u64, 12345u64);
         let seq_a: Vec<u32> = (0..50)
@@ -561,6 +854,8 @@ mod tests {
             topk: 20,
             topp: 0.95,
             rep_penalty: 1.0,
+            frequency_penalty: 0.0,
+            presence_penalty: 0.0,
         };
         let mut rng = 7u64;
         for _ in 0..100 {
@@ -580,6 +875,8 @@ mod tests {
             topk: 20,
             topp: 0.95,
             rep_penalty: 1.3,
+            frequency_penalty: 0.0,
+            presence_penalty: 0.0,
         };
         let mut rng = 11u64;
         let no_pen = (0..200)
@@ -603,6 +900,8 @@ mod tests {
             topk: 20,
             topp: 0.95,
             rep_penalty: 1.5,
+            frequency_penalty: 0.0,
+            presence_penalty: 0.0,
         };
         let base = || {
             let mut v = vec![-3f32; 64];
@@ -644,6 +943,51 @@ mod tests {
         assert_eq!(l[5], 8.0, "rep_penalty=1.0 不得改动 logits");
     }
 
+    /// vLLM 全局惩罚语义：
+    /// - repetition 作用于 prompt ∪ output（每个不同 token 一次，正除负乘）；
+    /// - frequency 只按 output 出现次数线性扣分；
+    /// - presence 对 output 出现的 token 各扣一次；
+    /// - 全部在 temperature/top-k/top-p 之前生效。
+    #[test]
+    fn vllm_penalties_match_semantics() {
+        let cfg = SamplerCfg {
+            temp: 1.0,
+            topk: 4,
+            topp: 1.0,
+            rep_penalty: 1.2,
+            frequency_penalty: 0.5,
+            presence_penalty: 1.5,
+        };
+        // token 0 在 prompt 中，token 1 在 output 出现两次，token 2 只出现一次
+        let prompt = [0u32, 3];
+        let output = [1u32, 1, 2];
+        let draft = [1u32];
+        let mut logits = vec![10f32, 8.0, 6.0, 4.0];
+        apply_vllm_penalties(&mut logits, &cfg, &prompt, &output, &draft);
+        // token 0: only rep: 10 / 1.2
+        assert!((logits[0] - 10.0 / 1.2).abs() < 1e-5);
+        // token 1: rep(8/1.2) then -presence 1.5 -frequency 0.5*3
+        let t1 = 8.0 / 1.2 - 1.5 - 0.5 * 3.0;
+        assert!((logits[1] - t1).abs() < 1e-5, "{} vs {t1}", logits[1]);
+        // token 2: 6/1.2 -1.5 -0.5
+        let t2 = 6.0 / 1.2 - 1.5 - 0.5;
+        assert!((logits[2] - t2).abs() < 1e-5);
+        // token 3: only prompt rep: 4/1.2
+        assert!((logits[3] - 4.0 / 1.2).abs() < 1e-5);
+        // frequency/presence 不碰 prompt-only token 0（除 rep 外）
+        let cfg2 = SamplerCfg {
+            rep_penalty: 1.0,
+            frequency_penalty: 0.5,
+            presence_penalty: 1.5,
+            ..cfg
+        };
+        let mut l2 = vec![10f32, 8.0, 6.0, 4.0];
+        apply_vllm_penalties(&mut l2, &cfg2, &prompt, &output, &draft);
+        assert_eq!(l2[0], 10.0, "prompt-only token 不受 frequency/presence 影响");
+        assert_eq!(l2[3], 4.0);
+        assert!((l2[1] - (8.0 - 1.5 - 1.5)).abs() < 1e-5);
+    }
+
     /// top-p 截断后保留集按比例重归一（vLLM/HF 同语义），不是均匀摊尾。
     #[test]
     fn topp_renormalizes_kept_mass_proportionally() {
@@ -655,6 +999,8 @@ mod tests {
             topk: 3,
             topp: 0.9,
             rep_penalty: 1.0,
+            frequency_penalty: 0.0,
+            presence_penalty: 0.0,
         };
         let dist = distribution(&mut logits, &cfg, &[]);
         assert_eq!(dist.len(), 2, "尾部应被 top-p 截掉");
@@ -682,6 +1028,8 @@ mod tests {
             topk: 20,
             topp: 0.95,
             rep_penalty: 1.0,
+            frequency_penalty: 0.0,
+            presence_penalty: 0.0,
         };
         let mut rng = 99u64;
         let head_hits = (0..300)

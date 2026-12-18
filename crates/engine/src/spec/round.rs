@@ -18,6 +18,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         gdn_slot: usize,
         grew: bool,
         depth: usize,
+        batch_width: usize,
     ) -> Result<SpecPrepared> {
         // **长窗口**（2026-12-14 并入）：后缀够长时本轮 verify 走顶档
         // （`spec.depth_max`；中间档不捕）。提案在 acquire_drafts 复用。
@@ -200,9 +201,14 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         // `rep_hist`，用"采样开关"推就会在步进期抛
         // `图无 cand 槽/未声明输入槽 rep_hist`（2026-10-31 实测踩过）。
         // 槽不在 ⇒ 回退整行 logits（旧行为，正确性不变）。
+        // **全局惩罚**（2026-12-18）：verify 图已把惩罚下沉到设备候选核
+        // （行 r 吃 pen_drafts[..r]）。W=1 的 batch 图与单 turn 同形（逐 turn
+        // 写自己的惩罚槽）；只有 W>1 合批共享一份槽无法容纳逐 turn 历史 ⇒
+        // W>1 + 惩罚回退整行 logits host 采样（正确性优先）。
         let use_cand = sampler_on
             && sampler_cfg.topk > 0
             && sampler_cfg.topk <= 32
+            && !(batch_width > 1 && sampler_cfg.has_penalties())
             && self
                 .device
                 .spec_dev()
@@ -217,13 +223,6 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                 .chain(act.out.iter())
                 .copied()
                 .collect()
-        };
-        // 设备端惩罚集（与单 turn `verify_dev` 写 `rep_hist` 的口径**同一函数**）。
-        let rep_hist = if sampler_on && sampler_cfg.rep_penalty > 1.0 {
-            let act = self.ingress.active_turn()?;
-            crate::sampling::penalty_history(&act.prompt_ids, &act.out)
-        } else {
-            Vec::new()
         };
         let seed_base = {
             let act = self.ingress.active_turn()?;
@@ -255,7 +254,6 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             sampler_cfg,
             use_cand,
             hist,
-            rep_hist,
             seed_base,
             xqa_pt_v,
             verify: None,
@@ -289,7 +287,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         let p = match prepared {
             Some(p) => p,
             None => {
-                self.prepare_spec_round(token, pos, gdn_slot, grew, depth)
+                self.prepare_spec_round(token, pos, gdn_slot, grew, depth, 0)
                     .await?
             }
         };
@@ -315,7 +313,6 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             sampler_cfg,
             use_cand,
             mut hist,
-            rep_hist: _,
             seed_base,
             xqa_pt_v,
             verify,
@@ -323,6 +320,14 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             turn_idx,
             batch_w,
         } = p;
+        // 候选路已由设备核在 top-32 之前施加全局惩罚 ⇒ proposal_q 的稀疏
+        // 拒绝采样仍精确；只有回退整行 logits host 采样（无 cand 槽 / batch
+        // 惩罚）时 old `accept_rejection` 的惩罚语义不完整 ⇒ 丢弃 q 走无 q 路。
+        let proposal_q = if sampler_cfg.has_penalties() && !use_cand {
+            None
+        } else {
+            proposal_q
+        };
         let prof = self.boot.probes.step_profile;
         let mut t_rollback = std::time::Duration::ZERO;
         let mut t_propose = t_drafts;
@@ -455,9 +460,9 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                     if ONCE.swap(false, Ordering::Relaxed) {
                         owl_shared::log_warn!(
                             "spec",
-                            "请求带采样(temp/top_p)但本档图按 greedy 捕获(无 cand 槽) ⇒ \
-                             本轮起走整行 logits 路，每轮约 +2.4ms。\
-                             修法 = profile 写 `[sampling] mode = \"sampling\"` \
+                            "采样档未走 cand 候选路（图无 cand 槽或启用了全局惩罚） ⇒ \
+                             本轮走整行 logits host 采样，每轮约 +2.4ms。\
+                             若无全局惩罚，修法 = profile 写 `[sampling] mode = \"sampling\"` \
                              （cand 槽只贵 0.2ms/轮）"
                         );
                     }
@@ -495,12 +500,25 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                         // 免得降级态换路后抽点错位)
                         let mut rng =
                             seed_base ^ ((pos + i) as u64).wrapping_mul(0xBF58476D1CE4E5B9);
-                        s.push(crate::sampling::sample(
-                            &mut scratch,
-                            &sampler_cfg,
-                            &mut rng,
-                            &hist,
-                        ));
+                        if sampler_cfg.has_penalties() {
+                            let act = self.ingress.active_turn()?;
+                            let prefix = &drafts[..i.min(drafts.len())];
+                            s.push(crate::sampling::sample_with_penalties(
+                                &mut scratch,
+                                &sampler_cfg,
+                                &mut rng,
+                                &act.prompt_ids,
+                                &act.out,
+                                prefix,
+                            ));
+                        } else {
+                            s.push(crate::sampling::sample(
+                                &mut scratch,
+                                &sampler_cfg,
+                                &mut rng,
+                                &hist,
+                            ));
+                        }
                     }
                     let (m, emitted) = super::sample_accept(&drafts[..live], &s);
                     super::hist_commit(&mut hist, &emitted);

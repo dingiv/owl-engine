@@ -61,23 +61,55 @@ __device__ __forceinline__ bool topk32_gt(float v, int iv, float w, int iw) {
     return (v > w) || (v == w && iv < iw);
 }
 
-/// hist 已升序去重;哨兵 u32::MAX 在尾部,不会与真实 id 相等。
-__device__ __forceinline__ bool topk32_hist_has(
-    const unsigned int* __restrict__ hist, int n, unsigned int gid) {
-    int lo = 0, hi = n;
-    while (lo < hi) {
-        const int mid = (lo + hi) >> 1;
-        if (hist[mid] < gid) lo = mid + 1; else hi = mid;
-    }
-    return lo < n && hist[lo] == gid;
+/// 位集命中(全局 token id 索引;`bits` 为 u32 打包的 little-endian 位图)。
+__device__ __forceinline__ bool topk32_bit_has(
+    const unsigned int* __restrict__ bits, unsigned int gid) {
+    return ((bits[gid >> 5] >> (gid & 31u)) & 1u) != 0u;
 }
 
-/// llama.cpp 同语义:正 logit 除,负 logit 乘;每个不同 token 只罚一次
-/// (host 的 `penalty_history` 已去重)。
-__device__ __forceinline__ float topk32_rep_penalty(
-    float v, unsigned int gid, const unsigned int* __restrict__ hist, int n, float rep) {
-    if (!topk32_hist_has(hist, n, gid)) return v;
-    return v > 0.0f ? v / rep : v * rep;
+/// **vLLM 同语义全局惩罚**(2026-12-18):repetition 吃 prompt ∪ output ∪ 本轮
+/// draft 前缀;presence/frequency 只吃 output ∪ draft 前缀。每个 token 在扫描
+/// logits 时只遇到一次 ⇒ repetition 天然"每个 distinct token 只罚一次"。
+/// 语义:
+/// - `rep_bits`  = prompt ∪ output 的 presence 位图(rep != 1 时有效)
+/// - `out_counts`= output 逐 token 计数(仅 frequency != 0 时被读)
+/// - `out_bits`  = output presence 位图(frequency == 0 且 presence != 0 时被读)
+/// - 余下 `drafts[0..nd]` = 本行之前的 speculative 草稿前缀(行 0 为空)
+__device__ __forceinline__ float topk32_penalize(
+    float v,
+    unsigned int gid,
+    const unsigned int* __restrict__ rep_bits,
+    const unsigned int* __restrict__ out_bits,
+    const unsigned int* __restrict__ out_counts,
+    const unsigned int* __restrict__ drafts,
+    int nd,
+    float rep,
+    float pres,
+    float freq) {
+    const bool use_rep = rep != 1.0f;
+    const bool use_freq = freq != 0.0f;
+    bool in_rep = use_rep ? topk32_bit_has(rep_bits, gid) : false;
+    unsigned int cnt = 0u;
+    bool seen = false;
+    if (use_freq) {
+        cnt = out_counts[gid];
+        seen = cnt > 0u;
+    } else if (pres != 0.0f) {
+        seen = topk32_bit_has(out_bits, gid);
+    }
+    for (int j = 0; j < nd; ++j) {
+        if (drafts[j] == gid) {
+            if (use_rep) in_rep = true;
+            seen = true;
+            if (use_freq) cnt += 1u;
+        }
+    }
+    if (in_rep) v = (v > 0.0f) ? v / rep : v * rep;
+    if (seen) {
+        const float c = use_freq ? (float)cnt : 0.0f;
+        v -= pres + freq * c;
+    }
+    return v;
 }
 
 /// 寄存器 top-16 插入(全展开常量索引;tk_tour 的"winner 在 slot 0"前提靠它)
@@ -119,13 +151,16 @@ __device__ __forceinline__ void topk32_tour(float* tv, int* ti, int lane, int si
 
 extern "C" __global__ void owl_topk32_split_f16(
     const __half* __restrict__ x,            // [rows, vocab](本 rank 半表)
-    const unsigned int* __restrict__ hist,       // [hist_cap] 全局 id,升序去重
-    const float* __restrict__ rep_penalty,   // [1](设备指针;内容逐轮可换)
+    const unsigned int* __restrict__ rep_bits,   // [ceil(vocab_total/32)] prompt∪output 位图
+    const unsigned int* __restrict__ out_bits,   // [ceil(vocab_total/32)] output 位图(presence 用)
+    const unsigned int* __restrict__ out_counts, // [vocab_total] output 计数(frequency 用)
+    const float* __restrict__ pen_scalars,   // [3] = [rep, presence, frequency]
+    const unsigned int* __restrict__ drafts, // [n_drafts] 本轮草稿前缀(全局 id)
     int vocab,
     int nparts,
     int rows,
-    int hist_cap,
     int vocab_offset,
+    int n_drafts,
     float* __restrict__ tmp) {               // [2*rows*nparts*K]:值区 + 索引区
     const int row  = blockIdx.x / nparts;
     const int part = blockIdx.x % nparts;
@@ -137,15 +172,12 @@ extern "C" __global__ void owl_topk32_split_f16(
     const int n = hi > lo ? (hi - lo) : 0;   // nparts > vocab 时尾部空段(测试小词表)
     const __half* base = x + (unsigned long long)row * vocab + (lo < vocab ? lo : vocab);
 
-    // 惩罚集:每 block 一次载入 shared(1 KiB);rep<=1 时连载入/同步都跳过。
-    const float rp = rep_penalty[0];
-    const bool penalize = rp > 1.0f;
-    const int hn = hist_cap < 0 ? 0 : (hist_cap > TOPK32_HIST ? TOPK32_HIST : hist_cap);
-    __shared__ unsigned int hist_s[TOPK32_HIST];
-    if (penalize) {
-        for (int i = tid; i < hn; i += TOPK32_BLOCK) hist_s[i] = hist[i];
-        __syncthreads();
-    }
+    // 全局惩罚标量(每 block 统一分支):全中性时整段跳过,旧路径逐位不变。
+    const float pen_rep = pen_scalars[0];
+    const float pen_pres = pen_scalars[1];
+    const float pen_freq = pen_scalars[2];
+    const bool penalize = (pen_rep != 1.0f) || (pen_pres != 0.0f) || (pen_freq != 0.0f);
+    const int nd = n_drafts > 0 ? min(row, n_drafts) : 0;
 
     float tv[TOPK32_K];
     int   ti[TOPK32_K];
@@ -173,7 +205,10 @@ extern "C" __global__ void owl_topk32_split_f16(
             const int ii = i0 + j;
             float v = f[j];
             if (penalize)
-                v = topk32_rep_penalty(v, (unsigned int)(vocab_offset + ii), hist_s, hn, rp);
+                v = topk32_penalize(
+                    v, (unsigned int)(vocab_offset + ii),
+                    rep_bits, out_bits, out_counts, drafts, nd,
+                    pen_rep, pen_pres, pen_freq);
             topk32_push(v, ii, tv, ti);
         }
     }
@@ -181,7 +216,10 @@ extern "C" __global__ void owl_topk32_split_f16(
     for (int i = lo + nvec * 8 + tid; i < hi; i += TOPK32_BLOCK) {
         float v = __half2float(base[i - lo]);
         if (penalize)
-            v = topk32_rep_penalty(v, (unsigned int)(vocab_offset + i), hist_s, hn, rp);
+            v = topk32_penalize(
+                v, (unsigned int)(vocab_offset + i),
+                rep_bits, out_bits, out_counts, drafts, nd,
+                pen_rep, pen_pres, pen_freq);
         topk32_push(v, i, tv, ti);
     }
 

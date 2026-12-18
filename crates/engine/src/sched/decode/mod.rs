@@ -53,29 +53,30 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             // 带 store 块号基址,不能拿来取模（P2b 根因）。
             step_slots.push(("kv_slot_swa", vec![(pos % limit) as f32]));
         }
-        // **设备端重复惩罚(2026-10-26)**:固定 256 的 committed history +
-        // rep_penalty 都走图输入槽。`rep_penalty<=1` 时写全哨兵 + 1.0,核内
-        // 整段跳过 ⇒ 旧路径零行为/零成本变化;槽只在候选词表切档时存在。
-        if self.device.dev.graphs.session.has_input("rep_hist") {
-            let (hist_bits, rep) = {
-                let act = self.ingress.active_turn()?;
-                let rep = if act.sampler_on {
-                    act.sampler.rep_penalty
-                } else {
-                    1.0
-                };
-                let hist = if rep > 1.0 {
-                    crate::sampling::penalty_history(&act.prompt_ids, &act.out)
-                } else {
-                    vec![crate::sampling::REP_HISTORY_SENTINEL; crate::sampling::REP_HISTORY_WINDOW]
-                };
-                (
-                    hist.into_iter().map(f32::from_bits).collect::<Vec<_>>(),
-                    rep,
+        // **vLLM 同语义全局惩罚**（2026-12-18）：设备槽 + 宿主增量账本。
+        // 标量每步必写（上一 turn 可能启用过）；大表仅在惩罚启用时按需写。
+        if self.device.dev.graphs.session.has_input("pen_scalars") {
+            let vocab_full = self.device.dev.boot.model.vocab_size();
+            let vals = {
+                let act = self.ingress.active_turn_mut()?;
+                act.spec.penalty.build_slots(
+                    act.sampler_on,
+                    &act.sampler,
+                    &act.prompt_ids,
+                    &act.out,
+                    vocab_full,
                 )
             };
-            step_slots.push(("rep_hist", hist_bits));
-            step_slots.push(("rep_penalty", vec![rep]));
+            step_slots.push(("pen_scalars", vals.scalars));
+            if let Some(v) = vals.rep_bits {
+                step_slots.push(("pen_rep_bits", v));
+            }
+            if let Some(v) = vals.out_bits {
+                step_slots.push(("pen_out_bits", v));
+            }
+            if let Some(v) = vals.out_counts {
+                step_slots.push(("pen_out_counts", v));
+            }
         }
         if self.device.dev.graphs.session.has_input("xqa_seq") {
             step_slots.push(("xqa_seq", vec![f32::from_bits((pos + 1) as u32)]));
@@ -728,18 +729,20 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                 owl_shared::log_debug!("logits-dump", "t{turn_id} s{step}: {}", pretty.join(" | "));
             }
             let mut rng = seed_base ^ step.wrapping_mul(0xBF58476D1CE4E5B9);
-            // 惩罚集 = prompt 尾(64)+ 已生成(反循环;llama.cpp 同语义)
-            let history: Vec<u32> = {
-                let act = self.ingress.active_turn()?;
-                let tail = act.prompt_ids.len().saturating_sub(64);
-                act.prompt_ids[tail..]
-                    .iter()
-                    .chain(act.out.iter())
-                    .copied()
-                    .collect()
-            };
+            // vLLM 同语义全局惩罚：rep 吃 prompt∪output，frequency/presence 只吃
+            // 已生成 output（按项/次数），均在 temperature/top-k 之前。
             let t_sample = prof.then(std::time::Instant::now);
-            let nt = crate::sampling::sample(&mut logits, &eff_sampler, &mut rng, &history);
+            let nt = {
+                let act = self.ingress.active_turn()?;
+                crate::sampling::sample_with_penalties(
+                    &mut logits,
+                    &eff_sampler,
+                    &mut rng,
+                    &act.prompt_ids,
+                    &act.out,
+                    &[],
+                )
+            };
             if let (true, Some(t_sample)) = (prof, t_sample) {
                 let wall = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -754,9 +757,10 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             if self.boot.probes.debug {
                 owl_shared::log_debug!(
                     "sample-dump",
-                    "t{turn_id} s{step}: sampled={nt} hist={} pen={}",
-                    history.len(),
-                    eff_sampler.rep_penalty
+                    "t{turn_id} s{step}: sampled={nt} rep={} freq={} pres={}",
+                    eff_sampler.rep_penalty,
+                    eff_sampler.frequency_penalty,
+                    eff_sampler.presence_penalty
                 );
             }
             nt

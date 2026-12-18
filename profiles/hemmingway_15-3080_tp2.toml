@@ -49,14 +49,17 @@ max_concurrency = 2
 prefill_chunk = 1024
 
 [sampling]
-# Hemmingway 模型卡 / vLLM 默认：T=1.0, topk=20, topp=0.95, rep_penalty=1.0。
-# 2026-12-02 立案：T=.7 + rep=1.05 偏离 vLLM 分布，会放大跨轮 tool_call 固定点。
+# Hemmingway（Qwen3.5 架构）thinking 文本推荐采样（模型卡）：
+# T=1.0 topk=20 topp=0.95 min_p=0, presence_penalty=1.5, repetition_penalty=1.0。
+# presence/frequency/repetition 按 vLLM 全局惩罚语义（prompt∪output / output counts）。
 # 客户端显式 temperature=0 仍可逐请求回落。
 mode = "sampling"
 temp = 1.0
 topk = 20
 topp = 0.95
 rep_penalty = 1.0
+frequency_penalty = 0.0
+presence_penalty = 1.5
 
 [spec]
 # TP2 档：AWQ 目录里带 `model-mtp.safetensors`（MTP 头），但 MTP × TP

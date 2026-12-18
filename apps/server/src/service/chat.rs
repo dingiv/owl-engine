@@ -1326,7 +1326,22 @@ mod tests {
         );
         let r: ChatRequest = serde_json::from_value(json!({
             "messages":[{"role":"user","content":"hi"}],
-            "presence_penalty": 0.5}))
+            "presence_penalty": 1.5,
+            "frequency_penalty": 0.25,
+            "repetition_penalty": 1.05}))
+        .expect("parse");
+        assert!(
+            r.warnings().is_empty(),
+            "vLLM 全局惩罚字段已生效，不该再告警:{:?}",
+            r.warnings()
+        );
+        let o = r.sampler_override().expect("惩罚字段应产生采样覆写");
+        assert_eq!(o.presence, Some(1.5));
+        assert_eq!(o.frequency, Some(0.25));
+        assert_eq!(o.rep, Some(1.05));
+        let r: ChatRequest = serde_json::from_value(json!({
+            "messages":[{"role":"user","content":"hi"}],
+            "unknown_knob": 1}))
         .expect("parse");
         assert_eq!(r.warnings().len(), 1, "未知字段必须可见");
     }

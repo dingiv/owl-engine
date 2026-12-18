@@ -132,6 +132,77 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             ("gdn_cu", &gdn_cu),
             ("bt8", &bt8),
         ];
+        // **W=1 的批 verify 图消费设备端全局惩罚槽**（2026-12-18）：与单 turn
+        // verify 同源；W>1 图上层已把 `use_cand` 关掉（槽 init 中性即可）。
+        let (pen_scalars_v, pen_rep_bits_v, pen_out_bits_v, pen_out_counts_v, pen_drafts_v) =
+            if width == 1
+                && self
+                    .device
+                    .dev
+                    .graphs
+                    .spec_batch_verify(1)
+                    .is_some_and(|g| g.has_input("pen_scalars"))
+            {
+                let vocab_full = self.device.dev.boot.model.vocab_size();
+                let (active, vals) = {
+                    let act = self.ingress.active_turn_mut()?;
+                    let active = act.sampler_on && act.sampler.has_penalties();
+                    if active {
+                        let vals = act.spec.penalty.build_slots(
+                            act.sampler_on,
+                            &act.sampler,
+                            &act.prompt_ids,
+                            &act.out,
+                            vocab_full,
+                        );
+                        (
+                            true,
+                            (
+                                vals.scalars,
+                                vals.rep_bits.unwrap_or_default(),
+                                vals.out_bits.unwrap_or_default(),
+                                vals.out_counts.unwrap_or_default(),
+                            ),
+                        )
+                    } else {
+                        (false, (vec![1.0, 0.0, 0.0], Vec::new(), Vec::new(), Vec::new()))
+                    }
+                };
+                let drafts = if active {
+                    let slot_len = self
+                        .device
+                        .dev
+                        .graphs
+                        .spec_batch_verify(1)
+                        .and_then(|g| g.input_len("pen_drafts"))
+                        .unwrap_or(0);
+                    let mut v = vec![0.0f32; slot_len];
+                    for (i, &t) in preps[0].block.iter().skip(1).take(slot_len).enumerate() {
+                        v[i] = f32::from_bits(t);
+                    }
+                    v
+                } else {
+                    Vec::new()
+                };
+                (vals.0, vals.1, vals.2, vals.3, drafts)
+            } else {
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
+            };
+        if !pen_scalars_v.is_empty() {
+            ins.push(("pen_scalars", pen_scalars_v.as_slice()));
+            if !pen_rep_bits_v.is_empty() {
+                ins.push(("pen_rep_bits", pen_rep_bits_v.as_slice()));
+            }
+            if !pen_out_bits_v.is_empty() {
+                ins.push(("pen_out_bits", pen_out_bits_v.as_slice()));
+            }
+            if !pen_out_counts_v.is_empty() {
+                ins.push(("pen_out_counts", pen_out_counts_v.as_slice()));
+            }
+            if !pen_drafts_v.is_empty() {
+                ins.push(("pen_drafts", pen_drafts_v.as_slice()));
+            }
+        }
         let fi_spec = if fi_on {
             // 页表尾部补 0 到池宽(`fi_indices` 槽恒为 `nb` 项;kv_len 限界不读尾巴)
             fi_indices.resize(nb, 0.0);
@@ -705,23 +776,11 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             } else {
                 None
             };
-            // **逐 turn 重复惩罚补偿**（2026-11-27）：批 verify 图的 `rep_hist`
-            // 是**一份共享槽**（两个 turn 历史不同，设备端无法逐行施加）⇒
-            // 批路径的候选值是无惩罚的。这里按本 turn 的惩罚集在 host 补一次
-            // （与设备同式：正 logit 除、负 logit 乘；每个不同 token 一次）。
-            let mut cand_rows = cand_rows;
-            if let Some(rows) = cand_rows.as_mut() {
-                let pen = p.sampler_cfg.rep_penalty;
-                if pen > 1.0 && !p.rep_hist.is_empty() {
-                    for row in rows.iter_mut() {
-                        for (v, id) in row.iter_mut() {
-                            if p.rep_hist.binary_search(id).is_ok() {
-                                *v = if *v > 0.0 { *v / pen } else { *v * pen };
-                            }
-                        }
-                    }
-                }
-            }
+            // **全局惩罚已在设备候选核内施加**（2026-12-18）：W=1 批 verify 图
+            // 逐轮写自己的惩罚槽（行 r 吃 pen_drafts[..r]）；W>1 + 惩罚时上层
+            // 已把 `use_cand` 关掉走整行 logits host 采样。这里不再做 host 补偿
+            // （旧 rep_hist 补偿会把设备已罚过的候选再罚一次）。
+            let cand_rows = cand_rows;
             // S3 清理：per-ring verify 图已删。批路径的 hid 取批图（DFlash2 不用；
             // MTP 已由调度门排除在批路径外），records 只走直折（`fold_batch`）。
             let bg = self
@@ -808,7 +867,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             // 轮首态起算 ⇒ 每次 prep 前显式作废，强制重拍。
             self.ingress.tspec()?.spec_snap_valid = false;
             let mut p = self
-                .prepare_spec_round(r.token, r.pos, r.gdn_slot, r.grew, r.depth)
+                .prepare_spec_round(r.token, r.pos, r.gdn_slot, r.grew, r.depth, width)
                 .await?;
             p.batch = true;
             p.turn_idx = Some(preps.len());

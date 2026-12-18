@@ -1125,6 +1125,15 @@ impl<D: DeviceClient> Engine<D> {
                 if let Some(p) = o.topp {
                     s.topp = p;
                 }
+                if let Some(r) = o.rep {
+                    s.rep_penalty = r;
+                }
+                if let Some(f) = o.frequency {
+                    s.frequency_penalty = f;
+                }
+                if let Some(p) = o.presence {
+                    s.presence_penalty = p;
+                }
                 let on = s.temp > 0.0;
                 (s, on)
             }

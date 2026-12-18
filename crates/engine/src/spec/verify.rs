@@ -578,28 +578,52 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             } else {
                 (Vec::new(), Vec::new(), Vec::new(), Vec::new())
             };
-            // **设备端重复惩罚历史**(2026-10-26):v1 = committed history
-            // (prompt 尾部 + 已生成),不含本轮草稿。采样关/rep<=1 时写全哨兵
-            // +1.0,核内跳过。两 rank 写同一份全局 id 历史(各自按 vocab_offset
-            // 查本半表),图槽内容不触发重捕获。
-            let (rep_hist_v, rep_penalty_v) = if vg.has_input("rep_hist") {
-                let act = self.ingress.active_turn()?;
-                let rep = if sampler_on {
-                    act.sampler.rep_penalty
+            // **vLLM 同语义全局惩罚槽**（2026-12-18）：宿主缓存位图/计数 +
+            // 本轮草稿前缀（行 r 吃 drafts[..r]）。标量每轮必写（上一 turn
+            // 可能启用过）；大表仅惩罚启用时按需写。
+            let (pen_scalars_v, pen_rep_bits_v, pen_out_bits_v, pen_out_counts_v) =
+                if vg.has_input("pen_scalars") {
+                    let active = {
+                        let act = self.ingress.active_turn()?;
+                        act.sampler_on && act.sampler.has_penalties()
+                    };
+                    if active {
+                        let vocab_full = self.device.dev.boot.model.vocab_size();
+                        let vals = {
+                            let act = self.ingress.active_turn_mut()?;
+                            act.spec.penalty.build_slots(
+                                act.sampler_on,
+                                &act.sampler,
+                                &act.prompt_ids,
+                                &act.out,
+                                vocab_full,
+                            )
+                        };
+                        (
+                            vals.scalars,
+                            vals.rep_bits.unwrap_or_default(),
+                            vals.out_bits.unwrap_or_default(),
+                            vals.out_counts.unwrap_or_default(),
+                        )
+                    } else {
+                        (vec![1.0, 0.0, 0.0], Vec::new(), Vec::new(), Vec::new())
+                    }
                 } else {
-                    1.0
+                    (Vec::new(), Vec::new(), Vec::new(), Vec::new())
                 };
-                let hist = if rep > 1.0 {
-                    crate::sampling::penalty_history(&act.prompt_ids, &act.out)
-                } else {
-                    vec![crate::sampling::REP_HISTORY_SENTINEL; crate::sampling::REP_HISTORY_WINDOW]
-                };
-                (
-                    hist.into_iter().map(f32::from_bits).collect::<Vec<_>>(),
-                    vec![rep],
-                )
+            let pen_active = pen_scalars_v.len() == 3
+                && (pen_scalars_v[0] != 1.0
+                    || pen_scalars_v[1] != 0.0
+                    || pen_scalars_v[2] != 0.0);
+            let pen_drafts_v: Vec<f32> = if pen_active {
+                let len = vg.input_len("pen_drafts").unwrap_or(0);
+                let mut v = vec![0.0f32; len];
+                for (i, &t) in block.iter().skip(1).take(len).enumerate() {
+                    v[i] = f32::from_bits(t);
+                }
+                v
             } else {
-                (Vec::new(), Vec::new())
+                Vec::new()
             };
             let gdn_slot_v1 = [gdn_slot as f32];
             let gdn_cu_v = [0.0f32, target_rows as f32];
@@ -763,10 +787,21 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                 // 不写 = 留着恒等链 = 读到别家 KV —— §7.6)
                 ("xqa_pt", xqa_pt_v),
             ];
-            // 设备端重复惩罚槽只随词表切存在;未切档不写(无消费者)。
-            if vg.has_input("rep_hist") {
-                ins.push(("rep_hist", rep_hist_v.as_slice()));
-                ins.push(("rep_penalty", rep_penalty_v.as_slice()));
+            // 全局惩罚槽只随候选槽存在；标量每轮写，未启用时大表不写。
+            if vg.has_input("pen_scalars") {
+                ins.push(("pen_scalars", pen_scalars_v.as_slice()));
+                if !pen_rep_bits_v.is_empty() {
+                    ins.push(("pen_rep_bits", pen_rep_bits_v.as_slice()));
+                }
+                if !pen_out_bits_v.is_empty() {
+                    ins.push(("pen_out_bits", pen_out_bits_v.as_slice()));
+                }
+                if !pen_out_counts_v.is_empty() {
+                    ins.push(("pen_out_counts", pen_out_counts_v.as_slice()));
+                }
+                if !pen_drafts_v.is_empty() {
+                    ins.push(("pen_drafts", pen_drafts_v.as_slice()));
+                }
             }
             if !fi_q_cu_v.is_empty() {
                 ins.push(("fi_q_cu", fi_q_cu_v.as_slice()));

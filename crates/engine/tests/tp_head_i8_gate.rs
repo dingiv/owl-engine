@@ -286,6 +286,7 @@ async fn run_arm(
                             .and_then(|s| s.parse().ok())
                             .unwrap_or(0.95),
                     ),
+                    ..Default::default()
                 }),
                 seed: Some(
                     std::env::var("OWL_TP_HEAD_SEED")

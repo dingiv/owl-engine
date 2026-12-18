@@ -5965,6 +5965,7 @@ pub async fn gpu_batch_decode_matches_serial() {
             temp: Some(1.0),
             topk: Some(0),
             topp: Some(1.0),
+            ..Default::default()
         }),
         seed: Some(20261020),
         ..Default::default()

@@ -3405,15 +3405,22 @@ impl KernelSpec for Topk32SplitF16 {
     const SRC: &'static str = "cu/elems/topk32.cu";
     const PARAMS: &'static [Param] = &[
         Param::t_in("x", Dtype::F16, 2),
-        // 设备端重复惩罚(2026-10-26):hist=全局 id 升序去重 + 尾部哨兵;
-        // rep_penalty 必须是**设备张量**(图输入槽内容可变,标量会被图烘死)。
-        Param::t_in("hist", Dtype::U32, 1),
-        Param::t_in("rep_penalty", Dtype::F32, 1),
+        // **vLLM 同语义全局惩罚**(2026-12-18):设备槽按全局 token id 查表。
+        // - rep_bits: prompt ∪ output 位图(rep != 1 时读)
+        // - out_bits: output 位图(frequency == 0 且 presence != 0 时读)
+        // - out_counts: output 逐 token 计数(frequency != 0 时读)
+        // - pen_scalars: [rep, presence, frequency](设备指针,逐轮可变)
+        // - drafts: 本轮草稿前缀(全局 id;行 r 吃 drafts[..r])
+        Param::t_in("rep_bits", Dtype::U32, 1),
+        Param::t_in("out_bits", Dtype::U32, 1),
+        Param::t_in("out_counts", Dtype::U32, 1),
+        Param::t_in("pen_scalars", Dtype::F32, 1),
+        Param::t_in("drafts", Dtype::U32, 1),
         Param::i32("vocab"),
         Param::i32("nparts"),
         Param::i32("rows"),
-        Param::i32("hist_cap"),
         Param::i32("vocab_offset"),
+        Param::i32("n_drafts"),
         Param::t_out("tmp", Dtype::F32, 1),
     ];
     const LAWS: &'static [Law] = &[Law::OutputFinite];

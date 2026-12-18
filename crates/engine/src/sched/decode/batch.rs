@@ -279,21 +279,15 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                 self.capture_gdn_snap_tail(r.session_id, fed, &[], durability, true, true, role)
                     .await?;
             }
-            // 逐行采样(采样档 = per-turn cfg/seed/惩罚历史;贪心 = host argmax)
-            let (sampler_on, eff_sampler, seed, turn_id, step, history) = {
+            // 逐行采样(采样档 = per-turn cfg/seed/全局惩罚;贪心 = host argmax)
+            let (sampler_on, eff_sampler, seed, turn_id, step) = {
                 let act = self.ingress.active_turn()?;
                 let turn_id = act.id;
                 let step = act.out.len() as u64;
                 let seed = act
                     .seed
                     .unwrap_or_else(|| turn_id.wrapping_mul(0x9E3779B97F4A7C15));
-                let tail = act.prompt_ids.len().saturating_sub(64);
-                let history: Vec<u32> = act.prompt_ids[tail..]
-                    .iter()
-                    .chain(act.out.iter())
-                    .copied()
-                    .collect();
-                (act.sampler_on, act.sampler, seed, turn_id, step, history)
+                (act.sampler_on, act.sampler, seed, turn_id, step)
             };
             let nt = if sampler_on {
                 let all = logits_all

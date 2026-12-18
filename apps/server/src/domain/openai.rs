@@ -64,6 +64,13 @@ pub struct ChatRequest {
     pub top_p: Option<f64>,
     #[serde(default)]
     pub top_k: Option<u32>,
+    /// OpenAI/vLLM 同名全局惩罚（此前收下但未生效；现逐请求生效）
+    #[serde(default)]
+    pub repetition_penalty: Option<f64>,
+    #[serde(default)]
+    pub frequency_penalty: Option<f64>,
+    #[serde(default)]
+    pub presence_penalty: Option<f64>,
     #[serde(default)]
     pub stop: Option<Value>,
     #[serde(default)]
@@ -362,6 +369,9 @@ impl ChatRequest {
             temp: self.temperature.map(|v| v as f32),
             topk: self.top_k.map(|v| v as usize),
             topp: self.top_p.map(|v| v as f32),
+            rep: self.repetition_penalty.map(|v| v as f32),
+            frequency: self.frequency_penalty.map(|v| v as f32),
+            presence: self.presence_penalty.map(|v| v as f32),
         };
         if s.is_empty() {
             None

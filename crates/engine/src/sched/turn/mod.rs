@@ -67,8 +67,7 @@ pub struct TurnSpec {
 }
 
 /// per-turn 采样**覆写**(部分字段;`None` 字段 = 继承引擎 `knobs.sampler`)。
-/// 为什么不直接传整块 `SamplerCfg`:请求只带 `temperature/top_p/top_k`,
-/// 而 `rep_penalty` 等档位旋钮住引擎侧 —— 整块传会**静默丢掉**后者。
+/// 请求未表达的字段保持引擎缺省（不静默丢配置）。
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct TurnSampler {
     /// OpenAI `temperature`;0 = 本 turn 贪心
@@ -77,12 +76,23 @@ pub struct TurnSampler {
     pub topk: Option<usize>,
     /// OpenAI `top_p`
     pub topp: Option<f32>,
+    /// OpenAI `repetition_penalty`（vLLM 同名同语义；1.0 = 关）
+    pub rep: Option<f32>,
+    /// OpenAI `frequency_penalty`（vLLM 同名同语义；0.0 = 关）
+    pub frequency: Option<f32>,
+    /// OpenAI `presence_penalty`（vLLM 同名同语义；0.0 = 关）
+    pub presence: Option<f32>,
 }
 
 impl TurnSampler {
-    /// 三字段全缺 = 请求没表达采样意图 ⇒ 完全走引擎缺省
+    /// 全字段缺 = 请求没表达采样意图 ⇒ 完全走引擎缺省
     pub fn is_empty(&self) -> bool {
-        self.temp.is_none() && self.topk.is_none() && self.topp.is_none()
+        self.temp.is_none()
+            && self.topk.is_none()
+            && self.topp.is_none()
+            && self.rep.is_none()
+            && self.frequency.is_none()
+            && self.presence.is_none()
     }
 }
 
@@ -545,6 +555,8 @@ pub(crate) struct TurnSpecState {
     /// 排第几"的名次统计，量产面不读。
     pub(crate) probe_vals: Vec<f32>,
     pub(crate) probe_cand: Vec<u32>,
+    /// 设备端全局惩罚的宿主账本缓存（prompt/out → 位图/计数，逐轮增量）。
+    pub(crate) penalty: crate::sampling::PenaltyCache,
     /// 本 turn 的 spec 轮数 / 接受草稿数 / 发射 token 数(诊断账)。
     pub(crate) spec_rounds: u64,
     pub(crate) spec_accepted: u64,

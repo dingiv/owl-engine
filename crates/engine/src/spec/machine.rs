@@ -225,11 +225,6 @@ pub(crate) struct SpecPrepared {
     pub(crate) sampler_cfg: crate::sampling::SamplerCfg,
     pub(crate) use_cand: bool,
     pub(crate) hist: Vec<u32>,
-    /// **设备端重复惩罚集**（`penalty_history`：最近 256 个已提交 token，
-    /// 去重升序 + 哨兵填充）。单 turn 由 verify 图的 `rep_hist` 槽消费；
-    /// **合批图只有一份共享槽**（逐 turn 不同）⇒ 批路径在 host 侧对候选值
-    /// 补一次（与设备同式：正除负乘）。
-    pub(crate) rep_hist: Vec<u32>,
     pub(crate) seed_base: u64,
     pub(crate) xqa_pt_v: Vec<f32>,
     /// 批 verify 预计算结果（None = 本函数自己跑 verify_round）

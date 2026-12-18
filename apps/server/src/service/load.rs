@@ -280,6 +280,7 @@ async fn run_one(
             temp: Some(0.0),
             topk: None,
             topp: None,
+            ..Default::default()
         }),
         ..Default::default()
     };

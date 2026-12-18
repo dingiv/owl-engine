@@ -22,11 +22,34 @@ use crate::engine::EngineKnobs;
 use crate::graph_plan::{
     GraphPlan, GraphPlanDesc, InputSlot, OutputSlot, PlanCtx, PlanOutcome, RowLayout,
 };
-use crate::sampling::{REP_HISTORY_SENTINEL, REP_HISTORY_WINDOW};
 use crate::spec::DraftHead as _;
 use crate::spec::SpecRuntime;
 use crate::mem::{ModelDims, StatePool};
 use crate::Result;
+
+/// **vLLM 同语义全局惩罚**的图输入槽(2026-12-18)。
+///
+/// 内容逐轮可变、形状固定 ⇒ 走 InputSlot(指针稳定,捕获安全):
+/// - `pen_rep_bits`  : prompt ∪ output 位图(u32 bit-packed,ceil(vocab/32))
+/// - `pen_out_bits`  : output 位图(仅 frequency==0 且 presence!=0 时读)
+/// - `pen_out_counts`: output 逐 token 计数(u32 每 token,仅 frequency!=0 时读)
+/// - `pen_scalars`   : [rep, presence, frequency](f32 设备指针)
+/// - `pen_drafts`    : 本轮草稿前缀(行 r 吃 [..r];decode 图保留 1 槽占位)
+fn penalty_input_slots(vocab_full: usize, drafts_len: usize) -> Vec<InputSlot> {
+    let bits = vocab_full.div_ceil(32).max(1);
+    let dl = drafts_len.max(1);
+    vec![
+        InputSlot::u32("pen_rep_bits", bits).rank1().init(vec![0.0; bits]),
+        InputSlot::u32("pen_out_bits", bits).rank1().init(vec![0.0; bits]),
+        InputSlot::u32("pen_out_counts", vocab_full.max(1))
+            .rank1()
+            .init(vec![0.0; vocab_full.max(1)]),
+        InputSlot::f32("pen_scalars", 3)
+            .rank1()
+            .init(vec![1.0, 0.0, 0.0]),
+        InputSlot::u32("pen_drafts", dl).rank1().init(vec![0.0; dl]),
+    ]
+}
 
 type T = std::time::Instant;
 
@@ -1046,6 +1069,7 @@ impl<D: DeviceClient> GraphFleet<D> {
         // decode 图的 logits 槽宽、设备 argmax 的 stride 都读它 ——
         // `vocab_size()` 仍是词表全量(embed/tokenizer 面用)。
         let vocab = boot.model.logits_vocab();
+        let vocab_full = boot.model.vocab_size();
         let knobs = boot.knobs;
         let stage_role = boot.role;
         // **段事实**（PP）：hc 条流 × hidden = 段间载荷的行宽。
@@ -1399,15 +1423,22 @@ impl<D: DeviceClient> GraphFleet<D> {
             // 槽恒随词表切捕获(请求级 temp 可在 greedy flavor 上打开采样);
             // 设备端 rep_penalty 也吃同一切档门,固定 hist/penalty 槽。
             if cand_on {
-                let hist = sc.input("rep_hist")?;
-                let rep = sc.input("rep_penalty")?;
+                let rep_bits = sc.input("pen_rep_bits")?;
+                let out_bits = sc.input("pen_out_bits")?;
+                let out_counts = sc.input("pen_out_counts")?;
+                let pen = sc.input("pen_scalars")?;
+                let drafts = sc.input("pen_drafts")?;
                 let cand = owl_models::ops::topk32_of_logits(
                     &tree,
-                    &hist,
-                    &rep,
+                    &rep_bits,
+                    &out_bits,
+                    &out_counts,
+                    &pen,
+                    &drafts,
                     1,
                     owl_models::layers::dflash2::TOPK_NPARTS,
                     vocab_offset,
+                    0,
                 );
                 sc.output("cand", &cand)?;
             }
@@ -1510,12 +1541,8 @@ impl<D: DeviceClient> GraphFleet<D> {
                     v.push(InputSlot::f32("fi_last_len", 1).init(vec![f32::from_bits(1)]));
                 }
                 if cand_on {
-                    // 设备端重复惩罚的固定输入槽(形状不随内容变 => 不建桶)。
-                    // init = 全哨兵 + 1.0,与"惩罚关"的旧路径逐位一致。
-                    v.push(InputSlot::u32("rep_hist", REP_HISTORY_WINDOW).init(
-                        vec![f32::from_bits(REP_HISTORY_SENTINEL); REP_HISTORY_WINDOW],
-                    ));
-                    v.push(InputSlot::f32("rep_penalty", 1).rank1().init(vec![1.0]));
+                    // 全局惩罚槽(形状不随内容变 => 不建桶;init 全中性)。
+                    v.extend(penalty_input_slots(vocab_full, 1));
                 }
                 v
             },
@@ -1919,6 +1946,7 @@ impl<D: DeviceClient> GraphFleet<D> {
         // "两半表合并"的分布式通路(tokv / cand)。未切档(单卡 / 关
         // `tp_vocab_split`)**零额外节点零额外槽** —— 不许为不存在的合并付税。
         let head_split = model_v.logits_vocab() != model_v.vocab_size();
+        let vocab_full = model_v.vocab_size();
         let vocab_offset = if head_split {
             model_v.logits_vocab() * boot.tp.as_ref().map(|t| t.plan.rank()).unwrap_or(0)
         } else {
@@ -2116,10 +2144,9 @@ impl<D: DeviceClient> GraphFleet<D> {
                 // 也要这两槽(2026-10-31)。原先 god 在 `head_split` 上
                 // ⇒ 单卡采样捕获时闭包要槽、声明面没有 ⇒ 装配期响亮拒。
                 if cand_on {
-                    v.push(InputSlot::u32("rep_hist", REP_HISTORY_WINDOW).init(
-                        vec![f32::from_bits(REP_HISTORY_SENTINEL); REP_HISTORY_WINDOW],
-                    ));
-                    v.push(InputSlot::f32("rep_penalty", 1).rank1().init(vec![1.0]));
+                    // 全局惩罚槽:verify 图每行吃 `pen_drafts[..row]`(batch 图
+                    // 不消费惩罚,槽只占位;batch 有惩罚时上层回退整行 logits)。
+                    v.extend(penalty_input_slots(vocab_full, depth));
                 }
                 // **段入口（Last）**：上一段的 4 条流 = 本图起点（与 session 图同名同形）。
                 if stage_role == owl_models::layers::qwen4::StageRole::Last {
@@ -2485,15 +2512,22 @@ impl<D: DeviceClient> GraphFleet<D> {
             // 有节点填它（2026-12-07 回归：Qwen4 重构误删 tokv/cand 两条发射，
             // 词表切档（Qwen3.8-27B TP2）与单卡采样档全部在首请求被响亮拒）。
             if cand_on {
-                let hist = sc.input("rep_hist")?;
-                let rep = sc.input("rep_penalty")?;
+                let rep_bits = sc.input("pen_rep_bits")?;
+                let out_bits = sc.input("pen_out_bits")?;
+                let out_counts = sc.input("pen_out_counts")?;
+                let pen = sc.input("pen_scalars")?;
+                let drafts = sc.input("pen_drafts")?;
                 let cand = owl_models::ops::topk32_of_logits(
                     &logits,
-                    &hist,
-                    &rep,
+                    &rep_bits,
+                    &out_bits,
+                    &out_counts,
+                    &pen,
+                    &drafts,
                     rows,
                     owl_models::layers::dflash2::TOPK_NPARTS,
                     vocab_offset,
+                    if batch_mode { 0 } else { depth },
                 );
                 sc.output("cand", &cand)?;
             }
