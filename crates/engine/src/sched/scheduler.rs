@@ -23,16 +23,6 @@ use owl_store::Store;
 /// `write_bt` 之前必须把全部占位替换成真槽 —— 否则写进设备的就是坏块表)。
 pub(crate) const PENDING_LOAD_PLACEHOLDER: u32 = owl_store::HOST_PLACEHOLDER;
 
-/// **小尾块不再为“块内消息边界”切碎的最小剩余 token 数**（2026-11-13）。
-///
-/// 只节流**消息边界**切分：agent append 的 82 tok 尾巴里常含 2~3 个消息
-/// 边界，逐边界切会把一个块打碎成 3~4 个固定税块。
-///
-/// ⚠️ **页对齐不在此列**（2026-11-15 用户裁决：客户端每一次请求都必须
-/// 落一张页对齐快照）。末段一律切到最后一个整页边界；<page 的残余单独
-/// 成块（它不产生快照，但会让“下一轮复用面 = 上一页边界”）。
-const MSG_SPLIT_MIN_REMAINING: usize = 1024;
-
 /// **有界小尾巴**：已有前缀的追加 ≤ 这么多页时不为页对齐多切一块
 /// （2026-11-26，agent 追问 TTFT）。上限必须小 —— 跳过的只是本轮快照，
 /// 下一轮从旧页边界复用，最多重算这么多 token；累计超过即恢复
@@ -420,7 +410,6 @@ pub(crate) fn prefill_step_chunk_msg(
     // 旧页边界复用，最多重算 4 页（128 tok）。增量超过 4 页时仍走
     // 2026-11-15 的“每请求落页对齐快照”，累计尾巴有界。
     // 硬快照点（可删图锚点）仍优先于本例外。
-    let small_tail = fed > 0 && step == remaining && remaining <= MSG_SPLIT_MIN_REMAINING;
     let skip_tail_align = fed > 0
         && step == remaining
         && page > 0
@@ -446,7 +435,11 @@ pub(crate) fn prefill_step_chunk_msg(
     // 不需要切（该块本来就在边界结束，snap_keep 会认它）。
     // 小尾块不切：agent append 的 82 tok 尾巴里常含 2~3 个消息边界，
     // 逐边界切会把一个 104ms 的块打碎成 3~4 个固定税块。
-    if !msg_snaps.is_empty() && !small_tail {
+    // 小尾块只在 **≤4 页（skip_tail_align）** 时整块吞掉、不切消息点；
+    // 尾巴仍会为页对齐切一刀时（例如末段 160 tok → 对齐到 128+32），
+    // 必须允许切在布局点（尾页守护页）上，否则下一轮文本扩展越过尾页时
+    // 没有可复用的次优快照边界，前缀复用会退回很旧的锚点。
+    if !msg_snaps.is_empty() && !skip_tail_align {
         let lower = fed.saturating_add(min_span);
         let end = fed + step;
         // `b > fed` 是硬条件：上一块恰好在消息边界结束时，本块 fed 就等于

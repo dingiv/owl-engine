@@ -326,6 +326,22 @@ impl Store {
         input: &TurnSnapLayoutInput<'_>,
     ) -> crate::StoreResult<TurnSnapLayout> {
         let mut layout = self.plan_turn_snap_layout(session, input)?;
+        // **显式 session 被换内容（重绑）**：旧布局键不能作为 drop 票立刻物理丢弃
+        // —— 旧内容仍在内容树里，其他请求按内容命中时仍需要旧分支的快照作为恢复点。
+        // 这里只摘旧会话 holder（降为无主 History，交给淘汰策略），新布局随后重新
+        // 登记；正常同会话续写（carry_until ≥ old_tail_at）仍按原 drop 票清理。
+        let old_tail_at = self.sessions.get(session).and_then(|s| s.tail_at).unwrap_or(0);
+        // 模板尾部（assistant 起手等）本来就会在下一轮文本扩展时变化：
+        // 公共前缀比旧的页对齐尾点少几到十几 token 属正常续写，不是换内容。
+        // 只有公共前缀离旧尾点超过一页，才算真正的 session 内容重绑。
+        let content_rebind = input.working.is_none()
+            && input.offset_carry
+            && old_tail_at > 0
+            && old_tail_at > input.carry_until.saturating_add(input.page.max(1));
+        if content_rebind {
+            layout.drop_keys.clear();
+            self.core.snapshot.state.detach_session(session);
+        }
         self.commit_turn_snap_layout(session, &mut layout)?;
         Ok(layout)
     }
