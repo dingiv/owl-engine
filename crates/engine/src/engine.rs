@@ -37,8 +37,8 @@ use owl_models::model::ModelSpec;
 
 use crate::graph::{FleetBoot, GraphFleet};
 use crate::loader::{LoadedModel, ModelLoader, RankModel};
-use crate::spec::{SpecBootInput, SpecMode, SpecRuntime};
 use crate::mem::{ModelDims, StatePool};
+use crate::spec::{SpecBootInput, SpecMode, SpecRuntime};
 use owl_models::model::CausalModel;
 
 #[path = "parallel/device.rs"]
@@ -50,10 +50,10 @@ mod telemetry;
 
 pub use device::DeviceSet;
 pub(crate) use device::{PpInflight, PpP2p, PpPipe};
-pub use state::{Engine, TokenizeReply};
 pub(crate) use state::{
     BootCtx, CheckpointPolicy, CheckpointStats, ImgEvictLedger, ImgEvictTrace, StepProbes,
 };
+pub use state::{Engine, TokenizeReply};
 pub use telemetry::Telemetry;
 
 type Result<T> = std::result::Result<T, ModelError>;
@@ -222,7 +222,7 @@ pub struct EngineKnobs {
     /// - `lrfu` = **attention-aware LRFU**:召回点选中的块 keep-score 抬升
     ///   (`KS ← λ·KS + (1−λ)·hit`)⇒ 出序时"又冷又没被注意力用过"的先下沉。
     ///   我们只**下沉**不丢内容 ⇒ 该策略决定的是"谁的设备副本先让位"。
-    pub evict_policy: owl_store::EvictPolicyKind,
+    pub evict_policy: owl_shared::config::EvictPolicyCfg,
     /// **分析边界目标 ctx**(诊断;0 = 最后一个边界)。`[kvmem].analyze_at_ctx`。
     pub coverage_analyze_at: usize,
     /// **方案对照档**(`OWL_SCHEME_PROBE`;诊断):多读一份 V + host 算 A/B/dense。
@@ -303,7 +303,7 @@ pub struct EngineKnobs {
     ///
     /// `Reject` = 准入拒(客户端该降并发/重试,不是压缩上下文);
     /// `Queue { max_wait_ms }` = 留队首等下一次事件重判(超时则拒)。
-    pub admission_on_full: owl_store::QueuePolicy,
+    pub admission_on_full: owl_shared::config::AdmissionOnFullCfg,
     /// **首 token 超期动作**(`[runtime] ttft_on_expire`)：
     /// `Ignore` 静默继续（缺省）/ `Warn` 警告一次继续 / `Stop` 警告并强停。
     pub ttft_on_expire: owl_shared::config::TtftOnExpire,
@@ -444,7 +444,7 @@ impl Default for EngineKnobs {
             prefill_window_sink_tokens: 8192,
             prefill_view: owl_shared::config::PrefillViewMode::default(),
             prefill_select: owl_shared::config::PrefillSelectMode::default(),
-            evict_policy: owl_store::EvictPolicyKind::Lru,
+            evict_policy: owl_shared::config::EvictPolicyCfg::Lru,
             workspace_per_req: 2240,
             verify_view_tokens: 0,
             gqa_max: true,
@@ -461,7 +461,7 @@ impl Default for EngineKnobs {
             recall_every: 1,
             kvmem_virtualization: false,
             dense_floor_mib: None,
-            admission_on_full: owl_store::QueuePolicy::Reject,
+            admission_on_full: owl_shared::config::AdmissionOnFullCfg::Reject,
             ttft_on_expire: owl_shared::config::TtftOnExpire::default(),
             dense_floor: owl_store::TurnFloor::Strict,
             no_graph: false,
@@ -494,17 +494,6 @@ impl Default for EngineKnobs {
 }
 
 impl EngineKnobs {
-    /// **驱逐策略映射**(单源):`[kvmem].evict_policy` → store 词汇。
-    /// (分层:shared 不依赖 store ⇒ 映射在本层;与地板映射同律。)
-    fn evict_policy_of(cfg: &owl_shared::config::KvmemCfg) -> owl_store::EvictPolicyKind {
-        match cfg.evict_policy {
-            owl_shared::config::EvictPolicyCfg::Lru => owl_store::EvictPolicyKind::Lru,
-            owl_shared::config::EvictPolicyCfg::Lrfu { lambda } => {
-                owl_store::EvictPolicyKind::Lrfu(lambda as f64)
-            }
-        }
-    }
-
     /// **准入地板映射**(单源):配置三态 → `TurnFloor`(装配期定谳)。
     /// 配置层只存事实(`virtualization_enabled` + `dense_floor_mib`),
     /// 到 store 词汇的映射在本层(分层:shared 不得依赖 store)。
@@ -645,8 +634,8 @@ impl EngineKnobs {
             owl_models::env::KvQuant::Int8 => "int8",
         };
         let ev = match self.evict_policy {
-            owl_store::EvictPolicyKind::Lru => "lru".to_string(),
-            owl_store::EvictPolicyKind::Lrfu(l) => format!("lrfu:{l}"),
+            owl_shared::config::EvictPolicyCfg::Lru => "lru".to_string(),
+            owl_shared::config::EvictPolicyCfg::Lrfu { lambda } => format!("lrfu:{lambda}"),
         };
         // 地板一列打**事实**(配置面口径),不打占位页数(A7):
         // 页数要在池页宽已知的装配期才定 ⇒ 真值在 `[turn-ws]` 自证行。
@@ -697,8 +686,8 @@ impl EngineKnobs {
 
     pub fn admission_max_wait_ms(&self) -> u64 {
         match self.admission_on_full {
-            owl_store::QueuePolicy::Reject => 0,
-            owl_store::QueuePolicy::Queue { max_wait_ms } => max_wait_ms,
+            owl_shared::config::AdmissionOnFullCfg::Reject => 0,
+            owl_shared::config::AdmissionOnFullCfg::Queue { max_wait_ms } => max_wait_ms,
         }
     }
 
@@ -710,13 +699,10 @@ impl EngineKnobs {
         // **准入姿态 = 配置单源**（F-02/F-03）：`[runtime] admission_on_full`，
         // 解析失败在构造期响亮拒（旧实现读 `OWL_ADMIT_ON_FULL` 并在坏值时
         // `process::exit(2)`）。
-        let admission_on_full = match cfg.runtime.parse_admission_on_full() {
-            Ok(owl_shared::config::AdmissionOnFullCfg::Reject) => owl_store::QueuePolicy::Reject,
-            Ok(owl_shared::config::AdmissionOnFullCfg::Queue { max_wait_ms }) => {
-                owl_store::QueuePolicy::Queue { max_wait_ms }
-            }
-            Err(e) => return Err(owl_iface::contract::ModelError::Msg(e)),
-        };
+        let admission_on_full = cfg
+            .runtime
+            .parse_admission_on_full()
+            .map_err(owl_iface::contract::ModelError::Msg)?;
         Ok(Self {
             load: cfg.load.clone(),
             rope: cfg.model.rope.clone(),
@@ -818,7 +804,7 @@ impl EngineKnobs {
             prefill_window_sink_tokens: cfg.kvmem.prefill_window_sink_tokens,
             prefill_view: cfg.kvmem.prefill_view,
             prefill_select: cfg.kvmem.prefill_select,
-            evict_policy: Self::evict_policy_of(&cfg.kvmem),
+            evict_policy: cfg.kvmem.evict_policy,
             workspace_per_req: cfg.kvmem.workspace_per_req,
             verify_view_tokens: cfg.kvmem.verify_view_tokens,
             gqa_max: matches!(
@@ -1068,7 +1054,8 @@ fn build_memory_plan(
     graph_slab_bytes: usize,
     planned_slab_mb: u64,
 ) -> Result<owl_store::MemoryPlan> {
-    let tier_budget = owl_store::tier_budget_of(cfg.knobs.ram_pool_size, cfg.knobs.disk_pool_size);
+    let tier_budget =
+        owl_store::TierBudget::from_pool_sizes(cfg.knobs.ram_pool_size, cfg.knobs.disk_pool_size);
     let block_bytes = pool.block_bytes();
     let page = pool.geom.page.max(1);
     let mut fixed = pool.memory_components();
@@ -1326,10 +1313,11 @@ impl<D: DeviceClient + 'static> EngineBuilder<D> {
     /// 必须在**任何设备动作之前**拥有账本;窗口侧 store 的 `StoreCore::open` 拿的是
     /// 同一本(`into_running` 传入)。
     pub fn on(cfg: EngineConfig, face: D) -> Result<Self> {
-        let ledger = owl_store::shared_ledger(owl_store::tier_budget_of(
+        let ledger = owl_store::TierBudget::from_pool_sizes(
             cfg.knobs.ram_pool_size,
             cfg.knobs.disk_pool_size,
-        ));
+        )
+        .into_shared_ledger();
         Self::on_with_ledger(cfg, face, ledger)
     }
 
@@ -1347,7 +1335,7 @@ impl<D: DeviceClient + 'static> EngineBuilder<D> {
             total_bytes: vram.total,
             live_at_new: vram.live,
         };
-        let ledger_cell = owl_store::ledger_entry(&ledger);
+        let ledger_cell = owl_store::LedgerEntry::cell(&ledger);
         // 输出口注入(2026-10-21):`[device-handle]` 的告警/自愈面走统一日志门
         // (level + tag 白黑名单);iface 不依赖 owl-shared ⇒ 在这里显式给。
         let face =
@@ -1370,7 +1358,7 @@ impl<D: DeviceClient + 'static> EngineBuilder<D> {
     ) -> Result<Self> {
         let ledger_cell = face
             .ledger_cell()
-            .unwrap_or_else(|| owl_store::ledger_entry(&ledger));
+            .unwrap_or_else(|| owl_store::LedgerEntry::cell(&ledger));
         Ok(Self {
             face,
             ledger,
@@ -1587,7 +1575,7 @@ pub(crate) async fn into_running<D: DeviceClient>(
     // 摊到每卡;与 `weights_bytes` 的 per-card 口径一致)。
     let rank_count = if peer.is_some() { 2usize } else { 1usize };
     let draft_weights_total =
-        owl_store::book_lock(&ledger)?.open_bytes_by_prefixes(crate::DRAFT_WEIGHT_PREFIXES);
+        owl_store::LedgerBook::lock(&ledger)?.open_bytes_by_prefixes(crate::DRAFT_WEIGHT_PREFIXES);
     let draft_weights_per_card = draft_weights_total / rank_count;
     let memory_plan = build_memory_plan(
         &boot,
@@ -1673,8 +1661,6 @@ pub(crate) async fn into_running<D: DeviceClient>(
         cfg.knobs.probes.moe_audit
     );
     let budget_inputs = assemble_budget(&cfg, &memory_plan)?;
-    let admission_policy =
-        owl_store::AdmissionPolicy::new(cfg.knobs.gdn_slots.max(1), cfg.knobs.admission_on_full);
     let host_bytes = cfg.knobs.ram_pool_size << 20;
     // **S2:状态快照域三层化**(§25.2)—— 注册快照池布局(快照 = 「槽 × 片」),
     // 并把 store 的状态快照域宿主层挂上(KV 块账房宿主分片之外的部分)。
@@ -1737,7 +1723,8 @@ pub(crate) async fn into_running<D: DeviceClient>(
                 stage_block_bytes,
             },
             budget_inputs,
-            admission_policy,
+            cfg.knobs.gdn_slots.max(1),
+            cfg.knobs.admission_on_full,
             dev.pool.pool_layout(0),
             spec_side.pool.mtp_pool_layout(0),
             ledger,
@@ -1786,10 +1773,7 @@ pub(crate) async fn into_running<D: DeviceClient>(
         }
         // **B-4 驱逐策略装配**(boot 一次;缺省 LRU ⇒ 与历史逐字一致)
         // 驱逐策略 + 整枝塌缩：配置交给 store，由 store 内部装配策略对象。
-        b.configure_eviction(
-            cfg.knobs.evict_policy.build(),
-            cfg.knobs.bulk_drop_when_tier_full,
-        );
+        b.configure_eviction(cfg.knobs.evict_policy, cfg.knobs.bulk_drop_when_tier_full);
         owl_shared::log_info!("store", "驱逐策略 = {}", b.eviction_policy_name());
         if cfg.knobs.index_probe {
             // B 轴索引几何:层 = 全注意力层数,头 = KV 头数,dim = head_dim
@@ -1935,8 +1919,7 @@ pub(crate) async fn into_running<D: DeviceClient>(
             // 内容 = 孤儿(占配额且永远用不上)⇒ 清掉(索引文件保留:只增不删)。
             let mut snap_entries =
                 crate::mem::scan_dir_sync::<owl_store::SnapKey>(&attach.snap_root);
-            let mut kv_entries =
-                crate::mem::scan_dir_sync::<owl_store::ChainHash>(&attach.kv_root);
+            let mut kv_entries = crate::mem::scan_dir_sync::<owl_store::ChainHash>(&attach.kv_root);
             // **盘配置缩小：先按淘汰序裁到当前预算，再 adopt**（2026-12-03）。
             //
             // 旧行为是“全量 adopt、超预算只告警”，缩盘后 used 会一直大于
@@ -1947,8 +1930,7 @@ pub(crate) async fn into_running<D: DeviceClient>(
             // **禁止整链删除**：树形前缀的根/分叉节点仍被新链引用，删掉会把
             // 新链一起截断。KV 删到分叉点仍不够时，启动响亮失败，
             // 不静默留一个永远写不进的盘池。
-            let idx_files =
-                crate::mem::scan_index_sync::<owl_store::ChainHash>(&attach.kv_root);
+            let idx_files = crate::mem::scan_index_sync::<owl_store::ChainHash>(&attach.kv_root);
             // mtime 只作为 store 冷热排序的输入（越小越老）；engine 不解读。
             let stamp = |p: &std::path::Path| -> u64 {
                 std::fs::metadata(p)
@@ -2320,7 +2302,7 @@ pub(crate) async fn into_running<D: DeviceClient>(
     let gdn_rows = dev.pool.geom.gdn_slots;
     Ok(Engine {
         boot,
-        ingress: crate::sched::turn::Ingress::new(),
+        ingress: crate::sched::turn::TurnLedger::new(),
         store: bank,
         draft_ring: crate::spec::DraftRuntime::new(gdn_rows),
         pending_out: None,
@@ -3869,10 +3851,7 @@ pub(crate) async fn boot_rank<D: DeviceClient + 'static>(
                 } else {
                     (None, None)
                 };
-            Some(
-                crate::ple::PleRuntime::load(&mut face, load, attach, publish, load.table)
-                    .await?,
-            )
+            Some(crate::ple::PleRuntime::load(&mut face, load, attach, publish, load.table).await?)
         }
     };
 
@@ -4015,8 +3994,7 @@ pub(crate) async fn boot_rank<D: DeviceClient + 'static>(
     // `t = depth+1` 是**满载轮**（verify 全接受）的 extend 行数 ⇒ 桶数跟 depth 走；
     // depth 上限由 `state::QWEN4_MTP_MAX_DEPTH` 钉死（核/图/页链的公共上限）。
     let qwen4_mtp_buckets = if spec.is_qwen4_mtp() && !cfg.knobs.no_graph {
-        (spec.depth.max(1) + 1)
-            .clamp(3, crate::mem::QWEN4_MTP_MAX_DEPTH + 1)
+        (spec.depth.max(1) + 1).clamp(3, crate::mem::QWEN4_MTP_MAX_DEPTH + 1)
     } else {
         0
     };

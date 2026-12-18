@@ -37,7 +37,7 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                 protect,
                 reconcile_pairs,
             } => {
-                match need.why {
+                match need.why() {
                     owl_store::NeedWhy::Admit | owl_store::NeedWhy::Grow => {}
                     other => {
                         return Err(ModelError::EngineInvariant {
@@ -48,7 +48,8 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                     }
                 }
                 let applied = self
-                    .pool().pool_housekeeping_scoped(need, &[], reconcile_pairs, protect)
+                    .pool()
+                    .pool_housekeeping_scoped(need, &[], reconcile_pairs, protect)
                     .await?;
                 Ok(StoreOutcome {
                     applied,
@@ -116,9 +117,15 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
     /// - peer 缺索引：补记同槽（内容镜像写入，索引漏记）；
     /// - peer 索引指向别的槽：账已分叉，响亮拒（不猜）。
     fn snap_device_slot(&mut self, key: owl_store::SnapKey) -> Result<u32> {
-        let slot = self.engine.device.dev.pool.snap_slot_of(key).ok_or_else(|| {
-            ModelError::Msg(format!("快照 {key:?} 账在设备层但池里找不到槽(账目不平)"))
-        })?;
+        let slot = self
+            .engine
+            .device
+            .dev
+            .pool
+            .snap_slot_of(key)
+            .ok_or_else(|| {
+                ModelError::Msg(format!("快照 {key:?} 账在设备层但池里找不到槽(账目不平)"))
+            })?;
         if let Some(pr) = self.engine.device.peer.as_mut() {
             match pr.pool.snap_slot_of(key) {
                 Some(peer_slot) if peer_slot == slot => {}
@@ -174,37 +181,19 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
         }
         // 只保护**本次操作正在载入的 key + 活跃 turn 的当前恢复点 +
         // 按 LRU 选出的空闲会话持久锚点**；其余快照进入统一优先级队列。
-        // `idle_session_snap_anchors` 已按 `snap_capacity - 1 - active_last`
+        // store 的 `protect_snapshot_slot` 已按 `snap_capacity - 1 - active_last`
         // 限流，保证本次 capture/restore 至少有一个可腾挪槽位。
-        let mut protect = extra_snaps.to_vec();
-        // A3：所有 active turn 的 last_snap 都是硬恢复点。
-        for a in self.engine.ingress.active_slice() {
-            if let Some(key) = a.last_snap {
-                if !protect.contains(&key) {
-                    protect.push(key);
-                }
-            }
-        }
-        for key in self.engine.ingress
-            .idle_session_snap_anchors(&self.engine.store, &self.engine.device)
-        {
-            if !protect.contains(&key) {
-                protect.push(key);
-            }
-        }
+        // 保护面由 store 唯一产出：本次相关键 + 活跃 turn 恢复点 +
+        // 按 LRU 留 headroom 的空闲会话持久锚点。
+        let mut protect = self
+            .engine
+            .store
+            .protect_snapshot_slot(extra_snaps, self.engine.device.snap_capacity());
         // **硬面**（绝不丢）：本次要恢复的键 + 活跃 turn 的 `last_snap`。
         // 注意：不能把活跃会话的全部 `msg_snap_keys` 当硬面 —— 快照管理是
         // 独立策略（Tail 保护 + History 均匀/稀疏淘汰）；旧 History 若全部
         // 硬保护，槽满后新 Tail 捕获会被静默跳过，下一轮只能退回旧快照。
-        let mut hard: Vec<owl_store::SnapKey> = vec![key];
-        hard.extend_from_slice(extra_snaps);
-        for a in self.engine.ingress.active_slice() {
-            if let Some(k) = a.last_snap {
-                if !hard.contains(&k) {
-                    hard.push(k);
-                }
-            }
-        }
+        let hard = self.engine.store.snapshot_slot_hard_snaps(key, extra_snaps);
         // 遍历全部槽位（而不是固定 3 次）：每个候选只试一次，被硬面或
         // 失败钉住的进入 `protect`，下一次 `snap_victim_order` 自然会跳过它。
         let cap = self.engine.device.snap_capacity().max(1);
@@ -222,9 +211,7 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                     #[cfg(test)]
                     if self.engine.fault_drop_capture_victim {
                         self.engine.fault_drop_capture_victim = false;
-                        if let Err(e) =
-                            self.engine.drop_snap_asset_for_admit(victim, false)
-                        {
+                        if let Err(e) = self.engine.drop_snap_asset_for_admit(victim, false) {
                             owl_shared::log_warn!("test", "故障注入:删 capture victim 失败: {e}");
                         }
                     }
@@ -269,10 +256,10 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                                 "快照槽满:Tail 捕获回收保护面 {victim:?}（{key:?}）"
                             );
                             let used0 = self.engine.device.snap_used();
-                            self.engine.displace_snap_for_admit(session_id, victim)
+                            self.engine
+                                .displace_snap_for_admit(session_id, victim)
                                 .await?;
-                            self.engine.reconcile_idle_session_pairs()
-                                .await?;
+                            self.engine.reconcile_idle_session_pairs().await?;
                             if self.engine.device.snap_used() < used0 {
                                 continue;
                             }
@@ -291,14 +278,13 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                     let snap_bytes = self.engine.store.snap_file_bytes();
                     if snap_bytes > 0 && allow_offload {
                         let applied = self
-                            .pool().pool_housekeeping(
-                                owl_store::Need {
-                                    slots: 0,
+                            .pool()
+                            .pool_housekeeping(
+                                owl_store::Need::snap(
+                                    0,
                                     snap_bytes,
-                                    host_kv_slots: 0,
-                                    host_snap_slots: 0,
-                                    why: owl_store::NeedWhy::Grow,
-                                },
+                                    owl_store::NeedWhy::Grow,
+                                ),
                                 extra_snaps,
                                 true,
                             )
@@ -318,10 +304,10 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                     let victim_durable = self.engine.store.snap_durability(victim)
                         == Some(owl_store::SnapDurability::Durable);
                     if allow_offload || victim_durable {
-                        self.engine.displace_snap_for_admit(session_id, victim)
+                        self.engine
+                            .displace_snap_for_admit(session_id, victim)
                             .await?;
-                        self.engine.reconcile_idle_session_pairs()
-                            .await?;
+                        self.engine.reconcile_idle_session_pairs().await?;
                         if self.engine.device.snap_used() < used0 {
                             continue;
                         }
@@ -330,8 +316,7 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                     // **强制腾位**（2026-12-04 用户裁决）：单请求资源够就必须
                     // 服务 —— 加速面搬不动（盘配额到顶 / 软 holder 释放无进展）
                     // 时丢这张旧快照，绝不让"槽位挤兑"变成 500。
-                    match self.engine.drop_snap_asset_for_admit(victim, true)
-                    {
+                    match self.engine.drop_snap_asset_for_admit(victim, true) {
                         Ok(()) => {
                             owl_shared::log_warn!(
                                 "store",
@@ -365,7 +350,9 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
         // 盘索引/空转拍仍只给 TurnEnd:中断路径要便宜。
         if release.publish && self.engine.device.paged() {
             let page = self.engine.device.dev.pool.geom.page.max(1);
-            match self.engine.store
+            match self
+                .engine
+                .store
                 .publish_session_chain(release.session, page)
             {
                 Ok(Some(up)) => {
@@ -394,7 +381,9 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
             // **S6.1：盘上链索引**（内容可能还没溢写 ⇒ boot 按内容截断）。
             // 会话账此刻仍在（turn 终局不再抹账）。
             if self.engine.device.paged() && self.engine.store.disk_enabled() {
-                let (toks, tags) = self.engine.store
+                let (toks, tags) = self
+                    .engine
+                    .store
                     .session_chain_for_index(release.session, self.engine.device.page1())
                     .unwrap_or_default();
                 if !toks.is_empty() {
@@ -410,7 +399,8 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                 // 真正落盘挪到空转拍。理由:一次配额写 2400 MiB 是 5 s 量级,
                 // 挂在收口上直接变成 agent 的尾延迟;而空转拍没有人在等回包。
                 // 会话 tokens 在空转拍仍可取(会话未出表),不影响链取址。
-                self.engine.telemetry
+                self.engine
+                    .telemetry
                     .hk
                     .arm_kv_checkpoint(release.session, toks, tags);
             }
@@ -421,8 +411,7 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                 let pending = self.engine.telemetry.sel.take_index_pending();
                 if !pending.is_empty() {
                     owl_shared::log_debug!("idx", "turn 收口排空索引暂存:{n_pending} 块");
-                    self.engine.collect_index_for_blocks(&pending)
-                        .await?;
+                    self.engine.collect_index_for_blocks(&pending).await?;
                 }
             }
         }
@@ -486,8 +475,7 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
             }
         }
         self.engine.store.report_unreturned(turn)?;
-        let force = self.engine.n4_force_release(turn)
-            .await;
+        let force = self.engine.n4_force_release(turn).await;
         match (release.kind, force) {
             (_, Ok(())) => {}
             (ReleaseKind::TurnEnd, Err(e)) => return Err(e),
@@ -562,35 +550,15 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
         }
         let need = match maintain {
             Maintain::Idle(slots) => {
-                // 状态快照域目标 = 一条快照（宿主有位才要；宿主关/满时给 0，
-                // 不产生永远凑不够的 deny）。
-                //
-                // **TTFT 红线（2026-12-21）**：这条目标会让 engine 在单线程泵里
-                // 做 159 MiB device→host 拷贝。实测 `srv.swap.out.put`
-                // p50=5.0s / p99=12.4s（pageable 冷页缺页）⇒ 下一请求 TTFT
-                // +5~12s。修在**分配侧**：`HostBlock::zeroed` 现在立刻用
-                // `MADV_POPULATE_WRITE` 落实页（159 MiB 9 ms），拷贝回归
-                // memcpy 速度；不牺牲 Idle 下沉这项设计能力。
-                let snap_bytes = if self.engine.store.snap_host_free_slots()? > 0 {
-                    self.engine.store.snap_file_bytes()
-                } else {
-                    0
-                };
-                owl_store::Need {
-                    slots,
-                    snap_bytes,
-                    host_kv_slots: 0,
-                    host_snap_slots: 0,
-                    why: owl_store::NeedWhy::Idle,
-                }
+                // 状态快照域目标（宿主有位才给一条；关/满给 0）由 store 决定。
+                // **TTFT 红线（2026-12-21）**：该目标会触发 159 MiB D2H；
+                // `HostBlock::zeroed` 已立即 `MADV_POPULATE_WRITE` 落实页，
+                // 拷贝回归 memcpy 速度，不牺牲 Idle 下沉这项设计能力。
+                self.engine.store.idle_need(slots)?
             }
-            Maintain::Pressure { slots, snap_bytes } => owl_store::Need {
-                slots,
-                snap_bytes,
-                host_kv_slots: 0,
-                host_snap_slots: 0,
-                why: owl_store::NeedWhy::Pressure,
-            },
+            Maintain::Pressure { slots, snap_bytes } => {
+                owl_store::Need::snap(slots, snap_bytes, owl_store::NeedWhy::Pressure)
+            }
             Maintain::HostPressure {
                 kv_slots,
                 snap_slots,
@@ -609,10 +577,7 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
     ///
     /// 先快照后 KV：任一快照不可用 ⇒ 整个召回显式失败，不把 KV 单独拉进
     /// 设备形成“KV 有、GDN 无”的半截资产。
-    async fn recall_session(
-        &mut self,
-        req: crate::mem::RecallRequest,
-    ) -> Result<StoreOutcome> {
+    async fn recall_session(&mut self, req: crate::mem::RecallRequest) -> Result<StoreOutcome> {
         let mut state_slot = None;
         if let Some(key) = req.snap {
             state_slot = self.store_state_resident(key).await?.state_slot;
@@ -669,7 +634,8 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
         // - Load = 回灌块占用的设备槽；consume 标记已兑现；
         // - Temp = 本次回灌的周转额度；turn 收尾统一归还。
         // 两者都不进 ActiveFloor 的 KV 准入面（`StoreCore::reserved_slots` 按 kind 过滤）。
-        self.engine.store
+        self.engine
+            .store
             .open_load_grants(req.turn, need_slots, load_bytes)?;
         let mut applied = owl_store::Applied::default();
         // 设备槽先腾够：`Need.slots` 是需求，`plan_capacity` 会按当前 free 折算缺口。
@@ -677,8 +643,7 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
             // **本批待回灌链必须进保护面**：腾设备槽时若按默认“可启动队列”
             // 保护面，计划会把本批宿主块挑成 victim（Host/Disk/Drop），
             // 随后的 `plan_onload` 必撞 `身份未登记:块 … 不在宿主层`。
-            let protect = self.engine.ingress
-                .busy_protect(&mut self.engine.store, &chains, &[])?;
+            let protect = self.engine.store.protect_busy(&chains, &[])?;
             applied = self
                 .pool()
                 .pool_housekeeping_scoped(
@@ -693,8 +658,7 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
         // 把本批块降级到 Disk/Host；先回填再腾位会让 `plan_onload` 读到已
         // 被搬走的宿主块。这里在设备槽腾够后重新把盘上/被降级的块拉回宿主。
         let t_fill = std::time::Instant::now();
-        let filled =
-            crate::mem::fill_kv_window(&mut self.engine.store, &chains).await?;
+        let filled = crate::mem::fill_kv_window(&mut self.engine.store, &chains).await?;
         if filled == 0 {
             // 全在宿主/设备 ⇒ 走老口(它还会 touch 盘副本,保持 LRU 语义)
             crate::mem::ensure_host_resident(&mut self.engine.store, &chains).await?;
@@ -724,14 +688,12 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                     Err(owl_store::StoreError::Exhausted(_)) if attempt < 2 => {
                         // 计划/预留槽被同拍并发 turn 吃掉：先按精确缺口从 idle
                         // 尾部卸载，再走 store 的普通腾位，然后重试。只搬差多少。
-                        let _ = self.engine.offload_idle_tails_until(chains.len(),
-                                req.session,
-                            )
+                        let _ = self
+                            .engine
+                            .offload_idle_tails_until(chains.len(), req.session)
                             .await?;
                         self.engine.sync_pool_account()?;
-                        let protect =
-                            self.engine.ingress
-                                .busy_protect(&mut self.engine.store, &chains, &[])?;
+                        let protect = self.engine.store.protect_busy(&chains, &[])?;
                         self.pool()
                             .pool_housekeeping_scoped(
                                 owl_store::Need::kv(chains.len(), owl_store::NeedWhy::Grow),
@@ -752,7 +714,9 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
         };
         let d_plan = t_plan.elapsed();
         let t_swap = std::time::Instant::now();
-        let table = match self.engine.device
+        let table = match self
+            .engine
+            .device
             .swap_all_ranks(
                 self.engine.store.world().max(1),
                 owl_iface::contract::SwapDir::In,
@@ -872,5 +836,4 @@ impl<D: DeviceClient> Engine<D> {
             .await?;
         Ok(out.state_slot)
     }
-
 }

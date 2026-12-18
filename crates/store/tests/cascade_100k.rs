@@ -6,8 +6,8 @@
 //! 不碰真实显存/磁盘；只验证 store 的级联判决。
 
 use owl_store::{
-    plan_capacity, BlockClass, CachePolicy, ChainHash, DiskTier, HostBlock, KvBlockConfig,
-    KvBlockStore, Need, NeedWhy, Room, Sink, StateStore,
+    BlockClass, CachePolicy, ChainHash, DiskTier, HostBlock, KvBlockConfig, KvBlockStore, Need,
+    NeedWhy, Room, Sink, StateStore,
 };
 
 const PAGE_TOKENS: usize = 1024;
@@ -66,16 +66,16 @@ fn cascade_gpu_host_disk_drop_at_100k_tokens() {
         disk_enabled: true,
         bulk_drop_when_tier_full: false,
     };
-    let v = plan_capacity(
-        &l,
-        &state,
-        &owl_store::LruPolicy,
-        Need::host(1, 0),
-        &[],
-        &[],
-        room_disk,
-    )
-    .expect("plan_capacity");
+    let v = l
+        .plan_capacity(
+            &state,
+            &owl_store::LruPolicy,
+            Need::host(1, 0),
+            &[],
+            &[],
+            room_disk,
+        )
+        .expect("plan_capacity");
     eprintln!("[cascade] 宿主满 + 盘有空 ⇒ {:?}", v.out);
     assert!(
         v.out.iter().any(|o| o.sink() == Sink::Disk),
@@ -121,16 +121,16 @@ fn cascade_gpu_host_disk_drop_at_100k_tokens() {
         disk_enabled: true,
         bulk_drop_when_tier_full: false,
     };
-    let v = plan_capacity(
-        &l,
-        &state,
-        &owl_store::LruPolicy,
-        Need::kv(1, NeedWhy::Grow),
-        &[],
-        &[],
-        room_drop,
-    )
-    .expect("plan_capacity");
+    let v = l
+        .plan_capacity(
+            &state,
+            &owl_store::LruPolicy,
+            Need::kv(1, NeedWhy::Grow),
+            &[],
+            &[],
+            room_drop,
+        )
+        .expect("plan_capacity");
     eprintln!("[cascade] 三层都满 ⇒ {:?}", v.out);
     assert!(
         v.out.iter().any(|o| o.sink() == Sink::Drop),

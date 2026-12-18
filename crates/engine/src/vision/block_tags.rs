@@ -4,18 +4,18 @@ use owl_store::Store;
 
 /// 本轮块指纹（仅执行域内部使用）。
 pub(crate) fn turn_block_tags(
-    ingress: &crate::sched::turn::Ingress,
+    ingress: &crate::sched::turn::TurnLedger,
     store: &Store,
     sid: u64,
     page: usize,
 ) -> Vec<owl_store::BlockTag> {
     if let Some(act) = ingress.active_slice().iter().find(|a| a.session_id == sid) {
         let total = act.prompt_ids.len() + act.out.len();
-        return crate::vision::block_tags_pos(total, page, &act.img_spans, &act.positions);
+        return owl_store::ImgSpan::block_tags_pos(total, page, &act.img_spans, &act.positions);
     }
     match store.session_opt(sid) {
         Some(s) => {
-            crate::vision::block_tags_pos(s.tokens.len(), page, &s.img_spans, &s.positions)
+            owl_store::ImgSpan::block_tags_pos(s.tokens.len(), page, &s.img_spans, &s.positions)
         }
         None => Vec::new(),
     }
@@ -23,7 +23,7 @@ pub(crate) fn turn_block_tags(
 
 /// 同上，但把 spec 轮内已提交、尚未进 `act.out` 的尾 token 也算进块身份。
 pub(crate) fn turn_block_tags_with_tail(
-    ingress: &crate::sched::turn::Ingress,
+    ingress: &crate::sched::turn::TurnLedger,
     store: &Store,
     sid: u64,
     page: usize,
@@ -38,6 +38,5 @@ pub(crate) fn turn_block_tags_with_tail(
         let base = act.next_rope_pos;
         positions.extend((0..total - positions.len()).map(|i| [base.saturating_add(i as i32); 3]));
     }
-    crate::vision::block_tags_pos(total, page, &act.img_spans, &positions)
+    owl_store::ImgSpan::block_tags_pos(total, page, &act.img_spans, &positions)
 }
-

@@ -108,12 +108,20 @@ fn bank_of(p: BankPlan) -> Store {
         disk_bytes: 0,
         kv_face_bytes: p.nb * p.block_bytes,
     };
-    let policy = crate::AdmissionPolicy::new(4, crate::QueuePolicy::Reject);
-    let cell = crate::shared_ledger(crate::TierBudget {
+    let cell = (crate::TierBudget {
         host_bytes: inputs.host_bytes,
         disk_bytes: inputs.disk_bytes,
-    });
-    Store::new(p, inputs, policy, target, mtp, cell).expect("装配KV 块账房")
+    })
+    .into_shared_ledger();
+    Store::new(
+        p,
+        inputs,
+        4,
+        owl_shared::config::AdmissionOnFullCfg::Reject,
+        target,
+        mtp,
+        cell,
+    ).expect("装配KV 块账房")
 }
 
 /// **release_turn_table 不得清历史**：turn 末释放设备表后，guard 仍能
@@ -922,8 +930,6 @@ fn turn_snap_layout_keeps_reuse_anchor_without_offset_carry() {
                 working: None,
                 old_tail: Some((96, key)),
                 reuse_anchor: Some((96, key)),
-                active: &[],
-                queued: &[],
                 // leave-gap：坐标不可映射 ⇒ 不 carry、不 drop
                 offset_carry: false,
                 carry_until: 128,
@@ -974,8 +980,6 @@ fn turn_snap_layout_plan_is_pure_and_commit_reclassifies() {
                 working: None,
                 old_tail: Some((96, key)),
                 reuse_anchor: None,
-                active: &[],
-                queued: &[],
                 offset_carry: true,
                 carry_until: 0,
             },
@@ -1029,7 +1033,11 @@ fn cold_reclaim_plan_is_pure_and_selects_tail_trim() {
         .kv_blocks
         .register_chain_tagged(&tokens, &table, &[])
         .expect("登记链");
-    let tail = bank.core.kv_blocks.tail_hash(&tokens, blocks).expect("链尾");
+    let tail = bank
+        .core
+        .kv_blocks
+        .tail_hash(&tokens, blocks)
+        .expect("链尾");
     {
         let s = bank.sessions.session_mut(sid).expect("会话");
         s.tokens = tokens.clone();
@@ -1050,7 +1058,7 @@ fn cold_reclaim_plan_is_pure_and_selects_tail_trim() {
     let free = bank.slots_free();
     let want = free + 2;
     let step = bank
-        .plan_cold_reclaim_step(want, 0, &[], &[], page, &[], &[])
+        .plan_cold_reclaim_step(want, 0, page, &[], &[])
         .expect("回收计划");
     let ColdReclaimStep::ReclaimSession(plan) = step else {
         panic!("host 关 ⇒ 不应出 OffloadIdleTail: {step:?}");
@@ -1080,10 +1088,7 @@ fn cold_reclaim_plan_is_pure_and_selects_tail_trim() {
 /// 3. 保护面只保护真正会复用的旧页 + 恢复点快照，不整链全保护。
 #[test]
 fn leave_gap_prefix_plan_counts_reused_suffix_and_protects_only_reused() {
-    use crate::{
-        ChainHash, RequestDeletionFact, RequestPrefixFacts, SnapDurability, SnapKey, TextDelete,
-        Tier,
-    };
+    use crate::{ChainHash, SnapDurability, SnapKey, TextDelete, Tier};
     let page = 32usize;
     let mut bank = bank_of(plan(64, page, false, true));
     let (sid, _) = bank.sessions.get_or_create(Some(1)).expect("建会话");
@@ -1105,7 +1110,7 @@ fn leave_gap_prefix_plan_counts_reused_suffix_and_protects_only_reused() {
     let mut parent = ChainHash::new(0);
     let hashes: Vec<ChainHash> = (0..old_blocks)
         .map(|b| {
-            parent = crate::hash_block(parent, &tokens[b * page..(b + 1) * page], 0);
+            parent = crate::ChainHash::hash_block(parent, &tokens[b * page..(b + 1) * page], 0);
             parent
         })
         .collect();
@@ -1145,23 +1150,20 @@ fn leave_gap_prefix_plan_counts_reused_suffix_and_protects_only_reused() {
         .enumerate()
         .map(|(i, _)| [i as i32, i as i32, i as i32])
         .collect();
-    let facts = RequestPrefixFacts {
-        page,
-        prefix_cache: true,
-        session: Some(sid),
-        prompt_ids: &new_prompt,
-        img_spans: &[],
-        positions: &new_positions,
-        positions_gap: false,
-        deletion: Some(RequestDeletionFact {
-            first_a: Some(del.a),
-            total_tokens: del.b - del.a,
-        }),
-        deletion_ranges: &[del],
-        session_busy: false,
-    };
     let plan = bank
-        .plan_request_prefix(&facts)
+        .plan_request_prefix(
+            page,
+            true,
+            Some(sid),
+            &new_prompt,
+            &[],
+            &new_positions,
+            false,
+            true,
+            Some(del.a),
+            &[del],
+            false,
+        )
         .expect("plan_request_prefix");
     assert_eq!(
         plan.resident_cached,
@@ -1171,23 +1173,38 @@ fn leave_gap_prefix_plan_counts_reused_suffix_and_protects_only_reused() {
     assert_eq!(plan.cached, 6 * page, "cached 不得虚高到把删掉的页也算进来");
 
     let qplan = bank
-        .plan_queued_prefix(&facts)
+        .plan_queued_prefix(
+            page,
+            true,
+            Some(sid),
+            &new_prompt,
+            &[],
+            &new_positions,
+            false,
+            true,
+            Some(del.a),
+            &[del],
+        )
         .expect("plan_queued_prefix")
         .expect("删图轮也必须可刷新（不得返回 None）");
     assert_eq!(qplan.resident_cached, 6 * page);
     assert_eq!(qplan.cached, 6 * page);
 
-    let queued_prompt = crate::ProtectPromptFact {
-        session: sid,
-        prompt_ids: &new_prompt,
-        img_spans: &[],
-        positions: &new_positions,
-        positions_gap: false,
-        deletion_first_a: Some(del.a),
-        deletion_ranges: &[del],
-    };
+    let turn = 4242;
+    bank.note_turn_queued(
+        turn,
+        sid,
+        page,
+        &new_prompt,
+        &[],
+        &new_positions,
+        false,
+        Some(del.a),
+        &[del],
+        &[],
+    );
     let protect = bank
-        .protect_admission(page, true, &[], &[], Some(queued_prompt))
+        .protect_admission(page, true, turn)
         .expect("protect_admission");
     let mut expect_hashes: Vec<ChainHash> = Vec::new();
     for b in [0usize, 1, 4, 5, 6, 7] {

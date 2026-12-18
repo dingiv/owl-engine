@@ -33,26 +33,22 @@ mod ttft_gate;
 
 use owl_iface::contract::{DeviceClient, Dtype, ModelError};
 
-use crate::engine::{
-    Engine, TokenizeReply,
-};
+use crate::engine::{Engine, TokenizeReply};
+use crate::mem::StoreHook;
 use crate::sched::{BeginPlan, SchedulerOutput, StepAction};
+use crate::utils::{decode_delta, floor_boundary, mfact, mrec, now_ms, safe_end};
 use owl_models::layers::qwen35::gdn::GdnBuffers;
 use owl_models::module::{FiPrefillCtx, KvBuffers};
 use owl_models::TensorOps;
-use owl_store::Store;
-use crate::mem::StoreHook;
-use crate::utils::{
-    decode_delta, floor_boundary, mfact, mrec, now_ms, safe_end,
-};
 
 type Result<T> = std::result::Result<T, ModelError>;
 
-pub(crate) use budget::{chain_alloc_tokens, generation_target_for, needs_consolidation, GenerationKind};
 pub use budget::{budget_clamp, _MIN_GEN_TOKENS};
+pub(crate) use budget::{
+    chain_alloc_tokens, generation_target_for, needs_consolidation, GenerationKind,
+};
 pub(crate) use error::SubmitError;
 pub(crate) use ttft_gate::{budget_ms, new_tokens};
-pub type Ingress = TurnLedger;
 pub(crate) use phases::{
     anchor_every, broadcast_vlm_from_peer, first_generation_boundary, prepare_vlm_rank,
 };
@@ -431,9 +427,6 @@ pub(crate) struct ActiveTurn {
     /// 借(`Owner::Turn(id)`),终了归还(`return_row`);跨 turn 的状态连续性由**边界快照**承担
     /// (§25.2),不再靠"会话钉一行"。idle 会话因此对设备**零占用**。
     pub(crate) gdn_slot: usize,
-    /// **容量票**(P0-4):准入后由 store `ReservationLedger` 发放;
-    /// 本 turn 的每次 `ensure_for_len` 都消费这张票,终了随 Release 归还。
-    pub(crate) grant: owl_store::ReservationId,
     /// **本 turn 最新边界快照**(P1-2):前缀命中时初值 = `restore_key`,
     /// 每次 capture 成功后更新。store 保洁/驱逐把它当显式保护面 ——
     /// 快照面没有引用计数,不能像 KV 那样靠 `refs > 1` 兜底。
@@ -606,7 +599,6 @@ pub struct TurnLedger {
     /// round-robin 游标也在这里，不再有第二份 `turns.rr`)
     pub(crate) phase: crate::sched::PhaseSched,
     /// **准入状态机**(容量/会话/退避;起 turn 前唯一放行口)
-    pub(crate) admission: crate::sched::Admission,
     /// turn 墙钟 EWMA（毫秒；`Retry-After` 估算用）
     pub(crate) turn_ms_ewma: f64,
     /// **排队时长直方图**：`<50ms / <200ms / <1s / <5s / ≥5s`
@@ -775,7 +767,6 @@ impl TurnLedger {
             admit_wait: None,
             last_prompt_len: None,
             phase: crate::sched::PhaseSched::new(),
-            admission: crate::sched::Admission::new(),
             turn_ms_ewma: 0.0,
             wait_hist: [0; 5],
             reject_stats: std::collections::BTreeMap::new(),

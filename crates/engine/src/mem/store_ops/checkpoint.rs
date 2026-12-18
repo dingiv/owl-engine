@@ -70,7 +70,8 @@ impl<D: DeviceClient> Engine<D> {
                 ..
             } = self.store.begin_read_blocks(&plan.dev)?;
             if !chains.is_empty() {
-                let t = self.device
+                let t = self
+                    .device
                     .swap_all_ranks(
                         self.store.world().max(1),
                         owl_iface::contract::SwapDir::Out,
@@ -239,7 +240,8 @@ impl<D: DeviceClient> Engine<D> {
         // KV 不够再逐**未入选**快照。快照是可重算加速面；入选会话的
         // 快照与其 KV 同生共死，绝不能在这里单边删。
         if freed < need_bytes {
-            let snap_plan = self.store
+            let snap_plan = self
+                .store
                 .snap_disk_plan_evict_sessions(usize::MAX, &[], &[])?;
             let mut snap_keys = Vec::new();
             let mut snap_paths = Vec::new();
@@ -247,7 +249,8 @@ impl<D: DeviceClient> Engine<D> {
                 if freed >= need_bytes {
                     break;
                 }
-                let sid = self.store
+                let sid = self
+                    .store
                     .snap_session(key)
                     .map(|(session, _)| session)
                     .unwrap_or(0);
@@ -305,7 +308,8 @@ impl<D: DeviceClient> Engine<D> {
         let mut parent = owl_store::ChainHash::new(0);
         let mut chain = Vec::with_capacity(full);
         for (i, block) in tokens.chunks(page).take(full).enumerate() {
-            parent = owl_store::hash_block(parent, block, tags.get(i).copied().unwrap_or(0));
+            parent =
+                owl_store::ChainHash::hash_block(parent, block, tags.get(i).copied().unwrap_or(0));
             chain.push(parent);
         }
         chain
@@ -324,9 +328,7 @@ impl<D: DeviceClient> Engine<D> {
     /// 旧 KV/快照；整条装不下时**取能配对的最长连续前缀**，连一块都
     /// 放不下才整段跳过（它的 GPU/宿主内容随进程退出）。这样盘上是可复用
     /// 的 KV+GDN 对，而不是“旧盘 KV 不动、新会话一块写不进”。
-    pub(crate) async fn flush_kv_on_shutdown(
-        &mut self,
-    ) -> Result<()> {
+    pub(crate) async fn flush_kv_on_shutdown(&mut self) -> Result<()> {
         if !self.store.disk_enabled() {
             return Ok(());
         }
@@ -356,7 +358,7 @@ impl<D: DeviceClient> Engine<D> {
             if fed == 0 {
                 continue;
             }
-            let tags = crate::vision::block_tags_pos(fed, page, &a.img_spans, &a.positions);
+            let tags = owl_store::ImgSpan::block_tags_pos(fed, page, &a.img_spans, &a.positions);
             items.push((
                 a.session_id,
                 a.prompt_ids[..fed].to_vec(),
@@ -364,7 +366,8 @@ impl<D: DeviceClient> Engine<D> {
                 u64::MAX, // 活跃 turn 最先刷
             ));
         }
-        let active_ids: std::collections::HashSet<u64> = self.ingress
+        let active_ids: std::collections::HashSet<u64> = self
+            .ingress
             .active_slice()
             .iter()
             .map(|a| a.session_id)
@@ -387,7 +390,7 @@ impl<D: DeviceClient> Engine<D> {
                         s.tokens.len()
                     };
                     let limit = limit.min(s.tokens.len());
-                    let tags = crate::vision::block_tags_pos(
+                    let tags = owl_store::ImgSpan::block_tags_pos(
                         limit,
                         page,
                         &s.img_spans,
@@ -397,7 +400,8 @@ impl<D: DeviceClient> Engine<D> {
                 }),
         );
         items.sort_by_key(|it| std::cmp::Reverse(it.3));
-        let disk_budget = self.store
+        let disk_budget = self
+            .store
             .kv_disk_budget_bytes()
             .max(self.store.snap_disk_budget_bytes())
             .max(1);
@@ -525,7 +529,8 @@ impl<D: DeviceClient> Engine<D> {
                     .iter()
                     .map(|h| owl_store::SnapKey::at_boundary(*h)),
             );
-            let used = self.store
+            let used = self
+                .store
                 .disk_used_bytes()
                 .saturating_add(self.store.snap_disk_used_bytes());
             let free = disk_budget.saturating_sub(used);
@@ -566,7 +571,8 @@ impl<D: DeviceClient> Engine<D> {
                 }
             }
             match self
-                .checkpoint_session_kv(&tokens,
+                .checkpoint_session_kv(
+                    &tokens,
                     &tags,
                     kv_bytes.max(plan.block_bytes),
                     &protect_sessions,
@@ -664,13 +670,8 @@ impl<D: DeviceClient> Engine<D> {
                 Some(Tier::Disk) => true, // 已在盘(=可当复用点)
                 Some(Tier::Host) => {
                     let bank = &mut self.store;
-                    crate::mem::spill_snap(
-                        bank,
-                        &mut self.pending_unlinks,
-                        key,
-                        protect_sessions,
-                    )
-                    .await?
+                    crate::mem::spill_snap(bank, &mut self.pending_unlinks, key, protect_sessions)
+                        .await?
                 }
                 Some(Tier::Gpu) => {
                     let Some(slot) = self.device.dev.pool.snap_slot_of(key) else {
@@ -682,13 +683,8 @@ impl<D: DeviceClient> Engine<D> {
                         pr.pool.snap_clear_slot(slot);
                     }
                     let bank = &mut self.store;
-                    crate::mem::spill_snap(
-                        bank,
-                        &mut self.pending_unlinks,
-                        key,
-                        protect_sessions,
-                    )
-                    .await?
+                    crate::mem::spill_snap(bank, &mut self.pending_unlinks, key, protect_sessions)
+                        .await?
                 }
                 None => continue, // 已被取代/逐出
             };

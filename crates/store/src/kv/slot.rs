@@ -13,7 +13,7 @@
 
 use std::collections::VecDeque;
 
-use crate::error::{StoreError, StoreResult};
+use crate::utils::error::{StoreError, StoreResult};
 
 /// 物理槽池(设备块号的分配与引用账)。
 #[derive(Debug)]

@@ -57,13 +57,13 @@ const WORDS: u32 = 4;
 
 /// 装配一个最小档(8 槽池 + 开宿主层 ⇒ 准入判决才看得到池墙)
 async fn boot() -> owl_engine::Engine<owl_engine::DeviceHandle<CpuFace>> {
-    boot_rows(12, owl_store::QueuePolicy::Reject).await
+    boot_rows(12, owl_shared::config::AdmissionOnFullCfg::Reject).await
 }
 
 /// `rows` = GDN 行池大小(= 并发 turn 天花板,`gdn_slots`)
 async fn boot_rows(
     rows: usize,
-    on_full: owl_store::QueuePolicy,
+    on_full: owl_shared::config::AdmissionOnFullCfg,
 ) -> owl_engine::Engine<owl_engine::DeviceHandle<CpuFace>> {
     let cfg = EngineConfig {
         device_ordinal: 0,
@@ -454,7 +454,7 @@ async fn idle_sessions_do_not_hold_gdn_rows() {
     if skip() {
         return;
     }
-    let mut running = boot_rows(2, owl_store::QueuePolicy::Reject).await;
+    let mut running = boot_rows(2, owl_shared::config::AdmissionOnFullCfg::Reject).await;
     let rows_total = running
         .store_report()
         .expect("报告")

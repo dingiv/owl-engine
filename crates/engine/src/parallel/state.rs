@@ -9,7 +9,7 @@
 //! # 结构
 //!
 //! `Engine` 按状态域拆为四个部分：
-//! - [`Ingress`]：`TurnLedger`（排队 / 活跃 / 准入 / 事件队列）；
+//! - [`TurnLedger`]：排队 / 活跃 / 准入 / 事件队列；
 //! - `store` / `draft` / `pending_*` / `bt_owner`：存储与草稿运行态；
 //! - [`DeviceSet`]：`RankDev` × 1/2 + VLM merged 缓存（logits / 图族 / 相位 /
 //!   swap / D2H 读面）；
@@ -34,7 +34,7 @@ use crate::engine::telemetry::Telemetry;
 use crate::mem::PendingUnlinks;
 use crate::mem::PendingOut;
 use owl_store::Store;
-use crate::sched::turn::Ingress;
+use crate::sched::turn::TurnLedger;
 
 // Store 钩子的请求/回执类型在 `store_hook.rs`；唯一执行臂是
 // [`Engine::store_hook`]。旧 `Node` 四变体已于 2026-10-25 Phase 1
@@ -183,7 +183,7 @@ pub struct TokenizeReply {
 /// # 结构(2026-10-14 拆万能袋 → 2026-10-21 收户)
 ///
 /// 本体只留**跨域编排**要抓的把手；状态入四个有状态子户
-/// [`Ingress`] / `store`+`draft` 字段 / [`DeviceSet`] / [`Telemetry`]。
+/// [`TurnLedger`] / `store`+`draft` 字段 / [`DeviceSet`] / [`Telemetry`]。
 ///
 /// 纪律：子户字段 `pub(crate)` 只供 `engine` crate 内执行面借用；crate 外
 /// 四个子户字段公开；单域方法直接调子户，跨域方法才留 `Engine`。
@@ -196,7 +196,7 @@ pub struct Engine<D: DeviceClient> {
     /// boot 期事实(只读;写入只在构造期)
     pub(crate) boot: BootCtx,
     /// 请求入口域（排队 / 活跃 / 准入 / 事件队列）。
-    pub ingress: Ingress,
+    pub ingress: TurnLedger,
     /// 会话/块/快照账房（原 `memory.bank`；直接作为 Engine 字段）。
     pub store: Store,
     /// 草稿 ring 沿用标签账。

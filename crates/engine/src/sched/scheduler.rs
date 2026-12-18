@@ -573,7 +573,7 @@ fn plan_fresh(store: &mut Store, turn: &crate::sched::turn::Turn) -> Result<Fres
 /// `admission_max_wait_ms`，每拍重试但永不出队。计时从第一次留队起算，
 /// 超时响亮拒（`queue_timeout`），由服务面翻 429。
 fn queue_admission(
-    ingress: &mut crate::sched::turn::Ingress,
+    ingress: &mut crate::sched::turn::TurnLedger,
     boot: &crate::engine::BootCtx,
     turn: u64,
     reason: String,
@@ -610,9 +610,7 @@ impl<D: DeviceClient> Engine<D> {
     ) -> Result<bool> {
         if self.device.dev.pool.snap_slot_of(old).is_none() {
             return Err(ModelError::EngineInvariant {
-                what: format!(
-                    "snap rekey: 设备池槽上没有旧键 {old:?} → {new:?}（账/槽不平）"
-                ),
+                what: format!("snap rekey: 设备池槽上没有旧键 {old:?} → {new:?}（账/槽不平）"),
             });
         }
         if let Some(p) = self.device.peer.as_ref() {
@@ -676,18 +674,18 @@ impl<D: DeviceClient> Engine<D> {
     /// **合批行派生**(B5.1;host 侧,零 await):刷新块链(可能跨页增长)并
     /// 算出本步物理槽。与单行 `Decode` 分支的派生逐式同源(pos+1 行)。
     fn decode_row_of(&mut self, idx: usize) -> Result<RowSpec> {
-        let (turn, sid, gdn_slot, pos, token, grant) = {
+        let (turn, sid, gdn_slot, pos, token) = {
             let a = &self.ingress.active_slice()[idx];
             let token = *a.out.last().ok_or_else(|| ModelError::EngineInvariant {
                 what: "合批 decode:行 out 为空(相位判定漂移)".into(),
             })?;
-            (a.id, a.session_id, a.gdn_slot, a.fed, token, a.grant)
+            (a.id, a.session_id, a.gdn_slot, a.fed, token)
         };
         let grew = {
             let before = self.store.session(sid)?.block_table.len();
             // H2 已由 pump 的 Acquire(Grow) 预留；这里只纯分配
             // (`generation_target` 覆盖 verify+propose)。
-            self.store.ensure_for_len(sid, grant, pos + 1)? != before
+            self.store.ensure_for_len(sid, turn, pos + 1)? != before
         };
         let page = self.device.page();
         let kv_slot = {
@@ -709,17 +707,17 @@ impl<D: DeviceClient> Engine<D> {
 
     /// **合批 spec 行派生**：刷新块链到本 verify 块尾，返回 grew。
     fn spec_row_of(&mut self, idx: usize, depth: usize) -> Result<SpecRow> {
-        let (turn, sid, gdn_slot, pos, token, grant) = {
+        let (turn, sid, gdn_slot, pos, token) = {
             let a = &self.ingress.active_slice()[idx];
             let token = *a.out.last().ok_or_else(|| ModelError::EngineInvariant {
                 what: "合批 spec:行 out 为空(相位判定漂移)".into(),
             })?;
-            (a.id, a.session_id, a.gdn_slot, a.fed, token, a.grant)
+            (a.id, a.session_id, a.gdn_slot, a.fed, token)
         };
         let need = pos + depth + 1;
         let grew = {
             let before = self.store.session(sid)?.block_table.len();
-            self.store.ensure_for_len(sid, grant, need)? != before
+            self.store.ensure_for_len(sid, turn, need)? != before
         };
         Ok(SpecRow {
             turn,
@@ -749,7 +747,7 @@ impl<D: DeviceClient> Engine<D> {
             phase: crate::sched::PhaseSz::Gen,
             spec: false,
         });
-        let cap = self.ingress.admission_capacity(&l, &s, &rep);
+        let cap = crate::sched::capacity(&l, &s, &[], &rep);
         Ok((s, cap))
     }
 
@@ -766,38 +764,35 @@ impl<D: DeviceClient> Engine<D> {
     /// `cached_start` 仍由 `plan_prefix_reuse` 在起跑时落账。
     fn refresh_queued_cached_hit(&mut self, ci: usize) -> Result<()> {
         let page = self.device.page1();
-        let facts = {
+        // 命中估值唯一产地 = store（删图轮返回 None = 不在此刷新）。
+        let plan = {
             let t = self
                 .ingress
                 .queued_at(ci)
                 .ok_or_else(|| ModelError::EngineInvariant {
                     what: format!("刷新命中:队列下标 {ci} 越界"),
                 })?;
-            owl_store::RequestPrefixFacts {
+            let has_deletion = t.deletion.is_some();
+            let deletion_first_a = t.deletion.as_ref().and_then(|p| p.first()).map(|f| f.a);
+            let deletion_ranges = t
+                .deletion
+                .as_ref()
+                .map(|p| p.ranges.as_slice())
+                .unwrap_or(&[]);
+            self.store.plan_queued_prefix(
                 page,
-                prefix_cache: self.boot.cfg.knobs.prefix_cache,
-                session: Some(t.session_id),
-                prompt_ids: &t.prompt_ids,
-                img_spans: &t.img_spans,
-                positions: &t.positions,
-                positions_gap: t.positions_gap,
-                deletion: t
-                    .deletion
-                    .as_ref()
-                    .map(|plan| owl_store::RequestDeletionFact {
-                        first_a: plan.first().map(|f| f.a),
-                        total_tokens: plan.ranges.iter().map(|r| r.b.saturating_sub(r.a)).sum(),
-                    }),
-                deletion_ranges: t
-                    .deletion
-                    .as_ref()
-                    .map(|plan| plan.ranges.as_slice())
-                    .unwrap_or(&[]),
-                session_busy: false,
-            }
+                self.boot.cfg.knobs.prefix_cache,
+                Some(t.session_id),
+                &t.prompt_ids,
+                &t.img_spans,
+                &t.positions,
+                t.positions_gap,
+                has_deletion,
+                deletion_first_a,
+                deletion_ranges,
+            )?
         };
-        // 命中估值唯一产地 = store（删图轮返回 None = 不在此刷新）。
-        let Some(plan) = self.store.plan_queued_prefix(&facts)? else {
+        let Some(plan) = plan else {
             return Ok(());
         };
         if let Some(t) = self.ingress.queued_mut(ci) {
@@ -820,9 +815,7 @@ impl<D: DeviceClient> Engine<D> {
     pub(crate) async fn start_one(
         &mut self,
         turn: crate::sched::turn::Turn,
-        grant: owl_store::Grant,
     ) -> Result<BeginPlan> {
-        let grant_id = grant.id;
         // **准入登记**(S3b §23.2):turn 从此占用一块保留额(实占随
         // `sync_pool_account` 在段边界更新;天花板门 count 靠它)。
         self.store.register_active_turn(turn.id, 0, 0)?;
@@ -842,15 +835,11 @@ impl<D: DeviceClient> Engine<D> {
         // **P0-4 x P1-5**：行也进同一本 ReservationLedger（turn 生命周期）。
         // 失败回滚：行已借出 ⇒ 必须显式还，否则 `row_owners` 残留、反复失败
         // 会耗尽行池（F-17）。
-        let row_grant = match self.store.reserve_row(turn.id) {
-            Ok(g) => g,
-            Err(e) => {
-                self.rollback_failed_start(turn.id, Some(gdn_row), turn.session_id);
-                return Err(e.into());
-            }
-        };
-        debug_assert_eq!(row_grant.kind, owl_store::ReservationKind::Row);
-        self.start_one_committed(turn, grant_id, gdn_row).await
+        if let Err(e) = self.store.reserve_row(turn.id) {
+            self.rollback_failed_start(turn.id, Some(gdn_row), turn.session_id);
+            return Err(e.into());
+        }
+        self.start_one_committed(turn, gdn_row).await
     }
 
     /// **已提交准入后的启动**（plan/commit 路径）：
@@ -862,14 +851,12 @@ impl<D: DeviceClient> Engine<D> {
         applied: owl_store::AdmissionApplied,
     ) -> Result<BeginPlan> {
         self.ingress.clear_admit_wait();
-        self.start_one_committed(turn, applied.grant.id, applied.gdn_row)
-            .await
+        self.start_one_committed(turn, applied.gdn_row).await
     }
 
     async fn start_one_committed(
         &mut self,
         turn: crate::sched::turn::Turn,
-        grant_id: owl_store::ReservationId,
         gdn_row: usize,
     ) -> Result<BeginPlan> {
         // E2c 复用形态:**PrefixHit(内容寻址,块链复用 + 快照恢复)/ Fresh(全量)**
@@ -936,8 +923,7 @@ impl<D: DeviceClient> Engine<D> {
                 .max()
                 .unwrap_or(-1);
             // 重置会话位置账 ⇒ 之后 `prompt_positions` 走 compact 分支
-            self.store
-                .reset_session_for_rebuild(turn.session_id)?;
+            self.store.reset_session_for_rebuild(turn.session_id)?;
             let (pos, gap) = self.prompt_positions(
                 Some(turn.session_id),
                 &turn.prompt_ids,
@@ -1036,9 +1022,7 @@ impl<D: DeviceClient> Engine<D> {
         if self.fault_drop_restore_after_plan {
             self.fault_drop_restore_after_plan = false;
             if let Some(key) = restore_key {
-                if let Err(e) = self
-                    .drop_snap_asset_for_admit(key, false)
-                {
+                if let Err(e) = self.drop_snap_asset_for_admit(key, false) {
                     owl_shared::log_warn!("test", "故障注入:删 restore key 失败: {e}");
                 }
             }
@@ -1048,12 +1032,11 @@ impl<D: DeviceClient> Engine<D> {
         // 旧路径会在 begin 撞 `身份未登记:快照` / `回灌前置:块不在宿主层`
         // 并把整个 turn 弃置。这里在启动前做一次资产自检；缺失就退回
         // fresh（prompt 不变，从头冷灌），保证请求成功。
-        let cache_asset_missing = restore_key
-            .is_some_and(|k| self.store.snap_locate(k).is_none())
+        let cache_asset_missing = restore_key.is_some_and(|k| self.store.snap_locate(k).is_none())
             || (!self.store.state_free() && cached_len > 0 && restore_key.is_none())
-            || pending_loads.iter().any(|(_, h)| {
-                !self.store.kv_host_contains(*h) && !self.store.kv_disk_contains(*h)
-            });
+            || pending_loads
+                .iter()
+                .any(|(_, h)| !self.store.kv_host_contains(*h) && !self.store.kv_disk_contains(*h));
         let (cached_len, restore_key, pending_loads, image_exec, lazy_view) = if cache_asset_missing
         {
             owl_shared::log_warn!(
@@ -1104,7 +1087,6 @@ impl<D: DeviceClient> Engine<D> {
             .ensure_start_chain(
                 turn.id,
                 turn.session_id,
-                grant_id,
                 start_target,
                 restore_key,
                 &pending_loads,
@@ -1195,12 +1177,7 @@ impl<D: DeviceClient> Engine<D> {
         // **GDN 行唯一性硬门**：草稿 ring / spec 快照 / 目标 GDN 都按此号分区。
         // 两个活跃 turn 拿同一行 = 静默互相覆盖（并发实测候选：同 prompt 两路
         // greedy 输出首 token 后即分叉）。store 的借还账若漂移，这里响亮拒。
-        if let Some(other) = self
-            .ingress
-            .active
-            .iter()
-            .find(|a| a.gdn_slot == gdn_row)
-        {
+        if let Some(other) = self.ingress.active.iter().find(|a| a.gdn_slot == gdn_row) {
             return Err(ModelError::EngineInvariant {
                 what: format!(
                     "GDN 行 {} 重复借出：turn {} 与在跑 turn {} 冲突",
@@ -1226,23 +1203,24 @@ impl<D: DeviceClient> Engine<D> {
                     }
                 }
             }
-            crate::spec::plan(
-                &turn.prompt_ids,
-                &turn.img_spans,
-                &turn.img_pads,
-                &special,
-            )?
+            crate::spec::plan(&turn.prompt_ids, &turn.img_spans, &turn.img_pads, &special)?
         };
         // A3：restore key 是本 turn 的硬依赖，push 前先 pin；
         // capture 更新 last_snap 时走 replace_turn_snap。
         if let Some(key) = restore_key {
             self.pin_snap_for_turn(turn.id, key)?;
         }
+        self.store.note_turn_active(
+            turn.id,
+            turn.session_id,
+            &turn.msg_snap_keys,
+            restore_key,
+            restore_key,
+        );
         self.ingress.push_active(crate::sched::turn::ActiveTurn {
             id: turn.id,
             session_id: turn.session_id,
             gdn_slot: gdn_row,
-            grant: grant_id,
             // 回滚键 = 当前 turn 的第一个已知边界;capture 后会被更新。
             last_snap: restore_key,
             last_snap_at: restore_key.map(|_| cached_len),
@@ -1299,7 +1277,6 @@ impl<D: DeviceClient> Engine<D> {
         &mut self,
         turn: u64,
         session_id: u64,
-        grant: owl_store::ReservationId,
         target: usize,
         restore_key: Option<owl_store::SnapKey>,
         pending_loads: &[(usize, owl_store::ChainHash)],
@@ -1342,11 +1319,7 @@ impl<D: DeviceClient> Engine<D> {
             let protect_snaps: Vec<owl_store::SnapKey> = restore_key.into_iter().collect();
             let pending_chains: Vec<owl_store::ChainHash> =
                 pending_loads.iter().map(|(_, h)| *h).collect();
-            let protect = self.ingress.busy_protect(
-                &mut self.store,
-                &pending_chains,
-                &protect_snaps,
-            )?;
+            let protect = self.store.protect_busy(&pending_chains, &protect_snaps)?;
             let applied = self
                 .store_hook(crate::mem::StoreHook::capacity_scoped_no_reconcile(
                     owl_store::Need::kv(free_need, owl_store::NeedWhy::Grow),
@@ -1369,7 +1342,7 @@ impl<D: DeviceClient> Engine<D> {
                 "turn {turn} 起点容量不足：需 {free_need} 空闲槽（新增长 {delta} + 待回灌 {restore_need}），                 腾位后仅 {free_after}（并发在飞占满；请缩小上下文或等候前序 turn）"
             )));
         }
-        if let Err(first) = self.store.ensure_for_len(session_id, grant, target) {
+        if let Err(first) = self.store.ensure_for_len(session_id, turn, target) {
             // **分配前最后一拍再腾一次**（2026-12-03）：`Grow` 钩子用的是
             // step_need 的估算，可能在当时 free 尚够；真正 `ensure_for_len`
             // 落地时池已被同拍并发 turn 吃掉，或 table 口径变了。这里用
@@ -1382,17 +1355,13 @@ impl<D: DeviceClient> Engine<D> {
             let protect_snaps: Vec<owl_store::SnapKey> = restore_key.into_iter().collect();
             let pending_chains: Vec<owl_store::ChainHash> =
                 pending_loads.iter().map(|(_, h)| *h).collect();
-            let protect = self.ingress.busy_protect(
-                &mut self.store,
-                &pending_chains,
-                &protect_snaps,
-            )?;
+            let protect = self.store.protect_busy(&pending_chains, &protect_snaps)?;
             self.store_hook(crate::mem::StoreHook::capacity_scoped_no_reconcile(
                 owl_store::Need::kv(free_need, owl_store::NeedWhy::Grow),
                 protect,
             ))
             .await?;
-            match self.store.ensure_for_len(session_id, grant, target) {
+            match self.store.ensure_for_len(session_id, turn, target) {
                 Ok(_) => {}
                 Err(second) => {
                     // **池够就必须服务**（2026-12-04 用户裁决）：
@@ -1418,23 +1387,20 @@ impl<D: DeviceClient> Engine<D> {
                             "store",
                             "turn {turn} 起点分配二次失败且本轮零复用 ⇒ 释放会话 {session_id:#x} \
                              旧链（{} 块）再强制腾位",
-                            self.store.session(session_id)
+                            self.store
+                                .session(session_id)
                                 .map(|s| s.block_hashes.len())
                                 .unwrap_or(0)
                         );
                         self.store.reset_session_for_rebuild(session_id)?;
                     }
-                    let (_n, freed) = self
-                        .evict_cold_sessions(need_blocks,
-                            session_id,
-                        )
-                        .await;
+                    let (_n, freed) = self.evict_cold_sessions(need_blocks, session_id).await;
                     self.sync_pool_account()?;
                     owl_shared::log_warn!(
                         "store",
                         "turn {turn} 起点分配二次失败 ⇒ 强制腾位后重试（释放 {freed} 槽；原错: {second}）"
                     );
-                    self.store.ensure_for_len(session_id, grant, target)?;
+                    self.store.ensure_for_len(session_id, turn, target)?;
                 }
             }
         }
@@ -1489,9 +1455,7 @@ impl<D: DeviceClient> Engine<D> {
         }
         if let Err(first) = self.store.ensure_mtp_for_len(session_id, cover) {
             // 一次强制腾位：关 idle 会话会还它们的草稿链（临时会话更是 turn 末即还）。
-            let (_n, freed) = self
-                .evict_cold_sessions(need_pages, session_id)
-                .await;
+            let (_n, freed) = self.evict_cold_sessions(need_pages, session_id).await;
             self.sync_pool_account()?;
             owl_shared::log_warn!(
                 "store",
@@ -1572,8 +1536,7 @@ impl<D: DeviceClient> Engine<D> {
             return Ok(None);
         }
         let hashes = &s.block_hashes[..old_blocks];
-        let Some(slots) = full_chain_slots(session, hashes, |h| self.store.carrier_of(h))?
-        else {
+        let Some(slots) = full_chain_slots(session, hashes, |h| self.store.carrier_of(h))? else {
             return Ok(None);
         };
         Ok(Some(owl_store::ChainHit {
@@ -1583,7 +1546,10 @@ impl<D: DeviceClient> Engine<D> {
         }))
     }
 
-    fn plan_image_leave_gap(&mut self, turn: &crate::sched::turn::Turn) -> Result<Option<ImageLeaveGap>> {
+    fn plan_image_leave_gap(
+        &mut self,
+        turn: &crate::sched::turn::Turn,
+    ) -> Result<Option<ImageLeaveGap>> {
         owl_shared::log_info!(
             "img-evict",
             "leave-gap 计划入口:session={:#x} turn={} deletion={}",
@@ -1681,7 +1647,7 @@ impl<D: DeviceClient> Engine<D> {
                 // 指纹 = 会话旧账(删点之前那些图仍在链里)—— 必须与当年登记时
                 // **同一批**指纹,否则删点前的前缀也匹配不上(图像块身份含内容)。
                 let old_tags = match self.store.session_opt(turn.session_id) {
-                    Some(sess) => crate::vision::block_tags_pos(
+                    Some(sess) => owl_store::ImgSpan::block_tags_pos(
                         sess.tokens.len(),
                         page,
                         &sess.img_spans,
@@ -1752,7 +1718,7 @@ impl<D: DeviceClient> Engine<D> {
             );
             return Ok(None);
         };
-        let new_tags = crate::vision::block_tags_pos(
+        let new_tags = owl_store::ImgSpan::block_tags_pos(
             turn.prompt_ids.len(),
             page,
             &turn.img_spans,
@@ -1821,17 +1787,13 @@ impl<D: DeviceClient> Engine<D> {
                 let pending_disk = disk_ops
                     .iter()
                     .any(|o| matches!(o, SnapDiskOp::Rekey { old, new } if *old == k_old && *new == k_new));
-                let pending_rekey = snap_rekeys
-                    .iter()
-                    .any(|r| r.old == k_old && r.new == k_new);
-                boundary_new = if self.store.snap_locate(k_new).is_some()
-                    || pending_disk
-                    || pending_rekey
-                {
-                    Some(k_new)
-                } else {
-                    None
-                };
+                let pending_rekey = snap_rekeys.iter().any(|r| r.old == k_old && r.new == k_new);
+                boundary_new =
+                    if self.store.snap_locate(k_new).is_some() || pending_disk || pending_rekey {
+                        Some(k_new)
+                    } else {
+                        None
+                    };
             }
         }
         // 前缀/后缀槽位:设备页直接持引用;宿主占位页记回灌清单(段边界
@@ -2027,7 +1989,7 @@ impl<D: DeviceClient> Engine<D> {
             Some(h) => (h, true),
             None => {
                 let old_tags =
-                    crate::vision::block_tags_pos(old.len(), page, &old_spans, &old_pos);
+                    owl_store::ImgSpan::block_tags_pos(old.len(), page, &old_spans, &old_pos);
                 let (h, _) = self.store.lookup_prefix_tagged(&old, &old_tags)?;
                 (h, false)
             }
@@ -2119,7 +2081,7 @@ impl<D: DeviceClient> Engine<D> {
             tail_usable,
             plan.ranges.iter().map(|r| (r.a, r.b)).collect::<Vec<_>>()
         );
-        let Some(layout) = crate::vision::layout_multi_delete(
+        let Some(layout) = owl_store::GapPageLayout::multi_delete(
             old_blocks,
             page,
             &plan.ranges,
@@ -2156,7 +2118,7 @@ impl<D: DeviceClient> Engine<D> {
             layout.restore,
             &layout.survivors[..layout.survivors.len().min(8)]
         );
-        let new_tags = crate::vision::block_tags_pos(
+        let new_tags = owl_store::ImgSpan::block_tags_pos(
             turn.prompt_ids.len(),
             page,
             &turn.img_spans,
@@ -2288,7 +2250,9 @@ impl<D: DeviceClient> Engine<D> {
         // 恢复点通常不在新链的最后一个幸存块上：把它重挂到新边界。
         let restore_present = self.store.snap_locate(restore_key).is_some()
             || snap_rekeys.iter().any(|r| r.new == restore_key)
-            || snap_disk.iter().any(|o| matches!(o, SnapDiskOp::Rekey { new, .. } if *new == restore_key));
+            || snap_disk
+                .iter()
+                .any(|o| matches!(o, SnapDiskOp::Rekey { new, .. } if *new == restore_key));
         if !restore_present {
             // `layout` 已保证恢复点存在；走到这里还没有 = 账/计划分叉。
             let old_key = restore_old_key.ok_or_else(|| ModelError::EngineInvariant {
@@ -2418,11 +2382,8 @@ impl<D: DeviceClient> Engine<D> {
                 s.tail_at.zip(s.tail_snap),
             )
         };
-        let mut candidates = crate::mem::message_snap_points(
-            &turn.prompt_ids,
-            &self.boot.msg_open_ids,
-            page,
-        );
+        let mut candidates =
+            crate::mem::message_snap_points(&turn.prompt_ids, &self.boot.msg_open_ids, page);
         let prompt_end = turn.prompt_ids.len() / page * page;
         if prompt_end > 0 {
             candidates.push(prompt_end);
@@ -2467,8 +2428,7 @@ impl<D: DeviceClient> Engine<D> {
             };
             let new_at = new_page * page;
             let new_key = owl_store::SnapKey::at_boundary(*h);
-            if self.store.snap_durability(new_key) != Some(owl_store::SnapDurability::Durable)
-            {
+            if self.store.snap_durability(new_key) != Some(owl_store::SnapDurability::Durable) {
                 continue;
             }
             candidates.push(new_at);
@@ -2553,11 +2513,10 @@ impl<D: DeviceClient> Engine<D> {
         for i in 0..keys.len() {
             let Some(k) = keys[i] else { continue };
             let probe_key = pending_old_by_new.get(&k).copied().unwrap_or(k);
-            if !self.store.reclassify_snap_for_session(
-                turn.session_id,
-                probe_key,
-                layout.roles[i],
-            ) {
+            if !self
+                .store
+                .reclassify_snap_for_session(turn.session_id, probe_key, layout.roles[i])
+            {
                 keys[i] = None;
             }
         }
@@ -2907,13 +2866,7 @@ impl<D: DeviceClient> Engine<D> {
         // 只有 target 本身超过池容量（测试小池/超卖）才需要裁。
         let prompt_pages = turn.prompt_ids.len().div_ceil(page);
         let m =
-            if crate::sched::prefix_hit_needs_cap(
-                lazy_stage,
-                m_raw,
-                max_hit,
-                prompt_pages,
-                cap,
-            ) {
+            if crate::sched::prefix_hit_needs_cap(lazy_stage, m_raw, max_hit, prompt_pages, cap) {
                 // 裁完还要**向下对齐到有快照的边界** —— `cached_len` 与 GDN 态
                 // 必须成对:`restore_snap` 拿不到快照会响亮失败,而不是静默错值。
                 // (锚点节奏 = 每 `SNAP_EVERY` 个 chunk + 末边界 + msg 边界。)
@@ -3061,34 +3014,6 @@ impl<D: DeviceClient> Engine<D> {
         Ok((m * page, restore_key, pending_loads, lazy))
     }
 
-    /// **请求准入钩子调用**：engine 只收集 turn/请求事实，store 一次算完
-    /// 保护面 + 准入 dry-run（不再由 engine 组装保护名单或直接调 core）。
-    fn plan_admission_decision(
-        &mut self,
-        turn: u64,
-        floor: owl_store::TurnFloor,
-        ctx_tokens: usize,
-        reserved_slots: usize,
-        alloc_slots: usize,
-        facts: owl_store::AdmissionRecoveryFacts,
-    ) -> Result<owl_store::AdmissionStep> {
-        let (active, queued) = self.ingress.protect_turn_facts_for_store();
-        let queued_prompt = self.ingress.queued_prompt_fact(turn);
-        let req = owl_store::AdmissionRequest {
-            turn,
-            floor,
-            ctx_tokens,
-            reserved_slots,
-            alloc_slots,
-            page: self.device.page1(),
-            prefix_cache: self.boot.cfg.knobs.prefix_cache,
-            active: &active,
-            queued: &queued,
-            queued_prompt,
-        };
-        self.store.plan_admission_step(req, facts)
-    }
-
     /// **准入 plan 的生产路径**：plan →（EvictThen 时执行搬迁）→ 重新 plan
     /// → commit。返回 Committed/Queue/Reject，调度器只负责队列终局。
     ///
@@ -3145,17 +3070,24 @@ impl<D: DeviceClient> Engine<D> {
             .queued_turn(turn)
             .map(|t| t.session_id)
             .unwrap_or(0);
-        let mut facts = owl_store::AdmissionRecoveryFacts::default();
+        let mut evict_done = false;
+        let mut cold_done = false;
+        let mut rebuild_done = false;
         let mut plan;
         loop {
-            facts.active_empty = self.ingress.active_is_empty();
-            let step = self.plan_admission_decision(
+            let active_empty = self.ingress.active_is_empty();
+            let step = self.store.plan_admission_decision(
                 turn,
                 floor,
                 ctx_tokens,
                 reserved_slots,
                 alloc_slots,
-                facts,
+                evict_done,
+                cold_done,
+                rebuild_done,
+                active_empty,
+                self.device.page1(),
+                self.boot.cfg.knobs.prefix_cache,
             )?;
             let protect = step.protect;
             plan = step.plan;
@@ -3163,13 +3095,13 @@ impl<D: DeviceClient> Engine<D> {
                 "kv-move",
                 "admit-plan turn={turn} cached={cached} ctx={ctx_tokens} reserved={reserved_slots} alloc={alloc_slots} verdict={:?} protect_chains={} protect_snaps={}",
                 plan.verdict,
-                protect.chains.len(),
-                protect.snaps.len()
+                protect.chains().len(),
+                protect.snaps().len()
             );
             match step.stage {
                 owl_store::AdmissionRecoveryStage::Done => break,
                 owl_store::AdmissionRecoveryStage::EvictThen(need) => {
-                    facts.evict_done = true;
+                    evict_done = true;
                     let applied = self
                         .store_hook(crate::mem::StoreHook::capacity_scoped(
                             need,
@@ -3195,9 +3127,10 @@ impl<D: DeviceClient> Engine<D> {
                     self.sync_pool_account()?;
                 }
                 owl_store::AdmissionRecoveryStage::ColdReclaim => {
-                    facts.cold_done = true;
+                    cold_done = true;
                     let _ = self
-                        .evict_cold_sessions_for_admission(floor,
+                        .evict_cold_sessions_for_admission(
+                            floor,
                             ctx_tokens,
                             reserved_slots,
                             protect_session,
@@ -3205,15 +3138,14 @@ impl<D: DeviceClient> Engine<D> {
                         .await?;
                 }
                 owl_store::AdmissionRecoveryStage::ForceRebuild => {
-                    facts.rebuild_done = true;
+                    rebuild_done = true;
                     let sid = protect_session;
                     if sid != 0 {
                         owl_shared::log_warn!(
                             "admit",
                             "turn {turn} 单请求准入不足 ⇒ 强制过期当前会话 {sid:#x} 后重 plan（不拒）"
                         );
-                        self.force_rebuild_session(sid)
-                            .await?;
+                        self.force_rebuild_session(sid).await?;
                         self.sync_pool_account()?;
                         if let Some(ci) = (0..self.ingress.queue_len())
                             .find(|&i| self.ingress.queued_at(i).is_some_and(|t| t.id == turn))
@@ -3362,8 +3294,15 @@ impl<D: DeviceClient> Engine<D> {
                     running.len(),
                     s.in_flight_turns
                 );
-                match self.ingress.decide_slots(&l, &s, &head_facts, now_ms) {
-                    crate::sched::Verdict::Admit => {
+                let gate_slots = l.max_batch.min(l.gdn_slots).max(1);
+                match self.store.admission_gate_check(
+                    head_facts.session,
+                    head_facts.turn,
+                    s.in_flight_turns,
+                    gate_slots,
+                    now_ms,
+                ) {
+                    owl_store::AdmissionGateVerdict::Admit => {
                         owl_shared::metrics::with_metrics_store(|m| {
                             m.counter_add("admit.decision.admit", 1, file!(), line!())
                         });
@@ -3377,12 +3316,11 @@ impl<D: DeviceClient> Engine<D> {
                             .chain_alloc_slots(head_facts.prompt_tokens, head_facts.max_new)
                             .max(1);
                         let (floor, ctx_tokens) = {
-                            let t =
-                                cand.and_then(|ci| self.ingress.queued_at(ci)).ok_or_else(|| {
-                                    ModelError::EngineInvariant {
-                                        what: "准入: 候选 turn 在 plan 前消失".into(),
-                                    }
-                                })?;
+                            let t = cand.and_then(|ci| self.ingress.queued_at(ci)).ok_or_else(
+                                || ModelError::EngineInvariant {
+                                    what: "准入: 候选 turn 在 plan 前消失".into(),
+                                },
+                            )?;
                             let floor = t
                                 .opts
                                 .dense_floor
@@ -3446,14 +3384,8 @@ impl<D: DeviceClient> Engine<D> {
                                 owl_shared::metrics::with_metrics_store(|m| {
                                     m.counter_add("admit.plan.reject", 1, file!(), line!())
                                 });
-                                self.ingress.note_rejected(
-                                    head_facts.session,
-                                    now_ms,
-                                    crate::sched::Reason::NoMemory {
-                                        need_pages: reserved_slots,
-                                        free_pages: s.usable_pages(l.reserve_pages),
-                                    },
-                                );
+                                self.store
+                                    .note_admission_rejected(head_facts.session, now_ms);
                                 self.ingress.note_reject(head_facts.session, code);
                                 let eta =
                                     self.ingress.eta_ms(l.max_batch, self.ingress.queue_len());
@@ -3463,53 +3395,10 @@ impl<D: DeviceClient> Engine<D> {
                             }
                         }
                     }
-                    crate::sched::Verdict::Hold => {
+                    owl_store::AdmissionGateVerdict::Hold => {
                         start_ok = false;
                         owl_shared::metrics::with_metrics_store(|m| {
                             m.counter_add("admit.decision.hold", 1, file!(), line!())
-                        });
-                    }
-                    crate::sched::Verdict::Reject { reason, .. } => {
-                        owl_shared::metrics::with_metrics_store(|m| {
-                            m.counter_add(
-                                &format!("admit.decision.reject.{}", reason.code()),
-                                1,
-                                file!(),
-                                line!(),
-                            )
-                        });
-                        start_ok = false;
-                        let t = match cand {
-                            Some(ci) if ci < self.ingress.queue_len() => {
-                                self.ingress.take_queued(ci)
-                            }
-                            _ => None,
-                        }
-                        .ok_or_else(|| ModelError::EngineInvariant {
-                            what: "admission: 刚判过的候选消失".into(),
-                        })?;
-                        // **F-18**: 排队终局统一收口（准入账/等待槽）。
-                        self.drop_queued_turn(&t);
-                        self.ingress
-                            .note_rejected(head_facts.session, now_ms, reason);
-                        self.ingress
-                            .note_reject(head_facts.session, reason.code());
-                        // 按**真实队列 + EWMA** 估退避（P3-c）
-                        let eta = self
-                            .ingress
-                            .eta_ms(l.max_batch, self.ingress.queue_len());
-                        owl_shared::log_warn!(
-                            "admit",
-                            "准入拒绝 turn {}（会话 {:#x}）：{}",
-                            t.id,
-                            head_facts.session,
-                            reason.code()
-                        );
-                        self.ingress.push_event(crate::sched::turn::TurnEvent::Failed {
-                            turn: t.id,
-                            err: crate::sched::turn::TurnError::rejected(
-                                crate::sched::turn::AdmissionReject::new(reason.code(), Some(eta), ""),
-                            ),
                         });
                     }
                 }
@@ -3524,6 +3413,7 @@ impl<D: DeviceClient> Engine<D> {
                 if let Some(turn) = picked {
                     let facts = facts_of_queued(&turn);
                     let turn_id = turn.id;
+                    self.store.note_turn_dequeued(turn_id);
                     let applied =
                         planned_start
                             .take()
@@ -3534,7 +3424,8 @@ impl<D: DeviceClient> Engine<D> {
                     match start_result {
                         Ok(b) => {
                             begin = Some(b);
-                            self.ingress.note_started(&facts);
+                            self.store
+                                .note_admission_started(facts.turn, facts.session);
                         }
                         Err(e) => {
                             // **turn 级失败，不是引擎级失败**（2026-11-08 真机 P0）。
@@ -3572,19 +3463,20 @@ impl<D: DeviceClient> Engine<D> {
                                     ),
                                 }
                             }
-                            self.ingress.push_event(crate::sched::turn::TurnEvent::Failed {
-                                turn: turn_id,
-                                err: e.to_string().into(),
-                            });
+                            self.ingress
+                                .push_event(crate::sched::turn::TurnEvent::Failed {
+                                    turn: turn_id,
+                                    err: e.to_string().into(),
+                                });
                         }
                     }
                 } else if let Some(applied) = planned_start.take() {
                     // 队首在判决后消失（理论竞态）⇒ 已提交的账必须归还。
-                    if let Err(e) = self.store.finish_turn(applied.grant.turn) {
+                    if let Err(e) = self.store.finish_turn(applied.turn) {
                         owl_shared::log_warn!(
                             "sched",
                             "准入竞态收尾失败 turn {}: {e}",
-                            applied.grant.turn
+                            applied.turn
                         );
                     }
                 }
@@ -3764,11 +3656,7 @@ impl<D: DeviceClient> Engine<D> {
         // 裸 decode（depth==0）其次；spec 不就绪则回退单 turn（策略轮转律）。
         if matches!(plan.kind, crate::sched::Kind::BatchDecode) {
             if prod_depth == 0 {
-                let n = self
-                    .ingress
-                    .active
-                    .len()
-                    .min(self.boot.cfg.knobs.max_batch);
+                let n = self.ingress.active.len().min(self.boot.cfg.knobs.max_batch);
                 let mut rows = Vec::with_capacity(n);
                 for i in 0..n {
                     rows.push(self.decode_row_of(i)?);
@@ -3914,13 +3802,13 @@ impl<D: DeviceClient> Engine<D> {
         // **本步执行者的行号**（F-16）：必须取 `turns.active()`（`executing` 选中
         // 的 turn），不能取 `active.first()` —— 合批档 + spec 时多活跃，轮转选中
         // 的可能是 #2；取错 = 用别家会话的 GDN 行做 verify/decode。
+        let turn_id = self.ingress.active_turn()?.id;
         let gdn_row = self.ingress.active_turn()?.gdn_slot;
-        let grant = self.ingress.active_turn()?.grant;
         let (kv_slot, kv_slots, gdn_slot, grew) = {
             let need = pos + spec + 1;
             let before = self.store.session(sid)?.block_table.len();
-            // **P0-4**：消费本 turn 的准入 Grant。
-            let len = self.store.ensure_for_len(sid, grant, need)?;
+            // **P0-4**：消费本 turn 的准入 Grant（store 按 turn 解析）。
+            let len = self.store.ensure_for_len(sid, turn_id, need)?;
             let grew = len != before;
             let page = self.device.page();
             let s = self.store.session(sid)?;
@@ -3971,7 +3859,6 @@ impl<D: DeviceClient> Engine<D> {
 #[cfg(test)]
 mod prefill_tail_merge_tests {
     use super::*;
-
 
     #[test]
     fn start_need_counts_pending_restore_slots() {

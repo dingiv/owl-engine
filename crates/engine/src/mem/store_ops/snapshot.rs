@@ -56,10 +56,9 @@ impl<D: DeviceClient> Engine<D> {
             );
             return Ok(());
         }
-        let rep =
-            tokio::task::spawn_blocking(move || crate::mem::sweep_unaccounted(&root, &keep))
-                .await
-                .map_err(|e| ModelError::Msg(format!("盘死文件清点任务 join 失败:{e}")))?;
+        let rep = tokio::task::spawn_blocking(move || crate::mem::sweep_unaccounted(&root, &keep))
+            .await
+            .map_err(|e| ModelError::Msg(format!("盘死文件清点任务 join 失败:{e}")))?;
         if rep.removed > 0 {
             owl_shared::metrics::with_metrics_store(|m| {
                 m.counter_add(
@@ -222,10 +221,7 @@ impl<D: DeviceClient> Engine<D> {
     }
 
     /// turn 终局兜底：释放该 turn 名下所有快照 pin（store 一次收口）。
-    pub(crate) fn release_turn_snaps(
-        &mut self,
-        turn: u64,
-    ) -> Result<()> {
+    pub(crate) fn release_turn_snaps(&mut self, turn: u64) -> Result<()> {
         let gpu_slot_keys = self.device.dev.pool.snap_keys();
         let release = self.store.release_turn_snaps(turn, &gpu_slot_keys)?;
         for key in release.missing {
@@ -244,9 +240,7 @@ impl<D: DeviceClient> Engine<D> {
     }
 
     /// **A5：store 三层账 + 设备槽对账**（返回不一致项；空 = 干净）。
-    pub(crate) fn check_snapshot_invariants(
-        &self,
-    ) -> Vec<String> {
+    pub(crate) fn check_snapshot_invariants(&self) -> Vec<String> {
         let mut out = self.store.check_snapshot_invariants();
         for (key, tier) in self.store.snapshot_tiers() {
             if tier != owl_store::Tier::Gpu {
@@ -425,7 +419,8 @@ impl<D: DeviceClient> Engine<D> {
         force: bool,
     ) -> Result<()> {
         let dev_slot_present = self.device.dev.pool.snap_slot_of(key).is_some();
-        match self.store
+        match self
+            .store
             .drop_snap_asset_for_admit(key, force, dev_slot_present)?
         {
             owl_store::SnapDropOutcome::Missing => {
@@ -463,11 +458,7 @@ impl<D: DeviceClient> Engine<D> {
     ///
     /// ⚠️ 宿主梯满时由 **store 政策**先逐最冷条目(见 `plan_snap_offload`)——
     /// 逐出量在此上报(store 零日志依赖:`evicted_bytes` 差分)。
-    pub(crate) async fn snap_offload(
-        &mut self,
-        key: owl_store::SnapKey,
-        slot: u32,
-    ) -> Result<()> {
+    pub(crate) async fn snap_offload(&mut self, key: owl_store::SnapKey, slot: u32) -> Result<()> {
         // **层层卸载**：设备快照 → Host 之前，Host 没有空槽时先把最冷
         // Host 快照 Host→Disk；不能直接在 `plan_snap_offload` 里 Drop。
         // 只有盘也放不下（spill 返回 false/候选耗尽）才回落到 store 的最后
@@ -477,8 +468,7 @@ impl<D: DeviceClient> Engine<D> {
             let mut spilled = 0usize;
             for victim in candidates {
                 let (bank, host) = (&mut self.store, &mut self.pending_unlinks);
-                match crate::mem::spill_snap(bank, host, victim, &[]).await
-                {
+                match crate::mem::spill_snap(bank, host, victim, &[]).await {
                     Ok(true) => {
                         spilled += 1;
                         owl_shared::log_debug!(
@@ -503,7 +493,8 @@ impl<D: DeviceClient> Engine<D> {
         let ev0 = self.store.snap_host_evicted_bytes();
         let begin = self.store.begin_snap_offload(key, slot)?;
         let (pieces, table) = (begin.pieces, begin.table);
-        let table = match self.device
+        let table = match self
+            .device
             .swap_all_ranks(
                 self.store.world().max(1),
                 owl_iface::contract::SwapDir::Out,
@@ -554,14 +545,11 @@ impl<D: DeviceClient> Engine<D> {
     }
 
     /// **快照回灌**(宿主 → 设备槽;一条 swap 搬 N 片)。
-    pub(crate) async fn snap_onload(
-        &mut self,
-        key: owl_store::SnapKey,
-        slot: u32,
-    ) -> Result<()> {
+    pub(crate) async fn snap_onload(&mut self, key: owl_store::SnapKey, slot: u32) -> Result<()> {
         let begin = self.store.begin_snap_onload(key, slot)?;
         let (pieces, table) = (begin.pieces, begin.table);
-        let table = match self.device
+        let table = match self
+            .device
             .swap_all_ranks(
                 self.store.world().max(1),
                 owl_iface::contract::SwapDir::In,
@@ -603,9 +591,7 @@ impl<D: DeviceClient> Engine<D> {
 
     /// 按 v4 规则重算活跃 turn 的 Tail/History 布局，删除不在目标集合里的
     /// 旧持久键（当前正在拍的最新尾已加入布局，不会被删）。
-    pub(crate) async fn reconcile_active_snap_layout(
-        &mut self,
-    ) -> Result<usize> {
+    pub(crate) async fn reconcile_active_snap_layout(&mut self) -> Result<usize> {
         let (turn_id, session_id, old_points, old_keys, old_tail, cached_start, reuse_tail) = {
             let act = self.ingress.active_turn()?;
             (
@@ -626,12 +612,10 @@ impl<D: DeviceClient> Engine<D> {
             .map(|(at, _)| at)
             .filter(|at| *at > prompt_end)
             .unwrap_or(prompt_end);
-        // 保护面（其它活跃/排队 turn 的硬恢复点）是 engine 的事实；
-        // 规则（保留/沿用/出 drop 票）全在 store。
-        let (active_facts, queued_facts) = self.ingress.protect_turn_facts_for_store();
         // **唯一产地**：store 算布局、复用锚点必留、carry/补键、保护面/reclassify、
         // 布局外旧键出票。engine 只执行设备释放并把结果写回 turn 账。
-        let layout = self.store
+        let layout = self
+            .store
             .apply_turn_snap_layout(
                 session_id,
                 &owl_store::TurnSnapLayoutInput {
@@ -642,8 +626,6 @@ impl<D: DeviceClient> Engine<D> {
                     working: Some((&old_points, &old_keys)),
                     old_tail,
                     reuse_anchor: reuse_tail,
-                    active: &active_facts,
-                    queued: &queued_facts,
                     // turn 末的执行副本坐标就是本 turn 自己的坐标，可映射。
                     offset_carry: true,
                     carry_until: 0,
@@ -706,6 +688,7 @@ impl<D: DeviceClient> Engine<D> {
             act.last_snap = last_actual.map(|(_, key)| key);
             act.last_snap_at = last_actual.map(|(at, _)| at);
         }
+        self.sync_active_turn_gate();
         if layout.reclassified > 0 || layout.reclass_miss > 0 || dropped > 0 {
             owl_shared::metrics::with_metrics_store(|m| {
                 m.counter_add(

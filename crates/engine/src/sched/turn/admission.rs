@@ -233,29 +233,25 @@ impl<D: DeviceClient> Engine<D> {
                 .any(|a| a.session_id == id)
                 || self.ingress.queued_has_session(id)
         });
-        let deletion_fact = deletion
+        let has_deletion = deletion.is_some();
+        let deletion_first_a = deletion.as_ref().and_then(|d| d.first()).map(|f| f.a);
+        let deletion_ranges = deletion
             .as_ref()
-            .map(|plan| owl_store::RequestDeletionFact {
-                first_a: plan.first().map(|f| f.a),
-                total_tokens: plan.ranges.iter().map(|r| r.b.saturating_sub(r.a)).sum(),
-            });
-        let prefix_plan = self
-            .store
-            .plan_request_prefix(&owl_store::RequestPrefixFacts {
-                page,
-                prefix_cache: self.boot.cfg.knobs.prefix_cache,
-                session,
-                prompt_ids: &prompt_ids,
-                img_spans: &img_spans,
-                positions: &positions,
-                positions_gap,
-                deletion: deletion_fact,
-                deletion_ranges: deletion
-                    .as_ref()
-                    .map(|plan| plan.ranges.as_slice())
-                    .unwrap_or(&[]),
-                session_busy,
-            })?;
+            .map(|d| d.ranges.as_slice())
+            .unwrap_or(&[]);
+        let prefix_plan = self.store.plan_request_prefix(
+            page,
+            self.boot.cfg.knobs.prefix_cache,
+            session,
+            &prompt_ids,
+            &img_spans,
+            &positions,
+            positions_gap,
+            has_deletion,
+            deletion_first_a,
+            deletion_ranges,
+            session_busy,
+        )?;
         let session_prefix = prefix_plan.session_prefix;
         let cached_hit = prefix_plan.cached;
         let resident_cached = prefix_plan.resident_cached;
@@ -351,13 +347,13 @@ impl<D: DeviceClient> Engine<D> {
         let matched_at = cached_hit / page * page;
         // 旧尾（公共前缀内）作为事实传下去；键沿用/保留/出票规则在 store。
         let carry_tail = if snap_reconcile && session_prefix > 0 {
-            self.store.session_opt(session_id)
+            self.store
+                .session_opt(session_id)
                 .and_then(|s| s.tail_at.zip(s.tail_snap))
                 .filter(|(at, _)| *at <= session_prefix)
         } else {
             None
         };
-        let (active_facts, queued_facts) = self.ingress.protect_turn_facts_for_store();
         // **树形布局（账本唯一产地）**：分叉/密度/降级/锚点缺口/旧键沿用/
         // 键回填/reclassify/保护面/布局外旧键出票全部在 store。
         let layout = self.store.apply_turn_snap_layout(
@@ -370,8 +366,6 @@ impl<D: DeviceClient> Engine<D> {
                 working: None,
                 old_tail: carry_tail,
                 reuse_anchor: None,
-                active: &active_facts,
-                queued: &queued_facts,
                 offset_carry: snap_reconcile && session_prefix > 0,
                 carry_until: session_prefix,
             },
@@ -422,6 +416,18 @@ impl<D: DeviceClient> Engine<D> {
             });
         }
         let id = self.ingress.alloc_id();
+        self.store.note_turn_queued(
+            id,
+            session_id,
+            page,
+            &prompt_ids,
+            &img_spans,
+            &positions,
+            positions_gap,
+            deletion_first_a,
+            deletion_ranges,
+            &msg_snap_keys,
+        );
         self.ingress.enqueue(Turn {
             id,
             session_id,

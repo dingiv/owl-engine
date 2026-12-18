@@ -8,14 +8,14 @@
 //!   --test engine_e2e`）。共享装载工厂为 `boot_08b` / `boot_27b_default`。
 
 #![allow(clippy::needless_range_loop)] // 页/维度序循环：下标同时是坐标，zip 会藏住对应关系
-use crate::utils::f32b;
-use crate::engine::{EngineBuilder, EngineConfig, EngineKnobs};
-#[cfg(test)] // 仅单元档的 decode 差分用例消费;e2e 档不编该函数
-use crate::utils::decode_delta;
 use crate::engine::Engine;
+use crate::engine::{EngineBuilder, EngineConfig, EngineKnobs};
+use crate::sched::turn::TurnEvent;
 use crate::sched::{SchedulerOutput, StepAction};
 use crate::spec::DraftHead as _;
-use crate::sched::turn::TurnEvent;
+#[cfg(test)] // 仅单元档的 decode 差分用例消费;e2e 档不编该函数
+use crate::utils::decode_delta;
+use crate::utils::f32b;
 #[cfg(test)]
 use owl_cpu::CpuFace; // dev-dep:仅 cfg(test) 单元档可用
                       // dev-dep 门控(与 tokio 同款模式):cfg(test) 先求值 ⇒ e2e 档不触宏名
@@ -254,7 +254,8 @@ async fn admission_protect_uses_turn_snapshot_layout_not_stale_session_layout() 
         )
         .expect("旧布局入 session 账");
     // 排队 turn 已经算出新布局（只含 k_new，不含旧分支 k_old）。
-    {
+    let page = running.device.page1();
+    let (prompt_ids, img_spans, positions, positions_gap) = {
         let t = running
             .ingress
             .queue
@@ -264,29 +265,47 @@ async fn admission_protect_uses_turn_snapshot_layout_not_stale_session_layout() 
         t.msg_snaps = vec![0];
         t.msg_snap_roles = vec![SnapRole::Tail];
         t.msg_snap_keys = vec![Some(k_new)];
-    }
+        (
+            t.prompt_ids.clone(),
+            t.img_spans.clone(),
+            t.positions.clone(),
+            t.positions_gap,
+        )
+    };
+    running.store.note_turn_queued(
+        tid,
+        7,
+        page,
+        &prompt_ids,
+        &img_spans,
+        &positions,
+        positions_gap,
+        None,
+        &[],
+        &[Some(k_new)],
+    );
     let protect = running
-        .ingress
-        .admission_protect(&mut running.store, running.device.page1(), true, tid)
-        .expect("admission_protect");
+        .store
+        .protect_admission(page, true, tid)
+        .expect("protect_admission");
     assert!(
-        protect.snaps.contains(&k_new),
+        protect.snaps().contains(&k_new),
         "新布局的在账快照必须受保护: {:?}",
-        protect.snaps
+        protect.snaps()
     );
     assert!(
-        !protect.snaps.contains(&k_old),
+        !protect.snaps().contains(&k_old),
         "旧分支快照不得借 session 旧账继续受保护: {:?}",
-        protect.snaps
+        protect.snaps()
     );
     assert!(
-        protect.chains.contains(&k_new.boundary()),
+        protect.chains().contains(&k_new.boundary()),
         "新快照边界块必须保护"
     );
     assert!(
-        !protect.chains.contains(&k_old.boundary()),
+        !protect.chains().contains(&k_old.boundary()),
         "旧分支快照边界块不得钉住死枝: {:?}",
-        protect.chains
+        protect.chains()
     );
 }
 
@@ -311,7 +330,9 @@ async fn fault_drop_restore_snapshot_falls_back_to_fresh() {
     running.fault_drop_restore_after_plan = true;
     let stats = loop {
         match running.pump().await.expect("pump fault turn") {
-            crate::sched::turn::TurnEvent::Completed { turn, stats, .. } if turn == tid => break stats,
+            crate::sched::turn::TurnEvent::Completed { turn, stats, .. } if turn == tid => {
+                break stats
+            }
             crate::sched::turn::TurnEvent::Failed { turn, err } => {
                 panic!("fault turn {turn} 被弃置: {err}")
             }
@@ -668,14 +689,9 @@ async fn pressure_evicts_cold_sessions_whole() {
     let total = running.store.slots_total();
     let free_before = running.store.slots_free();
 
-    let (n, pages) = running
-        .evict_cold_sessions(total, 0)
-        .await;
+    let (n, pages) = running.evict_cold_sessions(total, 0).await;
     assert_eq!(n, 3, "空闲会话应逐个被淘汰（最冷优先）");
-    assert!(
-        running.store.sessions_is_empty(),
-        "淘汰后会话表应清空"
-    );
+    assert!(running.store.sessions_is_empty(), "淘汰后会话表应清空");
     assert!(
         pages > 0,
         "整会话淘汰必须真还页：{free_before} → {}（共 {total}）",
@@ -713,27 +729,16 @@ async fn pressure_does_not_close_nonempty_session_without_tail() {
             _ => {}
         }
     }
-    let toks = running
-        .store
-        .session_opt(sid)
-        .expect("会话账")
-        .tokens
-        .len();
+    let toks = running.store.session_opt(sid).expect("会话账").tokens.len();
     assert!(toks > 0 && toks < 32, "本门要求非空且不足一页,实际 {toks}");
     let total = running.store.slots_total();
-    let (n, pages) = running
-        .evict_cold_sessions(total, 0)
-        .await;
+    let (n, pages) = running.evict_cold_sessions(total, 0).await;
     assert_eq!((n, pages), (0, 0), "无设备尾可腾,不得假报淘汰");
     assert!(
         running.store.session_opt(sid).is_some(),
         "非空会话必须保留(失败准入不得清账)"
     );
-    assert_eq!(
-        running.session_len(sid),
-        Some(toks),
-        "tokens 不得被清"
-    );
+    assert_eq!(running.session_len(sid), Some(toks), "tokens 不得被清");
 }
 
 /// **KV 过期 = session LRU + 链尾删**（2026-11-27 用户裁决）。
@@ -782,9 +787,7 @@ async fn session_lru_trims_tail_and_keeps_reusable_prefix() {
     assert!(full_blocks >= 4, "prompt 至少 4 整块，实际 {full_blocks}");
 
     let free = running.store.slots_free();
-    let (n, pages) = running
-        .evict_cold_sessions(free + 2, 0)
-        .await;
+    let (n, pages) = running.evict_cold_sessions(free + 2, 0).await;
     assert_eq!(n, 1, "应只动一个 LRU 会话");
     assert!(pages >= 2, "应至少腾出 2 页，实际 {pages}");
     assert!(
@@ -807,10 +810,7 @@ async fn session_lru_trims_tail_and_keeps_reusable_prefix() {
         hit.matched_blocks, keep_blocks,
         "删尾后剩余前缀必须仍可整块命中"
     );
-    let (hit_full, _) = running
-        .store
-        .match_prefix(&toks)
-        .expect("全前缀命中查询");
+    let (hit_full, _) = running.store.match_prefix(&toks).expect("全前缀命中查询");
     assert_eq!(
         hit_full.matched_blocks, keep_blocks,
         "全前缀只能命中剩余前缀，尾部已删"
@@ -923,11 +923,7 @@ async fn admission_cold_eviction_targets_full_budget_not_floor() {
     let total = running.store.slots_total();
     assert!(free > 1, "前置：地板 1 页应已放得下，free={free}/{total}");
     let evicted = running
-        .evict_cold_sessions_for_admission(owl_store::TurnFloor::Pages(1),
-            0,
-            total,
-            0,
-        )
+        .evict_cold_sessions_for_admission(owl_store::TurnFloor::Pages(1), 0, total, 0)
         .await
         .expect("cold eviction");
     assert!(evicted, "完整预算 > free 时必须真的淘汰 idle 会话");
@@ -980,9 +976,7 @@ async fn idle_anchor_eviction_keeps_snapshot_prefix() {
     assert!(at > 0, "锚点必须在页边界，at={at}");
     let before_len = running.session_len(sid).expect("会话账");
     let free = running.store.slots_free();
-    let (n, pages) = running
-        .evict_cold_sessions(free + 1, 0)
-        .await;
+    let (n, pages) = running.evict_cold_sessions(free + 1, 0).await;
     // 先配对卸载：Host 有空间时不得裁 KV 尾，整条前缀仍可召回。
     assert!(pages >= 1, "配对卸载必须真腾设备页（free {free}）");
     assert!(
@@ -1032,10 +1026,7 @@ async fn admission_evicts_same_session_stale_prefix_on_zero_cache() {
             _ => {}
         }
     }
-    assert!(
-        running.session_len(sid).is_some(),
-        "旧会话应仍在表里"
-    );
+    assert!(running.session_len(sid).is_some(), "旧会话应仍在表里");
 
     // 同 session id，但首 token 不同 ⇒ 零复用；200 tok 单独装得下，
     // 但“旧 120 + 新 200”超过 256 池 ⇒ 必须淘汰旧前缀。
@@ -1074,7 +1065,7 @@ async fn admission_evicts_same_session_stale_prefix_when_text_prefix_matches() {
         gdn_slots: 2,
         raw_completion: true,
         prefix_cache: true,
-        admission_on_full: owl_store::QueuePolicy::Queue { max_wait_ms: 100 },
+        admission_on_full: owl_shared::config::AdmissionOnFullCfg::Queue { max_wait_ms: 100 },
         ..Default::default()
     };
     knobs.pool_tokens = Some(256);
@@ -1098,10 +1089,7 @@ async fn admission_evicts_same_session_stale_prefix_when_text_prefix_matches() {
             _ => {}
         }
     }
-    assert!(
-        running.session_len(sid).is_some(),
-        "旧会话应仍在表里"
-    );
+    assert!(running.session_len(sid).is_some(), "旧会话应仍在表里");
 
     let mut new = old;
     while running.boot.tok.encode(&new).len() < 240 {
@@ -1163,7 +1151,10 @@ async fn submit_reserves_request_max_new() {
         .submit_session_opts(None, "short", 8, Default::default())
         .expect("submit 短");
     {
-        let t = running.ingress.queued_at(running.ingress.queue_len() - 1).expect("排队项");
+        let t = running
+            .ingress
+            .queued_at(running.ingress.queue_len() - 1)
+            .expect("排队项");
         assert_eq!(t.reserve_new, 8, "预留 = 请求 max_tokens");
         assert_eq!(t.spec.max_new, 8, "实际生成上限 = 请求值");
     }
@@ -1177,7 +1168,10 @@ async fn submit_reserves_request_max_new() {
         .submit_session_opts(None, long.clone(), 8, Default::default())
         .expect("submit 长");
     {
-        let t = running.ingress.queued_at(running.ingress.queue_len() - 1).expect("排队项");
+        let t = running
+            .ingress
+            .queued_at(running.ingress.queue_len() - 1)
+            .expect("排队项");
         let n = t.prompt_ids.len();
         assert_eq!(t.reserve_new, 8, "近窗 prompt 也按请求值预留（prompt {n}）");
         assert_eq!(t.spec.max_new, 8);
@@ -1190,7 +1184,10 @@ async fn submit_reserves_request_max_new() {
         .submit_session_opts(None, mid, 40, Default::default())
         .expect("submit 窗口内请求");
     {
-        let t = running.ingress.queued_at(running.ingress.queue_len() - 1).expect("排队项");
+        let t = running
+            .ingress
+            .queued_at(running.ingress.queue_len() - 1)
+            .expect("排队项");
         assert_eq!(t.reserve_new, 40, "cap=64 不参与预留");
         assert_eq!(t.spec.max_new, 40);
     }
@@ -1229,10 +1226,7 @@ async fn queued_cancel_keeps_persistent_session() {
         !running.store.sessions_is_empty(),
         "会话是持久资产：排队取消不得抹掉会话账"
     );
-    assert!(
-        running.store.session_opt(s1).is_some(),
-        "活跃会话原样"
-    );
+    assert!(running.store.session_opt(s1).is_some(), "活跃会话原样");
 }
 
 /// **F-01 回归门**：纯配置门必须返回 `Err`（旧实现 `process::exit(2)`），
@@ -1304,7 +1298,7 @@ fn knobs_from_config_rejects_bad_admission_on_full() {
     let knobs = EngineKnobs::from_config(&cfg).expect("合法值");
     assert!(matches!(
         knobs.admission_on_full,
-        owl_store::QueuePolicy::Queue { max_wait_ms: 1500 }
+        owl_shared::config::AdmissionOnFullCfg::Queue { max_wait_ms: 1500 }
     ));
 }
 
@@ -1363,10 +1357,7 @@ async fn failed_start_returns_gdn_row() {
             _ => {}
         }
     }
-    let held_before = running
-        .store_report()
-        .expect("报告")
-        .session_held_bytes;
+    let held_before = running.store_report().expect("报告").session_held_bytes;
     assert_eq!(held_before, 0, "turn 收口后不应有会话持有面");
 
     // 同一前缀再来一轮：plan_prefix_reuse 会把复用链挂进会话表（incref）；
@@ -1374,28 +1365,14 @@ async fn failed_start_returns_gdn_row() {
     let (_sid, tid) = running
         .submit_session_opts(Some(7), prompt, 8, Default::default())
         .expect("submit");
-    let turn = running
-        .ingress
-        .queue
-        .pop_front()
-        .expect("queued turn");
+    let turn = running.ingress.queue.pop_front().expect("queued turn");
     assert_eq!(turn.id, tid);
     let rows_before = running.store_report().expect("报告").state.rows_free;
 
-    // 未在 ReservationLedger 注册的票 ⇒ ensure_for_len 必失败（且发生在
+    // 未在 store 账里登记 ActiveFloor Grant ⇒ ensure_for_len 必失败（且发生在
     // borrow_row 之后）。
-    let bad_grant = owl_store::Grant {
-        id: owl_store::ReservationId(9999),
-        turn: tid,
-        owner: owl_iface::handle::Owner::Turn(tid),
-        kind: owl_store::ReservationKind::ActiveFloor,
-        slots: 0,
-        bytes: 0,
-        alloc_slots: 0,
-        alloc_bytes: 0,
-    };
-    let err = match running.start_one(turn, bad_grant).await {
-        Ok(_) => panic!("坏 Grant 必须让 start_one 失败"),
+    let err = match running.start_one(turn).await {
+        Ok(_) => panic!("无 ActiveFloor Grant 必须让 start_one 失败"),
         Err(e) => e,
     };
     eprintln!("[f17] start_one 拒: {err}");
@@ -1480,10 +1457,7 @@ async fn failed_start_does_not_kill_active_turn() {
         running.ingress.active_of(a).is_some(),
         "在跑的 A 不得被连坐弃掉"
     );
-    assert!(
-        running.ingress.active_of(b).is_none(),
-        "B 从没进 active"
-    );
+    assert!(running.ingress.active_of(b).is_none(), "B 从没进 active");
 }
 
 /// **位置压实（2026-11-08 图片 gap 预留）**：位置高水位用尽 ⇒ 本次不再
@@ -1588,10 +1562,7 @@ async fn mock_engine_with(
 #[tokio::test]
 async fn memory_plan_uses_measured_graph_slab_after_capture() {
     let running = mock_snap_engine(1).await;
-    let plan = running
-        .store
-        .memory_plan()
-        .expect("MemoryPlan 应已注入");
+    let plan = running.store.memory_plan().expect("MemoryPlan 应已注入");
     let slab = plan
         .component(owl_store::ComponentId::GraphSlab)
         .expect("GraphSlab 项");
@@ -1730,9 +1701,13 @@ async fn idle_session_snap_anchors_are_lru_sorted_and_leave_headroom() {
         keys.push(key);
     }
     let anchors = running
-        .ingress
-        .idle_session_snap_anchors(&running.store, &running.device);
-    assert_eq!(anchors.len(), 3, "4 槽留 1 槽给活跃 capture ⇒ 最多保护 3 个 idle");
+        .store
+        .protect_snapshot_slot(&[], running.device.snap_capacity());
+    assert_eq!(
+        anchors.len(),
+        3,
+        "4 槽留 1 槽给活跃 capture ⇒ 最多保护 3 个 idle"
+    );
     assert_eq!(
         anchors,
         vec![keys[5], keys[4], keys[3]],
@@ -1755,11 +1730,7 @@ async fn idle_node_offloads_device_snapshot_via_store_plan() {
         "状态快照域布局应在 boot 注册(snap_device_slots>0 + paged)"
     );
     assert!(
-        running
-            .store
-            .snap_host_free_slots()
-            .expect("宿主空闲")
-            > 0,
+        running.store.snap_host_free_slots().expect("宿主空闲") > 0,
         "宿主分片应留位"
     );
     assert!(running.device.snap_capacity() > 0, "设备槽应 >= 1");
@@ -1816,10 +1787,7 @@ async fn state_hook_slot_offload_and_resident_roundtrip() {
         .into_iter()
         .find(|k| running.store.snap_locate(*k) == Some(owl_store::Tier::Host))
         .expect("应有一条被沉到宿主");
-    assert!(
-        running.store.snap_host_contains(victim),
-        "宿主应有内容"
-    );
+    assert!(running.store.snap_host_contains(victim), "宿主应有内容");
     assert_eq!(running.device.snap_used(), 1, "受害者设备槽已释放");
     eprintln!("[state-hook] slot={slot} victim={victim:?}");
 
@@ -1845,10 +1813,7 @@ async fn state_hook_slot_offload_and_resident_roundtrip() {
         Some(resident),
         "槽索引应记上"
     );
-    assert!(
-        !running.store.snap_host_contains(victim),
-        "宿主副本已取走"
-    );
+    assert!(!running.store.snap_host_contains(victim), "宿主副本已取走");
     assert_eq!(running.device.snap_used(), 2, "两槽重新占满");
 }
 
@@ -1875,10 +1840,7 @@ async fn audit_force_drops_held_orphan_snapshot() {
         owl_store::SnapDurability::Durable,
     );
     assert!(
-        running
-            .store
-            .pin_snap_for_turn(9, orphan)
-            .expect("pin"),
+        running.store.pin_snap_for_turn(9, orphan).expect("pin"),
         "pin 应真的加上了"
     );
     running.device.dev.pool.snap_place(0, orphan);
@@ -1895,8 +1857,7 @@ async fn audit_force_drops_held_orphan_snapshot() {
     );
 
     // force_held = true：这是 turn 收尾之后的对账（本门的预置是“有 Turn pin 的孤儿”）。
-    running
-        .audit_snapshot_invariants(true);
+    running.audit_snapshot_invariants(true);
 
     assert_eq!(running.device.snap_used(), 0, "孤儿必须让出设备槽");
     assert_eq!(
@@ -1905,9 +1866,7 @@ async fn audit_force_drops_held_orphan_snapshot() {
         "账必须出干净（不留 state=Gpu 无槽的半态）"
     );
     assert!(
-        running
-            .check_snapshot_invariants()
-            .is_empty(),
+        running.check_snapshot_invariants().is_empty(),
         "收口后对账必须干净 ⇒ 日志才会降成 INFO"
     );
     // 幂等：holder 已被强制失效，再释放一次只走 Unknown 幂等分支。
@@ -1955,10 +1914,7 @@ async fn disk_spill_and_fill_roundtrip() {
 
     let bytes = running.store.snap_bytes();
     assert!(bytes > 0, "状态快照域布局应已注册");
-    assert!(
-        running.store.disk_enabled(),
-        "盘层应已接线(配额+目录)"
-    );
+    assert!(running.store.disk_enabled(), "盘层应已接线(配额+目录)");
     // **P2 磁盘层入准入**：`store_facts()` 必须看见盘上余量（旧行为恒 0
     // ⇒ 超卖档配了盘也不用，宿主满 = 拒新）。单卡：盘块 = 一页 ⇒ 页数 = 槽数。
     let facts = running.store.store_facts().expect("store 事实");
@@ -2046,18 +2002,13 @@ async fn disk_spill_and_fill_roundtrip() {
 
     // 回填:盘 → 宿主(层账回 Host;磁盘副本仍在 = 权威)
     let bank = &mut running.store;
-    assert!(crate::mem::fill_snap(bank, in_host)
-        .await
-        .expect("回填"));
+    assert!(crate::mem::fill_snap(bank, in_host).await.expect("回填"));
     assert_eq!(
         running.store.snap_locate(in_host),
         Some(owl_store::Tier::Host),
         "回填后层账 = Host"
     );
-    assert!(
-        running.store.snap_host_contains(in_host),
-        "宿主应有内容"
-    );
+    assert!(running.store.snap_host_contains(in_host), "宿主应有内容");
     assert!(
         running.store.snap_disk_contains(in_host),
         "磁盘副本仍在(权威)"
@@ -2373,15 +2324,8 @@ async fn turn_records_session_ownership_for_kv_and_snaps() {
     let page = running.device.dev.pool.geom.page.max(1);
     let full = toks.len() / page;
     assert!(full >= 2, "prompt 应覆盖至少两块");
-    let tail = running
-        .store
-        .tail_hash(&toks, full)
-        .expect("链尾身份");
-    assert_eq!(
-        running.store.block_session(tail),
-        sid,
-        "KV 尾块应归本会话"
-    );
+    let tail = running.store.tail_hash(&toks, full).expect("链尾身份");
+    assert_eq!(running.store.block_session(tail), sid, "KV 尾块应归本会话");
     assert_eq!(running.store.depth_of(tail), full, "深度 = 块数");
 
     // 快照(页边界)也要带归属与深度
@@ -2554,10 +2498,7 @@ async fn disk_checkpoint_survives_restart_without_host_pressure() {
 
         // ── 第二次进程：同目录 ⇒ boot 按索引 adopt ⇒ 命中面来自盘层
         let mut running2 = boot(mk(&dir)).await;
-        let (h2, _) = running2
-            .store
-            .match_prefix(&t0)
-            .expect("重启后命中查询");
+        let (h2, _) = running2.store.match_prefix(&t0).expect("重启后命中查询");
         eprintln!(
             "[ckpt] 重启后: ckpt={ckpt_mb} 盘 entries={} matched={}",
             running2.store.kv_disk_resident_count(),
@@ -2654,10 +2595,7 @@ async fn graceful_shutdown_flushes_kv_without_idle_checkpoint() {
             .unwrap_or(0);
         assert_eq!(bins_before, 0, "周期 checkpoint 已关，刷盘前不应有 .bin");
 
-        running
-            .flush_kv_on_shutdown()
-            .await
-            .expect("优雅关停刷盘");
+        running.flush_kv_on_shutdown().await.expect("优雅关停刷盘");
         let bins_after = std::fs::read_dir(dir.join("kv"))
             .map(|rd| {
                 rd.flatten()
@@ -2674,10 +2612,7 @@ async fn graceful_shutdown_flushes_kv_without_idle_checkpoint() {
     };
 
     let mut running2 = boot(mk(&dir)).await;
-    let (h2, _) = running2
-        .store
-        .match_prefix(&t0)
-        .expect("重启后命中查询");
+    let (h2, _) = running2.store.match_prefix(&t0).expect("重启后命中查询");
     assert!(
         h2.matched_blocks > 0,
         "优雅关停刷盘的内容重启后应可命中，实际 {}",
@@ -2749,10 +2684,7 @@ async fn graceful_shutdown_evicts_old_disk_kv_for_newer_session() {
                     _ => {}
                 }
             }
-            running
-                .flush_kv_on_shutdown()
-                .await
-                .expect("优雅关停刷盘");
+            running.flush_kv_on_shutdown().await.expect("优雅关停刷盘");
         }
         let bins = std::fs::read_dir(dir.join("kv"))
             .map(|rd| {
@@ -2999,20 +2931,14 @@ async fn disk_adopt_on_boot_restores_ledger() {
         1,
         "盘上条目应被回填进账"
     );
-    assert!(
-        running2.store.snap_disk_contains(key),
-        "回填的正是那张快照"
-    );
+    assert!(running2.store.snap_disk_contains(key), "回填的正是那张快照");
     assert_eq!(
         running2.store.snap_locate(key),
         Some(owl_store::Tier::Disk),
         "层账回填到 Disk"
     );
     // 启动期**不读内容**:宿主里还没有它(惰性)
-    assert!(
-        !running2.store.snap_host_contains(key),
-        "启动不回读内容"
-    );
+    assert!(!running2.store.snap_host_contains(key), "启动不回读内容");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -3204,10 +3130,9 @@ pub async fn gpu_schedule_decision_surface() {
                     assert_eq!(pos, n);
                     // 物理槽 = 块表[pos/page]×page + pos%page(页 16 后
                     // 17 token 提示词跨入块 1,恒 b0 假设已不成立)
-                    let expect_slot = eng.store.session_opt(sid).unwrap().block_table
-                        [n / page] as usize
-                        * page
-                        + n % page;
+                    let expect_slot =
+                        eng.store.session_opt(sid).unwrap().block_table[n / page] as usize * page
+                            + n % page;
                     assert_eq!(kv_slot as usize, expect_slot, "物理槽 = 块链换算");
                     assert_eq!(gdn_slot, 0, "首会话格 0");
                     assert!(!grew, "页内不跨页");
@@ -3559,11 +3484,7 @@ async fn index_probe_scenario<D: DeviceClient>(running: &mut Engine<D>, expect_n
     // 幂等：同一 fed 再跑一次采集不应重复登记
     let n0 = blocks;
     assert_eq!(
-        running
-            .store
-            .index_ref()
-            .map(|i| i.len())
-            .unwrap_or(0),
+        running.store.index_ref().map(|i| i.len()).unwrap_or(0),
         n0,
         "重复登记不得增加块数"
     );
@@ -5639,10 +5560,7 @@ pub async fn gpu_multi_session_isolation(shared: Option<&mut Engine<crate::GpuFa
         .boot
         .tok
         .encode(&running.boot.tok.chat_wrap(a_prompt.as_str()));
-    let (a_hit_1, _) = running
-        .store
-        .match_prefix(&a_tokens)
-        .expect("A 命中查询");
+    let (a_hit_1, _) = running.store.match_prefix(&a_tokens).expect("A 命中查询");
     assert!(a_hit_1.matched_blocks >= 1, "A 的历史应进缓存(内容身份)");
 
     let (_, tb1) = running
@@ -5653,10 +5571,7 @@ pub async fn gpu_multi_session_isolation(shared: Option<&mut Engine<crate::GpuFa
     assert!(!tb1_text.trim().is_empty());
 
     // 隔离断言 ①:B 的 turn 后,A 的**内容链**与账本都不变
-    let (a_hit_2, _) = running
-        .store
-        .match_prefix(&a_tokens)
-        .expect("A 命中查询");
+    let (a_hit_2, _) = running.store.match_prefix(&a_tokens).expect("A 命中查询");
     assert_eq!(
         a_hit_1.hashes, a_hit_2.hashes,
         "B 的 turn 不得扰动 A 的内容链(身份逐块一致)"
@@ -5671,10 +5586,7 @@ pub async fn gpu_multi_session_isolation(shared: Option<&mut Engine<crate::GpuFa
         .boot
         .tok
         .encode(&running.boot.tok.chat_wrap("我的代号是贝塔。"));
-    let (b_hit, _) = running
-        .store
-        .match_prefix(&b_tokens)
-        .expect("B 命中查询");
+    let (b_hit, _) = running.store.match_prefix(&b_tokens).expect("B 命中查询");
     assert!(
         b_hit.hashes.iter().all(|h| !a_hit_2.hashes.contains(h)),
         "A/B 内容身份互异(链哈希不得相交)"
@@ -5821,14 +5733,8 @@ pub async fn gpu_prefix_cache_hit(shared: Option<&mut Engine<crate::GpuFace>>) {
         .boot
         .tok
         .encode(&running.boot.tok.chat_wrap(prompt_b.as_str()));
-    let (hit_a, _) = running
-        .store
-        .match_prefix(&a_ids)
-        .expect("A 命中查询");
-    let (hit_b, _) = running
-        .store
-        .match_prefix(&b_ids)
-        .expect("B 命中查询");
+    let (hit_a, _) = running.store.match_prefix(&a_ids).expect("A 命中查询");
+    let (hit_b, _) = running.store.match_prefix(&b_ids).expect("B 命中查询");
     let shared = hit_b
         .hashes
         .iter()
@@ -8240,7 +8146,7 @@ pub async fn gpu_image_evict_gate() {
     };
     // 旧链槽位（内容树；turn 收口后会话不持表）。图像/位置指纹必须同源。
     let old_tags =
-        crate::vision::block_tags_pos(old_tokens.len(), page, &old_spans, &old_positions);
+        owl_store::ImgSpan::block_tags_pos(old_tokens.len(), page, &old_spans, &old_positions);
     let (hit, _) = running
         .store
         .match_prefix_tagged(&old_tokens, &old_tags)
@@ -8385,7 +8291,12 @@ pub async fn gpu_image_evict_gate() {
             let s = running.store.session(sid).expect("会话账");
             assert_snap_layout_invariants(s);
             (
-                crate::vision::block_tags_pos(s.tokens.len(), page, &s.img_spans, &s.positions),
+                owl_store::ImgSpan::block_tags_pos(
+                    s.tokens.len(),
+                    page,
+                    &s.img_spans,
+                    &s.positions,
+                ),
                 s.tokens.len() / page,
             )
         };
@@ -8604,7 +8515,12 @@ pub async fn gpu_image_evict_gate() {
             false,
         );
         let (_, g7t3) = running
-            .submit_session_opts(Some(9), g7_p3.as_str(), 6, crate::sched::turn::TurnOpts::default())
+            .submit_session_opts(
+                Some(9),
+                g7_p3.as_str(),
+                6,
+                crate::sched::turn::TurnOpts::default(),
+            )
             .expect("G7 t3 提交");
         let g7_text3 = drive_turn(&mut running, g7t3).await;
         assert!(!g7_text3.trim().is_empty(), "G7 t3 必须出文本");
@@ -8816,7 +8732,7 @@ pub async fn gpu_image_evict_anchor_gate() {
     };
     let old_blocks = old_tokens.len() / page;
     let old_tags =
-        crate::vision::block_tags_pos(old_tokens.len(), page, &old_img_spans, &old_positions);
+        owl_store::ImgSpan::block_tags_pos(old_tokens.len(), page, &old_img_spans, &old_positions);
     let (hit, _) = running
         .store
         .match_prefix_tagged(&old_tokens, &old_tags)
@@ -8852,12 +8768,7 @@ pub async fn gpu_image_evict_anchor_gate() {
     // 第一段删除之前的旧前缀（真机 bug：leave-gap 轮 cached=0 ⇒ floor 按全量
     // ctx 预留，30k 会话删图轮 1952 页 vs 正常 1036 页，多留 ~1GB）。
     {
-        let est = running
-            .ingress
-            .queue
-            .back()
-            .expect("t2 在队列里")
-            .cached;
+        let est = running.ingress.queue.back().expect("t2 在队列里").cached;
         assert!(
             est >= del0.start,
             "删除轮 admission cached 估计不足：{est} < 删除前前缀 {}",
@@ -8891,7 +8802,12 @@ pub async fn gpu_image_evict_anchor_gate() {
             let s = running.store.session(sid).expect("会话账");
             assert_snap_layout_invariants(s);
             (
-                crate::vision::block_tags_pos(s.tokens.len(), page, &s.img_spans, &s.positions),
+                owl_store::ImgSpan::block_tags_pos(
+                    s.tokens.len(),
+                    page,
+                    &s.img_spans,
+                    &s.positions,
+                ),
                 s.tokens.len() / page,
             )
         };
@@ -8981,7 +8897,7 @@ pub async fn gpu_image_evict_anchor_gate() {
             let (tags, tokens) = {
                 let s = running.store.session(sid2).expect("run 会话账");
                 (
-                    crate::vision::block_tags_pos(
+                    owl_store::ImgSpan::block_tags_pos(
                         s.tokens.len(),
                         page,
                         &s.img_spans,
@@ -9136,7 +9052,12 @@ pub async fn gpu_image_evict_anchor_gate() {
             false,
         );
         let (_, b2) = running
-            .submit_session_opts(Some(23), p2.as_str(), 12, crate::sched::turn::TurnOpts::default())
+            .submit_session_opts(
+                Some(23),
+                p2.as_str(),
+                12,
+                crate::sched::turn::TurnOpts::default(),
+            )
             .expect("trim t2 提交");
         let begin = match running.schedule().await.expect("trim t2 schedule") {
             SchedulerOutput::Step {
@@ -9365,7 +9286,7 @@ pub async fn gpu_image_evict_multi_gate() {
     );
     assert!(del1.start >= del0.end, "两段必须不重叠");
     let old_tags =
-        crate::vision::block_tags_pos(old_tokens.len(), page, &old_spans, &old_positions);
+        owl_store::ImgSpan::block_tags_pos(old_tokens.len(), page, &old_spans, &old_positions);
     let (hit, _) = running
         .store
         .match_prefix_tagged(&old_tokens, &old_tags)
@@ -9526,7 +9447,12 @@ pub async fn gpu_image_evict_multi_gate() {
             let s = running.store.session(sid).expect("会话账");
             assert_snap_layout_invariants(s);
             (
-                crate::vision::block_tags_pos(s.tokens.len(), page, &s.img_spans, &s.positions),
+                owl_store::ImgSpan::block_tags_pos(
+                    s.tokens.len(),
+                    page,
+                    &s.img_spans,
+                    &s.positions,
+                ),
                 s.tokens.len() / page,
             )
         };
@@ -9727,7 +9653,12 @@ pub async fn gpu_image_evict_multi_gate() {
             );
             (
                 s.tokens.len() / page,
-                crate::vision::block_tags_pos(s.tokens.len(), page, &s.img_spans, &s.positions),
+                owl_store::ImgSpan::block_tags_pos(
+                    s.tokens.len(),
+                    page,
+                    &s.img_spans,
+                    &s.positions,
+                ),
             )
         };
         let (hit_new, _) = running
@@ -10331,15 +10262,7 @@ pub async fn gpu_mtp_kv_parity() {
     running
         .device
         .dev
-        .prefill_extend(
-            &mut running.store,
-            sid,
-            &hid_multi,
-            hidden,
-            n,
-            &ids,
-            base,
-        )
+        .prefill_extend(&mut running.store, sid, &hid_multi, hidden, n, &ids, base)
         .await
         .expect("multi-row prefill_extend");
     free_ids(&mut running, &arena_m).await;
@@ -10362,15 +10285,7 @@ pub async fn gpu_mtp_kv_parity() {
         running
             .device
             .dev
-            .prefill_extend(
-                &mut running.store,
-                sid,
-                &z,
-                hidden,
-                1,
-                &row_ids,
-                base + i,
-            )
+            .prefill_extend(&mut running.store, sid, &z, hidden, 1, &row_ids, base + i)
             .await
             .expect("sentinel t=1");
         let dz = propose_one(&mut running, sid, ids[i + 1], &z, i).await;
@@ -10385,15 +10300,7 @@ pub async fn gpu_mtp_kv_parity() {
         running
             .device
             .dev
-            .prefill_extend(
-                &mut running.store,
-                sid,
-                &h,
-                hidden,
-                1,
-                &row_ids,
-                base + i,
-            )
+            .prefill_extend(&mut running.store, sid, &h, hidden, 1, &row_ids, base + i)
             .await
             .expect("restore t=1");
         let dr = propose_one(&mut running, sid, ids[i + 1], &h, i).await;

@@ -12,7 +12,7 @@ struct MtpChainEntry {
 }
 
 /// 会话账 + MTP 草稿链的从属账房。
-pub struct SessionStore {
+pub(crate) struct SessionStore {
     table: SessionTable,
     /// MTP 草稿链的独立块账房；ring 档 slots=0，只维护映射表。
     mtp_blocks: KvBlockStore,
@@ -53,7 +53,7 @@ impl SessionStore {
     }
 
     /// 只读：按 id 取会话账。
-    pub fn session(&self, id: u64) -> Result<&AgentSession> {
+    pub(crate) fn session(&self, id: u64) -> Result<&AgentSession> {
         self.table.session(id)
     }
 
@@ -73,12 +73,12 @@ impl SessionStore {
     }
 
     /// 取或建会话。
-    pub fn get_or_create(&mut self, id: Option<u64>) -> Result<(u64, &mut AgentSession)> {
+    pub(crate) fn get_or_create(&mut self, id: Option<u64>) -> Result<(u64, &mut AgentSession)> {
         self.table.get_or_create(id)
     }
 
     /// 只读取会话（诊断/匹配）。
-    pub fn get(&self, id: u64) -> Option<&AgentSession> {
+    pub(crate) fn get(&self, id: u64) -> Option<&AgentSession> {
         self.table.get(id)
     }
 
@@ -88,47 +88,47 @@ impl SessionStore {
     }
 
     /// 关闭会话账。
-    pub fn close(&mut self, id: u64) -> Result<()> {
+    pub(crate) fn close(&mut self, id: u64) -> Result<()> {
         self.table.close(id)
     }
 
     /// 会话迭代（只读）。
-    pub fn iter(&self) -> impl Iterator<Item = &AgentSession> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &AgentSession> {
         self.table.iter()
     }
 
     /// 会话数。
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.table.len()
     }
 
     /// 是否为空。
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.table.is_empty()
     }
 
     /// 最近会话整链（Idle 保护面）。
-    pub fn recent_session_chain(&self) -> Vec<crate::ChainHash> {
+    pub(crate) fn recent_session_chain(&self) -> Vec<crate::ChainHash> {
         self.table.recent_session_chain()
     }
 
     /// 最近 Tail 快照。
-    pub fn latest_tail_snap(&self) -> Option<crate::SnapKey> {
+    pub(crate) fn latest_tail_snap(&self) -> Option<crate::SnapKey> {
         self.table.latest_tail_snap()
     }
 
     /// 最近持久快照。
-    pub fn latest_persistent_snap(&self) -> Option<crate::SnapKey> {
+    pub(crate) fn latest_persistent_snap(&self) -> Option<crate::SnapKey> {
         self.table.latest_persistent_snap()
     }
 
     /// 指定会话最后一个可复用快照边界（过期锚点；取 msg_snap/Tail 更新者）。
-    pub fn latest_reusable_snap_at(&self, id: u64) -> Option<(usize, crate::SnapKey)> {
+    pub(crate) fn latest_reusable_snap_at(&self, id: u64) -> Option<(usize, crate::SnapKey)> {
         self.session(id).ok()?.latest_reusable_snap_at()
     }
 
     /// 会话前缀匹配（只读）。
-    pub fn match_prefix(
+    pub(crate) fn match_prefix(
         &self,
         prompt: &[u32],
         min_tokens: usize,
@@ -138,7 +138,7 @@ impl SessionStore {
     }
 
     /// 图像内容变化时的会话身份（文本投影）。
-    pub fn match_prefix_text_only(
+    pub(crate) fn match_prefix_text_only(
         &self,
         prompt: &[u32],
         min_tokens: usize,
@@ -148,7 +148,7 @@ impl SessionStore {
     }
 
     /// 会话资产投影。
-    pub fn assets(&self) -> Vec<crate::SessionAssets> {
+    pub(crate) fn assets(&self) -> Vec<crate::SessionAssets> {
         self.table.assets()
     }
 
@@ -158,7 +158,7 @@ impl SessionStore {
     /// 的页尾 hash）。`Exhausted` 时**先丢缓存条目再重试一次**：缓存里那条
     /// 是上一次链的引用，它在池里挡着就永远长不出来（自愈，不需要外部
     /// 知道"什么时候该丢"）。
-    pub fn ensure_mtp_for_len(&mut self, sid: u64, cover: usize) -> Result<Vec<u32>> {
+    pub(crate) fn ensure_mtp_for_len(&mut self, sid: u64, cover: usize) -> Result<Vec<u32>> {
         let mut dropped = false;
         loop {
             let r = {
@@ -282,7 +282,7 @@ impl SessionStore {
     /// 草稿链是**纯派生资产**（同 token 前缀 ⇒ 同链），放掉只是下次重建；
     /// target 链/会话身份一根不动。按 `last_use` 升序（LRU）挑，跳过忙会话
     /// 与请求者自己。返回释放的页数。
-    pub fn mtp_release_idle(
+    pub(crate) fn mtp_release_idle(
         &mut self,
         need_free: usize,
         busy: &std::collections::HashSet<u64>,
@@ -325,7 +325,7 @@ impl SessionStore {
     }
 
     /// 替换 MTP 表（先还旧表，失败恢复旧表）。
-    pub fn commit_mtp_table(&mut self, sid: u64, table: Vec<u32>) -> Result<()> {
+    pub(crate) fn commit_mtp_table(&mut self, sid: u64, table: Vec<u32>) -> Result<()> {
         let mut old = {
             let s = self.table.session_mut(sid)?;
             std::mem::take(&mut s.mtp_block_table)
@@ -350,7 +350,7 @@ impl SessionStore {
     }
 
     /// MTP 空闲页（测试/诊断）。
-    pub fn mtp_free_slots(&self) -> usize {
+    pub(crate) fn mtp_free_slots(&self) -> usize {
         self.mtp_blocks.report().slots_free
     }
 }

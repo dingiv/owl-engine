@@ -68,8 +68,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         // **余量单源**（`sched_policy::reclaim_margin`）：与命中面裁剪同一份算式
         // —— 两处各算一套就是 2026-10-27 立案的 P1-2（同一个"池还剩多少能用"
         // 得到两个答案）。
-        let margin =
-            crate::sched::reclaim_margin(self.boot.cfg.prefill_chunk.div_ceil(page));
+        let margin = crate::sched::reclaim_margin(self.boot.cfg.prefill_chunk.div_ceil(page));
         if !sink.is_empty() && self.store.slots_free() >= margin + need.len() {
             self.telemetry.sel.note_lazy_keep(sink.len());
             owl_shared::log_debug!(
@@ -179,11 +178,11 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                     self.store
                         .commit_block_table_prefix(sid, &table[..n_blocks])?;
                     self.set_pending_out(crate::mem::PendingOut {
-                            sid,
-                            blocks: sunk,
-                            waiters: vec![waiter],
-                            since: std::time::Instant::now(),
-                        })?;
+                        sid,
+                        blocks: sunk,
+                        waiters: vec![waiter],
+                        since: std::time::Instant::now(),
+                    })?;
                     rec_phase("select.rec.out_begin", t_swap);
                 } else {
                     // 后端/world 不支持 ⇒ 同步路径(语义不变)
@@ -492,11 +491,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
     /// **调试探针**:读一页 K(第一层)的字节哈希(视图页内容校验)。
     ///
     /// 只在 `probes.dflash_probe` 的末边界调用;不参与生产路径。
-    pub(crate) async fn probe_view_page_hash(
-        &mut self,
-        page_id: usize,
-        tag: &str,
-    ) -> Result<u64> {
+    pub(crate) async fn probe_view_page_hash(&mut self, page_id: usize, tag: &str) -> Result<u64> {
         let d = &self.device.dev.pool.geom.dims;
         let page = self.device.page1();
         // INT8 的 K/V 都是 1B/elem（V 是 token-major int8）；

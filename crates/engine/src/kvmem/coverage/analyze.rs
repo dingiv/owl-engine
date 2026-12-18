@@ -183,7 +183,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                 row.copy_from_slice(&pid.q[l][q_off..q_off + hq * hd]);
                 for h in 0..hq {
                     qh.copy_from_slice(&row[h * hd..(h + 1) * hd]);
-                    owl_store::derope_halves_inplace(&mut qh, &cos, &sin)?;
+                    owl_store::QueryFace::derope_halves_inplace(&mut qh, &cos, &sin)?;
                     flat[(l * hq + h) * hd..(l * hq + h + 1) * hd].copy_from_slice(&qh);
                 }
                 // post-RoPE 面**只为真实质量算**(诊断面)⇒ 不在采样档不克隆
@@ -233,7 +233,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         let mut parent = owl_store::ChainHash::new(0);
         let mut cands = Vec::with_capacity(n_blocks);
         for b in 0..n_blocks {
-            parent = owl_store::hash_block(
+            parent = owl_store::ChainHash::hash_block(
                 parent,
                 &toks[b * page..(b + 1) * page],
                 tags.get(b).copied().unwrap_or(0),
@@ -296,8 +296,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                 // 索引借 `self.store`、设备面借 `self.device.dev` —— **不同字段** ⇒ 直接分借。
                 Self::kvscore_softmax_gpu(&mut self.device.dev, index, &face, &cands, &gqa).await?
             } else {
-                owl_store::score_blocks(
-                    index,
+                index.score_blocks(
                     &face,
                     &cands,
                     &gqa,
@@ -364,11 +363,11 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             let s = match self.boot.cfg.knobs.prefill_select {
                 owl_shared::config::PrefillSelectMode::Recency => {
                     owl_shared::counter_inc!("select.prefill_select.recency");
-                    owl_store::select_recency(&cands, budget)
+                    budget.select_recency(&cands)
                 }
                 owl_shared::config::PrefillSelectMode::Topk => {
                     owl_shared::counter_inc!("select.prefill_select.topk");
-                    owl_store::select(&scored, &cands, budget)
+                    budget.select(&scored, &cands)
                 }
             };
             // 冻结名单(供廉价边界复用)+ 记账
@@ -430,24 +429,16 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         // 「重诊断采样」注释里已经写下的意图)。
         let (paper_coverage, paper_ms) = if analyze_now {
             let t_paper = std::time::Instant::now();
-            let paper_scores = owl_store::score_blocks(
-                index,
-                &face,
-                &cands,
-                &gqa,
-                owl_store::ScoreTuning::default(),
-            )?;
+            let paper_scores =
+                index.score_blocks(&face, &cands, &gqa, owl_store::ScoreTuning::default())?;
             let paper_set = {
                 let ps: Vec<(owl_store::ChainHash, f32)> = cands
                     .iter()
                     .copied()
                     .zip(paper_scores.iter().copied())
                     .collect();
-                owl_store::select(
-                    &ps,
-                    &cands,
-                    owl_store::SelectBudget::new(budget_blocks.min(n_blocks), sink, recent),
-                )
+                owl_store::SelectBudget::new(budget_blocks.min(n_blocks), sink, recent)
+                    .select(&ps, &cands)
             };
             let paper_picked: Vec<usize> = paper_set
                 .blocks
@@ -666,9 +657,9 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             .copied()
             .filter(|k| *k <= n_blocks)
             .collect();
-        let curve = owl_store::coverage_curve(&mass, &scores, &ks);
+        let curve = owl_store::MeanKIndex::coverage_curve(&mass, &scores, &ks);
         // 上界(按真实质量自排 = 完美选择器)+ top-8 重合(排序质量的直接读数)
-        let oracle = owl_store::coverage_curve(&mass, &mass, &ks);
+        let oracle = owl_store::MeanKIndex::coverage_curve(&mass, &mass, &ks);
         let overlap8 = {
             let a = top_k_idx(&scores, 8);
             let b = top_k_idx(&mass, 8);

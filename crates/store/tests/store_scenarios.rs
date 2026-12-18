@@ -36,8 +36,8 @@ use owl_cpu::CpuFace;
 use owl_iface::contract::Dtype;
 use owl_iface::DeviceClient;
 use owl_store::{
-    plan_capacity, BlockClass, ChainHash, EvictOut, KvBlockConfig, KvBlockStore, LruPolicy, Need,
-    NeedWhy, PieceSpec, PoolLayout, Room, SnapDurability, SnapKey, SnapRole, StateStore, Tier,
+    BlockClass, ChainHash, EvictOut, KvBlockConfig, KvBlockStore, LruPolicy, Need, NeedWhy,
+    PieceSpec, PoolLayout, Room, SnapDurability, SnapKey, SnapRole, StateStore, Tier,
 };
 
 const PIECE_ELEMS: usize = 64;
@@ -170,16 +170,16 @@ async fn s01_stacked_pressure_drops_snapshots_never_denies() {
     );
 
     // 宿主满、盘满、KV 也要 1 槽。
-    let v = plan_capacity(
-        &kv,
-        &state,
-        &LruPolicy,
-        Need::kv(1, NeedWhy::Grow),
-        &[],
-        &[],
-        room(0, 0, 0, 0),
-    )
-    .expect("plan_capacity");
+    let v = kv
+        .plan_capacity(
+            &state,
+            &LruPolicy,
+            Need::kv(1, NeedWhy::Grow),
+            &[],
+            &[],
+            room(0, 0, 0, 0),
+        )
+        .expect("plan_capacity");
     dump_plan("S01", &v);
 
     assert!(v.deny.is_none(), "有可丢面就不许 deny：{:?}", v.deny);
@@ -232,16 +232,16 @@ async fn s02_no_snapshot_disk_ticket_without_disk_room() {
         9,
     );
 
-    let v = plan_capacity(
-        &kv,
-        &state,
-        &LruPolicy,
-        Need::kv(1, NeedWhy::Grow),
-        &[],
-        &[],
-        room(0, 0, 0, 0),
-    )
-    .expect("plan_capacity");
+    let v = kv
+        .plan_capacity(
+            &state,
+            &LruPolicy,
+            Need::kv(1, NeedWhy::Grow),
+            &[],
+            &[],
+            room(0, 0, 0, 0),
+        )
+        .expect("plan_capacity");
     dump_plan("S02", &v);
 
     assert!(
@@ -289,23 +289,10 @@ async fn s03_snap_slot_pressure_drops_snaps_only() {
             10 + i as u64,
         );
     }
-    let need = Need {
-        slots: 0,
-        snap_bytes: BLOCK_BYTES,
-        host_kv_slots: 0,
-        host_snap_slots: 0,
-        why: NeedWhy::Grow,
-    };
-    let v = plan_capacity(
-        &kv,
-        &state,
-        &LruPolicy,
-        need,
-        &chains,
-        &[],
-        room(0, 0, 0, 0),
-    )
-    .expect("plan_capacity");
+    let need = Need::snap(0, BLOCK_BYTES, NeedWhy::Grow);
+    let v = kv
+        .plan_capacity(&state, &LruPolicy, need, &chains, &[], room(0, 0, 0, 0))
+        .expect("plan_capacity");
     dump_plan("S03", &v);
 
     assert!(v.deny.is_none(), "有可丢快照就不许 deny：{:?}", v.deny);
@@ -353,16 +340,16 @@ async fn s04_transient_is_dropped_first_and_never_offloaded() {
     );
 
     // 宿主有位：Durable 应该 Host，Transient 只能 Drop，且顺序在前。
-    let v = plan_capacity(
-        &kv,
-        &state,
-        &LruPolicy,
-        Need::kv(1, NeedWhy::Grow),
-        &[],
-        &[],
-        room(BLOCK_BYTES * 4, 4, 0, 0),
-    )
-    .expect("plan_capacity");
+    let v = kv
+        .plan_capacity(
+            &state,
+            &LruPolicy,
+            Need::kv(1, NeedWhy::Grow),
+            &[],
+            &[],
+            room(BLOCK_BYTES * 4, 4, 0, 0),
+        )
+        .expect("plan_capacity");
     dump_plan("S04", &v);
 
     let idx_t = v
@@ -425,23 +412,17 @@ async fn s05_protected_restore_point_never_ticketed() {
         12,
     );
 
-    let need = Need {
-        slots: 0,
-        snap_bytes: BLOCK_BYTES,
-        host_kv_slots: 0,
-        host_snap_slots: 0,
-        why: NeedWhy::Grow,
-    };
-    let v = plan_capacity(
-        &kv,
-        &state,
-        &LruPolicy,
-        need,
-        &[],
-        &[keep],
-        room(0, BLOCK_BYTES * 4, 0, 0),
-    )
-    .expect("plan_capacity");
+    let need = Need::snap(0, BLOCK_BYTES, NeedWhy::Grow);
+    let v = kv
+        .plan_capacity(
+            &state,
+            &LruPolicy,
+            need,
+            &[],
+            &[keep],
+            room(0, BLOCK_BYTES * 4, 0, 0),
+        )
+        .expect("plan_capacity");
     dump_plan("S05", &v);
 
     assert!(
@@ -493,23 +474,17 @@ async fn s06_victim_order_is_history_then_tail_then_fork() {
         13,
     );
 
-    let need = Need {
-        slots: 0,
-        snap_bytes: BLOCK_BYTES * 3,
-        host_kv_slots: 0,
-        host_snap_slots: 0,
-        why: NeedWhy::Grow,
-    };
-    let v = plan_capacity(
-        &kv,
-        &state,
-        &LruPolicy,
-        need,
-        &[],
-        &[],
-        room(0, BLOCK_BYTES * 8, 0, 0),
-    )
-    .expect("plan_capacity");
+    let need = Need::snap(0, BLOCK_BYTES * 3, NeedWhy::Grow);
+    let v = kv
+        .plan_capacity(
+            &state,
+            &LruPolicy,
+            need,
+            &[],
+            &[],
+            room(0, BLOCK_BYTES * 8, 0, 0),
+        )
+        .expect("plan_capacity");
     dump_plan("S06", &v);
 
     let order: Vec<SnapKey> = v
@@ -547,26 +522,26 @@ async fn s07_plan_is_deterministic_for_identical_state() {
         );
     }
     let need = Need::kv(2, NeedWhy::Grow);
-    let a = plan_capacity(
-        &kv,
-        &state,
-        &LruPolicy,
-        need,
-        &[],
-        &[],
-        room(0, BLOCK_BYTES * 8, 0, 0),
-    )
-    .expect("plan A");
-    let b = plan_capacity(
-        &kv,
-        &state,
-        &LruPolicy,
-        need,
-        &[],
-        &[],
-        room(0, BLOCK_BYTES * 8, 0, 0),
-    )
-    .expect("plan B");
+    let a = kv
+        .plan_capacity(
+            &state,
+            &LruPolicy,
+            need,
+            &[],
+            &[],
+            room(0, BLOCK_BYTES * 8, 0, 0),
+        )
+        .expect("plan A");
+    let b = kv
+        .plan_capacity(
+            &state,
+            &LruPolicy,
+            need,
+            &[],
+            &[],
+            room(0, BLOCK_BYTES * 8, 0, 0),
+        )
+        .expect("plan B");
     dump_plan("S07-a", &a);
     dump_plan("S07-b", &b);
     assert_eq!(
@@ -608,16 +583,9 @@ async fn s08_every_ticket_has_an_executable_tier() {
     for (disk_snap, disk_kv, host_kv, host_snap) in [(0usize, 0usize, 0usize, 0usize), (2, 2, 2, 2)]
     {
         let r = room(host_kv, host_snap, disk_kv, disk_snap);
-        let v = plan_capacity(
-            &kv,
-            &state,
-            &LruPolicy,
-            Need::kv(1, NeedWhy::Grow),
-            &[],
-            &[],
-            r,
-        )
-        .expect("plan_capacity");
+        let v = kv
+            .plan_capacity(&state, &LruPolicy, Need::kv(1, NeedWhy::Grow), &[], &[], r)
+            .expect("plan_capacity");
         dump_plan(&format!("S08-d{disk_snap}"), &v);
         let n_disk_snap = v
             .out
@@ -677,144 +645,18 @@ async fn s08_every_ticket_has_an_executable_tier() {
         );
     }
     // 顺带：宿主满+盘满时 deny 必须是 None（有可丢面）。
-    let v = plan_capacity(
-        &kv,
-        &state,
-        &LruPolicy,
-        Need::kv(1, NeedWhy::Grow),
-        &[],
-        &[],
-        room(0, 0, 0, 0),
-    )
-    .expect("plan_capacity");
+    let v = kv
+        .plan_capacity(
+            &state,
+            &LruPolicy,
+            Need::kv(1, NeedWhy::Grow),
+            &[],
+            &[],
+            room(0, 0, 0, 0),
+        )
+        .expect("plan_capacity");
     dump_plan("S08-z", &v);
     assert!(v.deny.is_none(), "可丢面存在却 deny：{:?}", v.deny);
-}
-
-// ───────────────────────────── S09 / S10（布局规划面） ─────────────────────────────
-
-fn snap_cfg(density_pages: usize, tail_keep: usize, cap: usize) -> owl_store::SnapPlanCfg {
-    owl_store::SnapPlanCfg {
-        density_pages,
-        device_slots: 8,
-        tail_keep,
-        session_cap: cap,
-        pin_fork: true,
-    }
-}
-
-/// 打印布局计划（与 `dump_plan` 同用途：第一手调试面）。
-fn dump_layout(tag: &str, p: &owl_store::SnapPlan) {
-    eprintln!(
-        "[layout:{tag}] points={:?} roles={:?} eff={} degraded={} missing={}",
-        p.points, p.roles, p.effective_density_pages, p.degraded, p.missing_anchors
-    );
-}
-
-/// **预算压到只剩锚点：锚点一个不少，间距降级并如实报 `degraded`**。
-#[test]
-fn s09_anchor_budget_squeeze_degrades_density_never_drops_anchors() {
-    const PAGE: usize = 32;
-    let tail = 120 * PAGE; // 3840 tok
-    let fork = 64 * PAGE; // 2048 tok
-    let cands: Vec<usize> = (4..=110).map(|k| k * PAGE).collect();
-    let forks = [fork];
-    let have = [fork]; // 分叉已拍 ⇒ 缺口口径应为 0
-
-    // ① 预算 = 锚点数（tail + fork）：不应出任何 History。
-    let cfg = snap_cfg(4, 2, 2);
-    let input = owl_store::SnapPlanInput {
-        page: PAGE,
-        tail_at: tail,
-        matched: 0,
-        candidates: &cands,
-        forks: &forks,
-        have: &have,
-        budget_slots: 2,
-    };
-    let p = owl_store::plan_snap_layout(&cfg, &input);
-    dump_layout("S09-a", &p);
-    assert_eq!(p.points, vec![fork, tail], "只留锚点");
-    assert!(p.degraded, "池被削到只剩锚点 ⇒ 必须如实报 degraded");
-    assert_eq!(p.missing_anchors, 0, "已拍的分叉不算缺口");
-
-    // ①b 预算不限（0）⇒ 网格全保留、不降级。
-    let free = owl_store::plan_snap_layout(
-        &snap_cfg(4, 2, 0),
-        &owl_store::SnapPlanInput {
-            page: PAGE,
-            tail_at: tail,
-            matched: 0,
-            candidates: &cands,
-            forks: &forks,
-            have: &have,
-            budget_slots: 0,
-        },
-    );
-    dump_layout("S09-free", &free);
-    assert!(!free.degraded, "不限预算不应降级");
-    assert!(free.points.len() > 2, "不限预算应保留网格/候选点");
-
-    // ② 预算再压到 2 但间距放大：候选池被清空，锚点仍是两个。
-    let cfg2 = snap_cfg(4, 0, 2);
-    let p2 = owl_store::plan_snap_layout(&cfg2, &input);
-    dump_layout("S09-b", &p2);
-    assert_eq!(p2.points, vec![fork, tail], "锚点不参与配额竞争");
-
-    // ③ 预算 1（比锚点还少）：锚点仍全部保留（设计：锚点优先于预算）。
-    let cfg3 = snap_cfg(4, 0, 1);
-    let p3 = owl_store::plan_snap_layout(&cfg3, &input);
-    dump_layout("S09-c", &p3);
-    assert!(
-        p3.points.contains(&tail) && p3.points.contains(&fork),
-        "锚点不许被预算削掉：{:?}",
-        p3.points
-    );
-    assert!(p3.degraded, "预算不足必须报 degraded");
-}
-
-/// **绝对网格跨轮稳定**：链从 96 页长到 200 页，旧网格点原地不动。
-#[test]
-fn s10_grid_points_do_not_move_when_tail_grows() {
-    const PAGE: usize = 32;
-    let cfg = snap_cfg(8, 2, 0); // 每 8 页一个点
-    let short = owl_store::plan_snap_layout(
-        &cfg,
-        &owl_store::SnapPlanInput {
-            page: PAGE,
-            tail_at: 96 * PAGE,
-            matched: 0,
-            candidates: &[],
-            forks: &[],
-            have: &[],
-            budget_slots: 0,
-        },
-    );
-    let long = owl_store::plan_snap_layout(
-        &cfg,
-        &owl_store::SnapPlanInput {
-            page: PAGE,
-            tail_at: 200 * PAGE,
-            matched: 0,
-            candidates: &[],
-            forks: &[],
-            have: &[],
-            budget_slots: 0,
-        },
-    );
-    dump_layout("S10-short", &short);
-    dump_layout("S10-long", &long);
-    for at in &short.points {
-        assert!(
-            long.points.contains(at),
-            "旧网格点 {at} 在链增长后消失了：{:?}",
-            long.points
-        );
-    }
-    // 且相邻网格点间距严格 = density_pages（均匀）。
-    for w in long.points.windows(2) {
-        assert_eq!(w[1] - w[0], 8 * PAGE, "间距必须均匀：{:?}", long.points);
-    }
 }
 
 // ───────────────────────────── S11 / S12（超发与报文） ─────────────────────────────
@@ -834,14 +676,9 @@ async fn s11_disk_tickets_never_overcommit_room() {
             40 + i as u64,
         );
     }
-    let need = Need {
-        slots: 0,
-        snap_bytes: BLOCK_BYTES * 3,
-        host_kv_slots: 0,
-        host_snap_slots: 0,
-        why: NeedWhy::Grow,
-    };
-    let v = plan_capacity(&kv, &state, &LruPolicy, need, &[], &[], room(0, 0, 0, 1))
+    let need = Need::snap(0, BLOCK_BYTES * 3, NeedWhy::Grow);
+    let v = kv
+        .plan_capacity(&state, &LruPolicy, need, &[], &[], room(0, 0, 0, 1))
         .expect("plan_capacity");
     dump_plan("S11", &v);
 
@@ -874,30 +711,30 @@ async fn s12_noop_and_deny_are_explicit() {
     let state = StateStore::new(1, 0);
 
     // ① 零需求 ⇒ 无票、无 deny。
-    let noop = plan_capacity(
-        &kv,
-        &state,
-        &LruPolicy,
-        Need::kv(0, NeedWhy::Grow),
-        &[],
-        &[],
-        room(0, 0, 0, 0),
-    )
-    .expect("plan_capacity");
+    let noop = kv
+        .plan_capacity(
+            &state,
+            &LruPolicy,
+            Need::kv(0, NeedWhy::Grow),
+            &[],
+            &[],
+            room(0, 0, 0, 0),
+        )
+        .expect("plan_capacity");
     dump_plan("S12-noop", &noop);
     assert!(noop.is_noop(), "零需求必须 noop：{:?}", noop);
 
     // ② 设备满 + 唯一 KV 全保护 + 无宿主/盘 ⇒ 真凑不够 ⇒ deny 带数字。
-    let denied = plan_capacity(
-        &kv,
-        &state,
-        &LruPolicy,
-        Need::kv(1, NeedWhy::Grow),
-        &chains,
-        &[],
-        room(0, 0, 0, 0),
-    )
-    .expect("plan_capacity");
+    let denied = kv
+        .plan_capacity(
+            &state,
+            &LruPolicy,
+            Need::kv(1, NeedWhy::Grow),
+            &chains,
+            &[],
+            room(0, 0, 0, 0),
+        )
+        .expect("plan_capacity");
     dump_plan("S12-deny", &denied);
     assert!(denied.out.is_empty(), "无票可出：{:?}", denied.out);
     let why = denied.deny.as_deref().unwrap_or("");

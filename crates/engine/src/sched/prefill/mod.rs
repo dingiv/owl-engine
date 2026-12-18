@@ -1175,9 +1175,14 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                     self.drain_pending_out().await?;
                 }
             }
-            let grant = self.ingress.grant_of_session(sid)?;
-            // **P0-4**：消费本 turn 的准入 Grant（sessions+core 的复合口在 Store）。
-            self.store.ensure_for_len(sid, grant, need)?;
+            let turn_id = self
+                .ingress
+                .active_id_for_session(sid)
+                .ok_or_else(|| ModelError::EngineInvariant {
+                    what: format!("prefill: 会话 {sid:#x} 无活跃 turn（ensure_for_len）"),
+                })?;
+            // **P0-4**：消费本 turn 的准入 Grant（store 按 turn 解析）。
+            self.store.ensure_for_len(sid, turn_id, need)?;
         }
         // ── 主机侧事实(唯一取值点;两 rank 共用)────────────────────────
         let (bt_chain, gdn_slot, cached_start) = {

@@ -5,13 +5,13 @@
 
 use super::*;
 use crate::engine::RankDev;
-use crate::vision::VlmMergedCache;
 use crate::sampling::concat_head_rows;
-use owl_store::Store;
-use crate::spec::DraftHead as _;
 use crate::sched::turn::{chain_alloc_tokens, generation_target_for, GenerationKind};
+use crate::spec::DraftHead as _;
+use crate::vision::VlmMergedCache;
 use owl_iface::contract::DeviceClient;
 use owl_models::ops::PlanNode;
+use owl_store::Store;
 
 /// 执行设备域（单卡 = 1 rank；TP = 2 rank）。
 pub struct DeviceSet<D: DeviceClient> {
@@ -647,7 +647,7 @@ impl<D: DeviceClient> DeviceSet<D> {
                     "宿主腿 swap({dir:?}) rank{p} 失败(engine 编排): {e}"
                 ))
             })?;
-            table = owl_store::reclaim_slot_table(conn)?;
+            table = owl_store::SlotTable::reclaim(conn)?;
         }
         Ok(table)
     }
@@ -891,11 +891,8 @@ impl<D: DeviceClient> DeviceSet<D> {
         if let Err(e) = face.free(&[scratch.id]).await {
             owl_shared::log_warn!("executor", "释放临时 scratch 失败（继续收尾）: {e}");
         }
-        std::fs::write(
-            crate::debug::probe_path(&format!("kv-{tag}.bin")),
-            &buf,
-        )
-        .map_err(|e| owl_iface::contract::ModelError::Msg(format!("kv dump 落盘: {e}")))?;
+        std::fs::write(crate::debug::probe_path(&format!("kv-{tag}.bin")), &buf)
+            .map_err(|e| owl_iface::contract::ModelError::Msg(format!("kv dump 落盘: {e}")))?;
         let meta = format!(
             "tag={tag} slot={kv_slot} blk={blk} off={} hkv={hkv} hd={hd} page={page} row_bytes={row_bytes} page_bytes={n}\n",
             kv_slot as usize % page
@@ -1065,7 +1062,7 @@ impl<D: DeviceClient> DeviceSet<D> {
     pub(crate) async fn harvest_prefill(
         &mut self,
         boot: &super::BootCtx,
-        ingress: &mut crate::sched::turn::Ingress,
+        ingress: &mut crate::sched::turn::TurnLedger,
         tail: Option<crate::sched::PrefillTail>,
         boot_seq: u64,
     ) -> Result<Option<u32>> {

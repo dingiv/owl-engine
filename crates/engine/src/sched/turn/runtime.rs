@@ -132,6 +132,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         }
         if self.ingress.queued_turn(turn).is_some() {
             if let Some(t) = self.ingress.take_queued_turn(turn) {
+                self.store.note_turn_finished(t.id);
                 // 排队 turn 未占设备资源(块链/GDN 行都在起 turn 时借)⇒ 只清账。
                 // **会话保留**：它是 submit 时按内容身份建的持久账（F-18 的
                 // "临时会话漏焚"已随 ephemeral 概念一起退休 —— 2026-11-16）。
@@ -167,6 +168,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         publish: AbandonPublish,
     ) {
         debug_assert_eq!(act.id, turn_id, "abandon_active: turn id 与 act 不同源");
+        self.store.note_turn_finished(act.id);
         // **弃置乒乓载荷（M4 步②）**：中断可能停在 stage0 入队之后的任意位置 ——
         // 管道里的 4 条流已经没有末段消费者（块随 `Release(Abort)` 归还），
         // 必须就地丢掉并告警；否则下一次 prefill 会撞「载荷身份不匹配」而报错。
@@ -274,8 +276,8 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             });
         if promoted {
             self.ingress.add_active_snap_point(at)?;
-            self.reconcile_active_snap_layout()
-                .await?;
+            self.sync_active_turn_gate();
+            self.reconcile_active_snap_layout().await?;
             owl_shared::metrics::with_metrics_store(|m| {
                 m.counter_add("snap.capture.abort_promote", 1, file!(), line!());
             });
@@ -296,6 +298,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             return Ok(());
         }
         self.ingress.add_active_snap_point(at)?;
+        self.sync_active_turn_gate();
         let captured = self
             .capture_snap_at_cursor(
                 sid,
@@ -303,8 +306,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                 owl_store::SnapRole::Tail,
             )
             .await?;
-        self.reconcile_active_snap_layout()
-            .await?;
+        self.reconcile_active_snap_layout().await?;
         if captured {
             let tag = if fed >= prompt_len {
                 "snap.capture.abort_generation"
@@ -362,20 +364,21 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                 if promoted && at != act.fed {
                     if let Err(e) = self.ingress.add_active_snap_point(at) {
                         owl_shared::log_warn!("snap", "turn 末布局点追加失败: {e}");
-                    } else if let Err(e) = self
-                        .reconcile_active_snap_layout()
-                        .await
-                    {
-                        owl_shared::log_warn!("snap", "turn 末布局压缩失败: {e}");
                     } else {
-                        owl_shared::metrics::with_metrics_store(|m| {
-                            m.counter_add("snap.capture.complete_promote", 1, file!(), line!());
-                        });
+                        self.sync_active_turn_gate();
+                        if let Err(e) = self.reconcile_active_snap_layout().await {
+                            owl_shared::log_warn!("snap", "turn 末布局压缩失败: {e}");
+                        } else {
+                            owl_shared::metrics::with_metrics_store(|m| {
+                                m.counter_add("snap.capture.complete_promote", 1, file!(), line!());
+                            });
+                        }
                     }
                 } else if at > 0 && at == act.fed {
                     if let Err(e) = self.ingress.add_active_snap_point(at) {
                         owl_shared::log_warn!("snap", "turn 末布局点追加失败: {e}");
                     } else {
+                        self.sync_active_turn_gate();
                         match self
                             .capture_snap_at_cursor(
                                 sid,
@@ -395,10 +398,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                                 "turn 末 Tail 尾锚点补拍失败(继续收口): {e}"
                             ),
                         }
-                        if let Err(e) = self
-                            .reconcile_active_snap_layout()
-                            .await
-                        {
+                        if let Err(e) = self.reconcile_active_snap_layout().await {
                             owl_shared::log_warn!("snap", "turn 末布局压缩失败: {e}");
                         }
                     }
@@ -415,12 +415,13 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             }
         }
         let d_tail = t_complete.elapsed();
-        let mut act =
-            self.ingress
-                .take_exec()
-                .ok_or_else(|| ModelError::EngineInvariant {
-                    what: "turn_end:无活跃 turn".into(),
-                })?;
+        let mut act = self
+            .ingress
+            .take_exec()
+            .ok_or_else(|| ModelError::EngineInvariant {
+                what: "turn_end:无活跃 turn".into(),
+            })?;
+        self.store.note_turn_finished(act.id);
         // **单 turn 诊断账**:在 take_exec 之后、任何收口动作之前取快照。
         // `started_ms` = start_one 起跑;首 token 时间由 `sample_and_emit` 写。
         let now = crate::utils::now_ms();
@@ -680,16 +681,15 @@ impl<D: owl_iface::contract::DeviceClient> crate::engine::Engine<D> {
                     },
                 })
                 .collect();
-            self.store
-                .moe_audit_record(owl_store::MoeAuditSample {
-                    turn,
-                    step: 0,
-                    layer,
-                    miss: stat.miss_words().first().copied().unwrap_or(0),
-                    hot: stat.hotspots().to_vec(),
-                    evict_total: stat.evict_total(),
-                    evict_ring,
-                });
+            self.store.moe_audit_record(owl_store::MoeAuditSample {
+                turn,
+                step: 0,
+                layer,
+                miss: stat.miss_words().first().copied().unwrap_or(0),
+                hot: stat.hotspots().to_vec(),
+                evict_total: stat.evict_total(),
+                evict_ring,
+            });
         }
         if let Some(rep) = self.store.moe_audit_report() {
             owl_shared::log_info!("moe-audit", "turn {turn}: {rep}");

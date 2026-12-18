@@ -122,12 +122,8 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         if page == 0 || full_blocks == 0 {
             return Ok(()); // 边界 0 = 无已完整块,无状态可拍
         }
-        // 1) 纯读游标位置(借用即散)
-        let start = self
-            .store
-            .session_opt(sid)
-            .map(|s| s.chain.blocks())
-            .unwrap_or(0);
+        // 1) 纯读游标位置（store 单一查询口）
+        let start = self.store.session_chain_blocks(sid)?;
         if self.boot.cfg.knobs.probes.debug {
             owl_shared::log_debug!(
                 "dbg snap",
@@ -157,12 +153,28 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         if !tags.is_empty() && tags.len() < full_blocks {
             tags.resize(full_blocks, 0);
         }
-        let advance =
-            self.store
-                .advance_session_chain(sid, page, &seg, full_blocks, &tags)?;
+        let active_publish = self
+            .ingress
+            .active()
+            .ok()
+            .map(|a| (a.prompt_ids.len(), a.rope_gap));
+        let advance = self.store.advance_snap_boundary(
+            sid,
+            page,
+            fed,
+            full_blocks,
+            &seg,
+            &tags,
+            self.boot.cfg.knobs.prefix_cache,
+            active_publish,
+        )?;
         let key = advance.key;
         let per_block = advance.per_block;
-        let parent0 = advance.parent0;
+        let bt_now = advance.block_table;
+        if let Some((inserted, evicted)) = advance.chain_inc {
+            mcnt("store.chain.inc.blocks", inserted as u64);
+            mcnt("store.chain.inc.evicted", evicted as u64);
+        }
         // **S2(§25.2)**:槽位选择 + 冷快照下沉 —— 快照账的真源是 store 的
         // `StateStore`;设备池只做槽位索引。槽满时先**下沉最冷的一条**
         // (内容留宿主),沉不下(宿主满/关)才丢(响亮打点)。
@@ -187,82 +199,12 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                     act.msg_snap_keys[i] = Some(key);
                 }
             }
+            self.sync_active_turn_gate();
         }
         // **B 轴 B-0:同一处顺手采索引**(同一"块边界 + 链尾身份"事件 ⇒
         // 一次算身份、一次推进游标;索引与 GDN 快照共享边界身份)。
         // 逐块登记:物理页由**会话块表**定(池可被多会话共享;旧实现拿
         // 逻辑块号当物理页号 = 单会话且顺序分配才对)。
-        // 会话块表快照(两个块共用:增量登记要真槽、索引采集要物理页)
-        let bt_now: Vec<u32> = self
-            .store
-            .session_opt(sid)
-            .map(|s| s.block_table.clone())
-            .unwrap_or_default();
-        // ── **轮内增量登记**(2026-11-25:目标前缀在飞发布)──
-        //
-        // 旧行为:目标链只在 turn_end 的 `publish_turn_chain` 登记。请求
-        // prefill 完成并开始 decode 后,它的 245K 前缀仍只是 active
-        // `block_table` 的私有块,共享前缀树里没有 ChainHash ⇒ 同前缀第二个
-        // 请求在首请求 decode 期间 `match_prefix_tagged` 命中 0,整段重算。
-        //
-        // 这里在 **prefill 的每个页边界**把已写出的整块登记进树:
-        // - `fed <= prompt_len` ⇒ 只发布 prompt 段;生成段仍留给 turn_end,
-        //   避免把不稳定生成尾写进共享树;
-        // - `prefix_cache` 是消费者门(树/快照/回收都在场才发布);
-        // - `select_partial` 档继续走同一条路(宿主下沉需要在飞树条目)。
-        //
-        // `parent0` = 本次推进前的链尾(= 上次登记的尾,逐块父链连续)⇒
-        // 每块一次哈希,全 prefill O(n)。只登记**真槽**块(占位块本来就在树里)。
-        let prompt_boundary = self
-            .store
-            .session_opt(sid)
-            .map(|s| s.prompt_boundary)
-            .unwrap_or(0);
-        let publish_inflight = self.boot.cfg.knobs.prefix_cache
-            && self
-                .ingress
-                .active()
-                .map(|a| {
-                    // image-gap 轮 `rope_gap=true`；**新尾巴** (fed >
-                    // prompt_boundary) 仍要发布，否则恢复点后的 15k 只活
-                    // 在会话块表，表释放后下一轮又只剩旧前缀。
-                    fed <= a.prompt_ids.len() && (!a.rope_gap || fed > prompt_boundary)
-                })
-                .unwrap_or(false)
-            && self
-                .store
-                .session_opt(sid)
-                .map(|s| {
-                    // image-gap 后 `local_chain=true`，但**新尾巴**
-                    // (fed > prompt_boundary) 必须增量发布进共享树；
-                    // 否则本轮 prefill 的 15k 后缀只活在会话块表，turn 结束
-                    // 表一释放，下一轮又只剩 66k 前缀（3080 TTFT 10s）。
-                    !s.local_chain || fed > s.prompt_boundary
-                })
-                .unwrap_or(false);
-        if publish_inflight {
-            let bt = bt_now.clone();
-            let mut blk_slices: Vec<(&[u32], u32)> = Vec::new();
-            let mut inc_tags: Vec<owl_store::BlockTag> = Vec::new();
-            for (_, blk) in per_block.iter() {
-                let slot = bt.get(*blk).copied().unwrap_or(u32::MAX);
-                if owl_store::is_host_placeholder(slot) {
-                    continue;
-                }
-                let lo = (*blk - start) * page;
-                blk_slices.push((&seg[lo..lo + page], slot));
-                // 指纹必须与 `blk_slices` **一一对齐**(跳过占位块时也要一起跳)
-                inc_tags.push(tags.get(*blk).copied().unwrap_or(0));
-            }
-            if !blk_slices.is_empty() {
-                let up =
-                    self.store
-                        .register_chain_inc_tagged(parent0, &blk_slices, &inc_tags)?;
-                self.store.set_owner(sid, &up.inserted);
-                mcnt("store.chain.inc.blocks", up.inserted.len() as u64);
-                mcnt("store.chain.inc.evicted", up.evicted.len() as u64);
-            }
-        }
         // **B 轴 B-0:索引采集**(同一"块边界"事件;物理页由会话块表定)
         if self.boot.cfg.knobs.index_probe {
             let mut todo: Vec<(owl_store::ChainHash, usize, usize)> =
@@ -287,9 +229,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                 // 完整召回前一次补齐：把廉价边界攒下的项一起送进一次 D2H。
                 let mut all = self.telemetry.sel.take_index_pending();
                 all.append(&mut todo);
-                self.collect_index_for_blocks(&all,
-                    )
-                    .await?;
+                self.collect_index_for_blocks(&all).await?;
             } else {
                 // 廉价边界：只记身份/页号，不触发 D2H（块在调和时受保护）。
                 self.telemetry.sel.push_index_pending(todo);

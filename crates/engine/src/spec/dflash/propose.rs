@@ -264,12 +264,12 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         let _page = self.device.page();
         let (sid, grew) = {
             let act = self.ingress.active_turn()?;
-            let (sid, grant) = (act.session_id, act.grant);
+            let (sid, turn_id) = (act.session_id, act.id);
             let before = self.store.session(sid)?.block_table.len();
-            // **P0-4**：消费本 turn 的准入 Grant。
+            // **P0-4**：消费本 turn 的准入 Grant（store 按 turn 解析）。
             let len = self
                 .store
-                .ensure_for_len(sid, grant, target_fp + block)?;
+                .ensure_for_len(sid, turn_id, target_fp + block)?;
             (sid, len != before)
         };
         if grew {
@@ -560,12 +560,12 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         // 烘焙块表停代(gate9 文本分歧 / gate10 空轮两案真凶)
         let (sid, grew) = {
             let act = self.ingress.active_turn()?;
-            let (sid, grant) = (act.session_id, act.grant);
+            let (sid, turn_id) = (act.session_id, act.id);
             let before = self.store.session(sid)?.block_table.len();
-            // **P0-4**：消费本 turn 的准入 Grant。
+            // **P0-4**：消费本 turn 的准入 Grant（store 按 turn 解析）。
             let len = self
                 .store
-                .ensure_for_len(sid, grant, target_pos + block)?;
+                .ensure_for_len(sid, turn_id, target_pos + block)?;
             (sid, len != before)
         };
         if grew {

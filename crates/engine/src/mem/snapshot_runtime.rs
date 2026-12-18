@@ -67,8 +67,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                 owl_shared::metrics::with_metrics_store(|m| {
                     m.counter_add("snap.admit.replace", 1, file!(), line!());
                 });
-                self.displace_snap_for_admit(sid, victim)
-                    .await?;
+                self.displace_snap_for_admit(sid, victim).await?;
             }
         }
         let slot = match self
@@ -147,6 +146,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             act.last_snap = Some(key);
             act.last_snap_at = Some(at);
         }
+        self.sync_active_turn_gate();
         Ok(true)
     }
 
@@ -210,6 +210,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                     act.msg_snap_keys[i] = Some(key);
                 }
             }
+            self.sync_active_turn_gate();
             owl_shared::log_info!(
                 "snap",
                 "cursor 补拍:session={sid:#x} 边界 {full_blocks} 块 的快照已就位(role={role:?})"

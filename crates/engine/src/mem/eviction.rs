@@ -46,21 +46,24 @@ impl<D: DeviceClient> Engine<D> {
                 trim_bytes as f64 / 1048576.0
             );
         }
-        let signals = self.pressure_signals()?;
-        if signals.driver_below_reserve() {
+        let (driver_free, reserve_bytes) = self.pressure_driver_facts();
+        let summary = self.store.pressure_summary(driver_free, reserve_bytes)?;
+        if driver_free < reserve_bytes {
             owl_shared::log_warn!(
                 "store",
                 "压力信号:驱动 free 已低于预留（{}）；先排空/回收，池收缩仍按池水位",
-                signals.summary()
+                summary
             );
         }
-        let (slots, snap_bytes, host_kv, host_snap) = self.store.pressure_need(&signals);
+        let (slots, snap_bytes, host_kv, host_snap) = self
+            .store
+            .pressure_relief_targets(driver_free, reserve_bytes)?;
         if host_kv > 0 || host_snap > 0 {
             // **先腾宿主**：宿主腿满时若先压池，轮一会把设备块继续往宿主塞。
             owl_shared::log_warn!(
                 "store",
                 "压力缓解目标:宿主 {host_kv} KV 块 + {host_snap} 快照 → 磁盘（跳过 GPU→Host）; {}",
-                signals.summary()
+                summary
             );
             self.store_hook(StoreHook::host_pressure(host_kv, host_snap))
                 .await?;
@@ -71,7 +74,7 @@ impl<D: DeviceClient> Engine<D> {
                 "store",
                 "压力缓解目标:KV {slots} 槽 / 状态腿 {:.1} MiB（低水位触发 → 高水位目标）; {}",
                 snap_bytes as f64 / 1048576.0,
-                signals.summary()
+                summary
             );
             // 记录收缩前的自由页：`slots` 是"缺口到高水位",不是绝对目标。
             let free_before = self.store.slots_free();

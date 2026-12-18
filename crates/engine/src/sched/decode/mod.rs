@@ -1,18 +1,14 @@
 //! decode 单步执行半（输入束 + 执行）。
 
-
-
 mod batch;
 use owl_iface::contract::{Bytes, DeviceClient, Dtype, ModelError};
 use owl_models::layers::qwen35::gdn::GdnBuffers;
 use owl_models::module::{ForwardCtx, KvBuffers};
 use owl_models::TensorOps;
 
-use crate::utils::f32b;
 use crate::sched::turn::TurnEvent;
-use crate::utils::{
-    mrec, mrec_at,
-};
+use crate::utils::f32b;
+use crate::utils::{mrec, mrec_at};
 
 type Result<T> = std::result::Result<T, ModelError>;
 
@@ -324,10 +320,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             .map_err(|_| {
                 ModelError::Msg(format!(
                     "decode: 绝对 rope 位置为负(token pos={pos}, next_rope_pos={})",
-                    self.ingress
-                        .active()
-                        .map(|a| a.next_rope_pos)
-                        .unwrap_or(-1)
+                    self.ingress.active().map(|a| a.next_rope_pos).unwrap_or(-1)
                 ))
             })?;
         // 草稿文本影子序列的紧凑 position（图片已剔除）。
@@ -350,7 +343,8 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             !self.telemetry.sel.has_view() && (grew || self.bt_owner != Some(decode_turn));
         let grow_bt = if bt_write {
             let s = self
-                .store.session_opt(sid)
+                .store
+                .session_opt(sid)
                 .ok_or_else(|| ModelError::EngineInvariant {
                     what: format!("decode: 会话 {sid:#x} 不在账"),
                 })?;
@@ -473,11 +467,9 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                             .face_mut()
                             .dtoh_at(dst, 0, &mut buf)
                             .await?;
-                        let p = crate::debug::probe_path_in(
-                            "kdbg",
-                            &format!("h{}-T{}.bin", i, act.id),
-                        )
-                        .map_err(|e| ModelError::Msg(format!("probe 目录: {e}")))?;
+                        let p =
+                            crate::debug::probe_path_in("kdbg", &format!("h{}-T{}.bin", i, act.id))
+                                .map_err(|e| ModelError::Msg(format!("probe 目录: {e}")))?;
                         std::fs::write(&p, &buf)
                             .map_err(|e| ModelError::Msg(format!("probe 落盘 {p}: {e}")))?;
                     }

@@ -245,7 +245,7 @@ pub(crate) fn scheme_compare(
             let sgn = if delta < 0 { 1.0f32 } else { -1.0f32 };
             for i in 0..half {
                 let (x, y) = (dst[i], dst[i + half]);
-                let (nx, ny) = owl_store::derope_pair(x, y, c[i], s[i] * sgn);
+                let (nx, ny) = owl_store::QueryFace::derope_pair(x, y, c[i], s[i] * sgn);
                 dst[i] = nx;
                 dst[i + half] = ny;
             }

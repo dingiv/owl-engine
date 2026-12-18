@@ -14,36 +14,24 @@ use super::{block_tags_pos, ImgSpan, Pos3};
 
 /// 删除轮的请求事实（engine 的删除识别产物；store 不依赖 engine 的删除计划类型）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct RequestDeletionFact {
+pub(crate) struct RequestDeletionFact {
     /// 第一段删除起点（padded 坐标；页对齐才算可估）。
-    pub first_a: Option<usize>,
-    /// 本轮删除的总 token 数（所有段 `[a,b)` 长度之和）。
-    pub total_tokens: usize,
+    pub(crate) first_a: Option<usize>,
 }
 
 /// 请求进入前缀复用的事实输入（engine 只报事实，不决定估值口径）。
 #[derive(Clone, Debug)]
-pub struct RequestPrefixFacts<'a> {
-    /// 页宽（token/块）。
-    pub page: usize,
-    /// 是否开启前缀缓存（配置事实）。
-    pub prefix_cache: bool,
-    /// 已解析的会话 id（None = 无会话）。
-    pub session: Option<u64>,
-    /// 本轮 prompt token。
-    pub prompt_ids: &'a [u32],
-    /// 本轮 prompt 的图像段账。
-    pub img_spans: &'a [ImgSpan],
-    /// 本轮 prompt 的逐 token 位置账。
-    pub positions: &'a [Pos3],
-    /// 是否 leave-gap（位置洞轮）。
-    pub positions_gap: bool,
-    /// 本轮删除事实（None = 非删图轮）。
-    pub deletion: Option<RequestDeletionFact>,
-    /// 删图轮完整删除区间（padded 坐标；`deletion` 为 Some 时有效）。
-    pub deletion_ranges: &'a [TextDelete],
-    /// 本会话是否已有活跃/排队 turn（未来态，命中估计不可作预算依据）。
-    pub session_busy: bool,
+pub(crate) struct RequestPrefixFacts<'a> {
+    pub(crate) page: usize,
+    pub(crate) prefix_cache: bool,
+    pub(crate) session: Option<u64>,
+    pub(crate) prompt_ids: &'a [u32],
+    pub(crate) img_spans: &'a [ImgSpan],
+    pub(crate) positions: &'a [Pos3],
+    pub(crate) positions_gap: bool,
+    pub(crate) deletion: Option<RequestDeletionFact>,
+    pub(crate) deletion_ranges: &'a [TextDelete],
+    pub(crate) session_busy: bool,
 }
 
 /// 请求进入前缀复用规划结果。
@@ -67,7 +55,39 @@ pub struct RequestPrefixPlan {
 
 impl Store {
     /// **请求进入前缀复用钩子**（唯一产地）：engine 只提交事实，store 算估值。
+    #[allow(clippy::too_many_arguments)]
     pub fn plan_request_prefix(
+        &self,
+        page: usize,
+        prefix_cache: bool,
+        session: Option<u64>,
+        prompt_ids: &[u32],
+        img_spans: &[ImgSpan],
+        positions: &[Pos3],
+        positions_gap: bool,
+        has_deletion: bool,
+        deletion_first_a: Option<usize>,
+        deletion_ranges: &[TextDelete],
+        session_busy: bool,
+    ) -> std::result::Result<RequestPrefixPlan, owl_iface::contract::ModelError> {
+        let facts = RequestPrefixFacts {
+            page,
+            prefix_cache,
+            session,
+            prompt_ids,
+            img_spans,
+            positions,
+            positions_gap,
+            deletion: has_deletion.then_some(RequestDeletionFact {
+                first_a: deletion_first_a,
+            }),
+            deletion_ranges,
+            session_busy,
+        };
+        self.plan_request_prefix_query(&facts)
+    }
+
+    fn plan_request_prefix_query(
         &self,
         facts: &RequestPrefixFacts<'_>,
     ) -> std::result::Result<RequestPrefixPlan, owl_iface::contract::ModelError> {
@@ -315,7 +335,38 @@ impl Store {
     /// - 删图轮不刷新（返回 `None`，由 start 路径单独决策）；
     /// - 位置洞轮用同会话 `block_hashes` 的设备载体数作下界（不走内容树）；
     /// - 普通轮按内容树命中 + `reuse_face` 裁剪。
+    #[allow(clippy::too_many_arguments)]
     pub fn plan_queued_prefix(
+        &self,
+        page: usize,
+        prefix_cache: bool,
+        session: Option<u64>,
+        prompt_ids: &[u32],
+        img_spans: &[ImgSpan],
+        positions: &[Pos3],
+        positions_gap: bool,
+        has_deletion: bool,
+        deletion_first_a: Option<usize>,
+        deletion_ranges: &[TextDelete],
+    ) -> std::result::Result<Option<RequestPrefixPlan>, owl_iface::contract::ModelError> {
+        let facts = RequestPrefixFacts {
+            page,
+            prefix_cache,
+            session,
+            prompt_ids,
+            img_spans,
+            positions,
+            positions_gap,
+            deletion: has_deletion.then_some(RequestDeletionFact {
+                first_a: deletion_first_a,
+            }),
+            deletion_ranges,
+            session_busy: false,
+        };
+        self.plan_queued_prefix_query(&facts)
+    }
+
+    fn plan_queued_prefix_query(
         &self,
         facts: &RequestPrefixFacts<'_>,
     ) -> std::result::Result<Option<RequestPrefixPlan>, owl_iface::contract::ModelError> {
@@ -411,8 +462,8 @@ impl Store {
     }
 }
 
-/// 请求准入钩子输入（engine 只报请求/生命周期事实）。
-pub struct AdmissionRequest<'a> {
+/// 请求准入钩子输入（engine 只报请求/生命周期事实；turn 保护状态在 store 自持）。
+pub struct AdmissionRequest {
     /// 待准入 turn id。
     pub turn: u64,
     /// 本 turn 显存地板。
@@ -427,12 +478,6 @@ pub struct AdmissionRequest<'a> {
     pub page: usize,
     /// 前缀缓存开关。
     pub prefix_cache: bool,
-    /// 活跃 turn 快照布局事实。
-    pub active: &'a [ProtectTurnFact],
-    /// 排队 turn 快照布局事实。
-    pub queued: &'a [ProtectTurnFact],
-    /// 当前排队 turn 的前缀/图像事实。
-    pub queued_prompt: Option<ProtectPromptFact<'a>>,
 }
 
 /// 请求准入钩子结果：store 算出的计划 + 同一份保护面。
@@ -460,15 +505,9 @@ impl Store {
     /// 计划与保护面，不再自己拼保护名单或直接调 `core.plan_admission`。
     pub(crate) fn plan_admission_for_request(
         &self,
-        req: AdmissionRequest<'_>,
+        req: AdmissionRequest,
     ) -> std::result::Result<AdmissionDecision, owl_iface::contract::ModelError> {
-        let protect = self.protect_admission(
-            req.page,
-            req.prefix_cache,
-            req.active,
-            req.queued,
-            req.queued_prompt,
-        )?;
+        let protect = self.protect_admission(req.page, req.prefix_cache, req.turn)?;
         let plan = self.core.plan_admission(
             req.turn,
             req.floor,
@@ -480,15 +519,54 @@ impl Store {
         Ok(AdmissionDecision { plan, protect })
     }
 
+    /// **准入决策**：由 store 侧构造 `AdmissionRequest` 并一次返回计划、保护面
+    /// 与下一步恢复阶段；engine 只提供 turn/请求事实，不再拼 store 请求对象。
+    #[allow(clippy::too_many_arguments)] // 请求/恢复事实按契约显式展开
+    pub fn plan_admission_decision(
+        &self,
+        turn: u64,
+        floor: crate::TurnFloor,
+        ctx_tokens: usize,
+        reserved_slots: usize,
+        alloc_slots: usize,
+        evict_done: bool,
+        cold_done: bool,
+        rebuild_done: bool,
+        active_empty: bool,
+        page: usize,
+        prefix_cache: bool,
+    ) -> std::result::Result<AdmissionStep, owl_iface::contract::ModelError> {
+        let req = AdmissionRequest {
+            turn,
+            floor,
+            ctx_tokens,
+            reserved_slots,
+            alloc_slots,
+            page,
+            prefix_cache,
+        };
+        self.plan_admission_step(req, evict_done, cold_done, rebuild_done, active_empty)
+    }
+
     /// **准入单入口**：计划/保护面/下一步恢复阶段一次返回，engine 不再
     /// 分两次问 store，也不会把旧计划配新事实。
-    pub fn plan_admission_step(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn plan_admission_step(
         &self,
-        req: AdmissionRequest<'_>,
-        facts: crate::AdmissionRecoveryFacts,
+        req: AdmissionRequest,
+        evict_done: bool,
+        cold_done: bool,
+        rebuild_done: bool,
+        active_empty: bool,
     ) -> std::result::Result<AdmissionStep, owl_iface::contract::ModelError> {
         let decision = self.plan_admission_for_request(req)?;
-        let stage = self.plan_admission_recovery_stage(&decision.plan, facts);
+        let stage = self.plan_admission_recovery_stage(
+            &decision.plan,
+            evict_done,
+            cold_done,
+            rebuild_done,
+            active_empty,
+        );
         Ok(AdmissionStep {
             plan: decision.plan,
             protect: decision.protect,
@@ -532,9 +610,12 @@ impl Store {
             positions_gap,
             page,
         )?;
-        let (reuse_blocks, reuse_dev_blocks) =
-            self.core
-                .reuse_face(&candidate.hit, &candidate.recall, prompt_ids.len(), page.max(1));
+        let (reuse_blocks, reuse_dev_blocks) = self.core.reuse_face(
+            &candidate.hit,
+            &candidate.recall,
+            prompt_ids.len(),
+            page.max(1),
+        );
         Ok(TurnPrefixStartPlan {
             candidate,
             reuse_blocks,

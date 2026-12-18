@@ -65,7 +65,7 @@ pub struct PaddedSeq {
 /// 图像段/leave-gap 页映射类型已下沉 `owl-store`（准入/保护面与 engine 共用同一把尺子）。
 /// 这里保留 `crate::vision::{TextDelete, GapPageLayout, GapRestore, layout_multi_delete}` 路径兼容。
 #[allow(unused_imports)]
-pub use owl_store::{layout_multi_delete, GapPageLayout, GapRestore, TextDelete};
+pub use owl_store::{GapPageLayout, GapRestore, TextDelete};
 
 /// **多段删除计划**（2026-11-13）：一次请求里删掉多段**不连续**的旧图。
 ///
@@ -732,7 +732,6 @@ pub fn rebuild_after_delete(
 /// 同块多图用**可交换折叠**(与 span 顺序无关,幂等)。
 ///
 /// 返回空 = 全是纯文本块(调用方传 `&[]`,`hash_block` 走旧身份,零回归)。
-pub use owl_store::block_tags_pos;
 
 /// **可删图前的快照锚点**（2026-11-13，纯函数）。
 ///
@@ -1162,7 +1161,6 @@ pub fn positions_after_deletes(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use owl_store::block_tags;
 
     const IMG: u32 = 1000;
     const VS: u32 = 1001;
@@ -1561,7 +1559,7 @@ mod tests {
         ];
         // 纯文本:空 tags(零回归面)
         assert!(
-            block_tags(ids.len(), PAGE, &spans).is_empty(),
+            owl_store::ImgSpan::block_tags(ids.len(), PAGE, &spans).is_empty(),
             "无指纹时必须是纯文本身份"
         );
 
@@ -1572,8 +1570,8 @@ mod tests {
         let mut spans_b = spans.clone();
         spans_b[0].img_tag = 0xAAAA_1111_2222_3333; // 第一张相同
         spans_b[1].img_tag = 0xCCCC_7777_8888_9999; // 第二张换了
-        let tags_a = block_tags(ids.len(), PAGE, &spans_a);
-        let tags_b = block_tags(ids.len(), PAGE, &spans_b);
+        let tags_a = owl_store::ImgSpan::block_tags(ids.len(), PAGE, &spans_a);
+        let tags_b = owl_store::ImgSpan::block_tags(ids.len(), PAGE, &spans_b);
         assert_eq!(tags_a.len(), ids.len() / PAGE, "逐块指纹数 = 整块数");
         assert_eq!(tags_a[0], 0, "纯文本块 tag 必须为 0(身份与旧实现一致)");
         assert_ne!(tags_a[1], 0, "含图块必须有指纹");
@@ -1774,9 +1772,16 @@ mod tests {
         let ranges = vec![del(2 * page, 3 * page), del(5 * page, 6 * page)];
 
         // ① 公共前缀 < 第一段删除页：只能复用洞前页，hash 不得越过 used。
-        let l = layout_multi_delete(old_blocks, page, &ranges, 2 * page - 1, &[0], false)
-            .expect("layout")
-            .expect("应可复用第 0 页");
+        let l = owl_store::GapPageLayout::multi_delete(
+            old_blocks,
+            page,
+            &ranges,
+            2 * page - 1,
+            &[0],
+            false,
+        )
+        .expect("layout")
+        .expect("应可复用第 0 页");
         assert_eq!(l.target_pages, 1);
         assert_eq!(l.used_pages, 1);
         assert_eq!(l.first_changed_page, 2);
@@ -1785,9 +1790,16 @@ mod tests {
         assert_eq!(l.survivors[..1], [0]);
 
         // ② 公共前缀跨过第一段删除：身份从第一段删除页起重算，长度仍 = used。
-        let l = layout_multi_delete(old_blocks, page, &ranges, 3 * page, &[3], false)
-            .expect("layout")
-            .expect("边界 3 应可恢复");
+        let l = owl_store::GapPageLayout::multi_delete(
+            old_blocks,
+            page,
+            &ranges,
+            3 * page,
+            &[3],
+            false,
+        )
+        .expect("layout")
+        .expect("边界 3 应可恢复");
         assert_eq!(l.target_pages, 3);
         assert_eq!(l.used_pages, 3);
         assert_eq!(l.survivors[..3], [0, 1, 3]);
@@ -1797,9 +1809,16 @@ mod tests {
         // ②b **删除起点快照**：删除首图时，边界 2 的 GDN 态只覆盖新
         //    prefix 的前两页，虽然页 2 被删仍合法（702b 的图前锚点改动后
         //    必须承认它，否则首图从页边界开始时会丢掉唯一恢复点）。
-        let l = layout_multi_delete(old_blocks, page, &ranges, 9 * page, &[2], false)
-            .expect("layout")
-            .expect("删除起点边界 2 应可恢复");
+        let l = owl_store::GapPageLayout::multi_delete(
+            old_blocks,
+            page,
+            &ranges,
+            9 * page,
+            &[2],
+            false,
+        )
+        .expect("layout")
+        .expect("删除起点边界 2 应可恢复");
         assert_eq!(l.used_pages, 2);
         assert_eq!(l.restore, GapRestore::OldBoundary(2));
         assert_eq!(l.hash_prefix_pages(), 2);
@@ -1808,16 +1827,17 @@ mod tests {
         // 删除区间**内部**的页（3 不是 first_changed）不得作为恢复点。
         let wide = vec![del(2 * page, 4 * page)];
         assert!(
-            layout_multi_delete(old_blocks, page, &wide, 9 * page, &[3], false)
+            owl_store::GapPageLayout::multi_delete(old_blocks, page, &wide, 9 * page, &[3], false)
                 .expect("layout")
                 .is_none(),
             "删除区间内部的快照包含被删 token ⇒ 必须拒绝"
         );
 
         // ③ 有尾快照但公共前缀不足：绝不能拿尾快照恢复（GDN 态越过缓存面）。
-        let l = layout_multi_delete(old_blocks, page, &ranges, 7 * page, &[8], true)
-            .expect("layout")
-            .expect("应退回边界 8");
+        let l =
+            owl_store::GapPageLayout::multi_delete(old_blocks, page, &ranges, 7 * page, &[8], true)
+                .expect("layout")
+                .expect("应退回边界 8");
         assert_eq!(l.used_pages, 7);
         assert_eq!(l.restore, GapRestore::OldBoundary(8));
         assert!(l.used_pages < l.survivors.len());
@@ -1826,14 +1846,28 @@ mod tests {
         //    新 prefix）；幸存页 8 上有边界快照时，用它且 used 仍 = 全部幸存页。
         let tail_del = vec![del(9 * page, 10 * page)];
         assert!(
-            layout_multi_delete(old_blocks, page, &tail_del, 9 * page, &[], true)
-                .expect("layout")
-                .is_none(),
+            owl_store::GapPageLayout::multi_delete(
+                old_blocks,
+                page,
+                &tail_del,
+                9 * page,
+                &[],
+                true
+            )
+            .expect("layout")
+            .is_none(),
             "尾部页被删且无幸存边界快照 ⇒ 不许拿尾快照"
         );
-        let l = layout_multi_delete(old_blocks, page, &tail_del, 9 * page, &[8], true)
-            .expect("layout")
-            .expect("幸存页 8 的快照可用");
+        let l = owl_store::GapPageLayout::multi_delete(
+            old_blocks,
+            page,
+            &tail_del,
+            9 * page,
+            &[8],
+            true,
+        )
+        .expect("layout")
+        .expect("幸存页 8 的快照可用");
         assert_eq!(l.used_pages, 9);
         assert_eq!(l.restore, GapRestore::OldBoundary(8));
         assert_eq!(l.hash_prefix_pages(), 9);
@@ -1841,17 +1875,26 @@ mod tests {
 
         // ④b 尾页仍幸存 ⇒ 尾快照合法。
         let mid_del = vec![del(2 * page, 3 * page)];
-        let l = layout_multi_delete(old_blocks, page, &mid_del, 9 * page, &[], true)
-            .expect("layout")
-            .expect("尾页幸存时尾快照可用");
+        let l =
+            owl_store::GapPageLayout::multi_delete(old_blocks, page, &mid_del, 9 * page, &[], true)
+                .expect("layout")
+                .expect("尾页幸存时尾快照可用");
         assert_eq!(l.used_pages, 9);
         assert_eq!(l.restore, GapRestore::TailSnapshot);
         assert_eq!(l.hash_prefix_pages(), 2);
         assert_eq!(l.hash_recompute_pages(), 2..9);
 
         // ⑤ 非整页/重叠区间必须响亮拒，不静默截断。
-        assert!(layout_multi_delete(old_blocks, page, &[del(1, 2)], 64, &[0], false).is_err());
-        assert!(layout_multi_delete(
+        assert!(owl_store::GapPageLayout::multi_delete(
+            old_blocks,
+            page,
+            &[del(1, 2)],
+            64,
+            &[0],
+            false
+        )
+        .is_err());
+        assert!(owl_store::GapPageLayout::multi_delete(
             old_blocks,
             page,
             &[del(2 * page, 4 * page), del(3 * page, 5 * page)],
@@ -1873,8 +1916,9 @@ mod tests {
         let n = seq.ids.len() / PAGE;
         let compact: Vec<Pos3> = (0..seq.ids.len()).map(|i| [i as i32; 3]).collect();
 
-        let old = block_tags(seq.ids.len(), PAGE, &seq.spans);
-        let compact_tags = block_tags_pos(seq.ids.len(), PAGE, &seq.spans, &compact);
+        let old = owl_store::ImgSpan::block_tags(seq.ids.len(), PAGE, &seq.spans);
+        let compact_tags =
+            owl_store::ImgSpan::block_tags_pos(seq.ids.len(), PAGE, &seq.spans, &compact);
         assert_eq!(compact_tags, old, "紧凑位置必须逐字节复用旧身份");
         assert_eq!(compact_tags.len(), n);
 
@@ -1886,7 +1930,8 @@ mod tests {
             p[1] += 100;
             p[2] += 100;
         }
-        let gapped_tags = block_tags_pos(seq.ids.len(), PAGE, &seq.spans, &gapped);
+        let gapped_tags =
+            owl_store::ImgSpan::block_tags_pos(seq.ids.len(), PAGE, &seq.spans, &gapped);
         assert_eq!(gapped_tags.len(), n, "非紧凑链也必须逐块出 tag");
         assert_eq!(
             &gapped_tags[..2],
@@ -1914,7 +1959,8 @@ mod tests {
         );
 
         // positions 不完整 = 结构账未就绪 ⇒ 退回旧身份，不猜。
-        let short = block_tags_pos(seq.ids.len(), PAGE, &seq.spans, &gapped[..PAGE]);
+        let short =
+            owl_store::ImgSpan::block_tags_pos(seq.ids.len(), PAGE, &seq.spans, &gapped[..PAGE]);
         assert_eq!(short, old, "位置账不足整块时必须退回旧身份");
     }
 

@@ -20,13 +20,8 @@ impl<D: DeviceClient> Engine<D> {
     /// - 驱动 free 失败 = **上抛**(收尾路径会响亮留痕;账已在 store 结清,记得
     ///   显存已经回不来了 —— 这是硬错,不是可重试的软错);
     /// - 只碰 `Turn(t)` 归属 —— 图/池/会话各有归属,不会被误伤。
-    pub(crate) async fn n4_force_release(
-        &mut self,
-        turn: u64,
-    ) -> Result<()> {
-        let (n, bytes) = self
-            .drain_turn_stale(turn, "turn_end", None, &[])
-            .await?;
+    pub(crate) async fn n4_force_release(&mut self, turn: u64) -> Result<()> {
+        let (n, bytes) = self.drain_turn_stale(turn, "turn_end", None, &[]).await?;
         if n == 0 {
             return Ok(());
         }
@@ -69,7 +64,8 @@ impl<D: DeviceClient> Engine<D> {
         // 清掉它 = 下一 chunk 的 `image_scatter` 拿到 `DeadBlock`
         // (2026-10-21 VLM 单图基线实测:**首个 chunk 后**塔输出即被此处 free)。
         // 将来若再出现"跨 chunk 长命"的 turn 块,一律加到这里(单点登记)。
-        let mut keep: Vec<u64> = self.ingress
+        let mut keep: Vec<u64> = self
+            .ingress
             .active()
             .ok()
             .map(|a| {
@@ -100,7 +96,7 @@ impl<D: DeviceClient> Engine<D> {
         for rank in ranks {
             let (ids, bytes) = {
                 let cell = self.store.ledger_cell();
-                let mut b = owl_store::book_lock(&cell)?;
+                let mut b = owl_store::LedgerBook::lock(&cell)?;
                 b.drain_owner_except(owner, Some(rank), &keep)
             };
             if ids.is_empty() {
@@ -109,7 +105,10 @@ impl<D: DeviceClient> Engine<D> {
             let face = if rank == 0 {
                 Some(self.device.dev.graphs.session.face_mut())
             } else {
-                self.device.peer.as_mut().map(|p| p.graphs.session.face_mut())
+                self.device
+                    .peer
+                    .as_mut()
+                    .map(|p| p.graphs.session.face_mut())
             };
             let Some(face) = face else {
                 // 单卡档不该有 rank1 的账;有 = 账目串了 ⇒ 响亮(不静默丢)
@@ -173,10 +172,7 @@ impl<D: DeviceClient> Engine<D> {
     ///
     /// 链登记本身由 `Release(Abort)` 统一做(单一产地:H3 只在一处);
     /// 本函数只写账,不碰设备也不碰树。
-    pub(crate) fn ledger_written(
-        &mut self,
-        act: &crate::sched::turn::ActiveTurn,
-    ) -> Result<()> {
+    pub(crate) fn ledger_written(&mut self, act: &crate::sched::turn::ActiveTurn) -> Result<()> {
         // 无块表(paged 关)= 无链身份可发布,写账只会让 `guard()` 更保守
         if !self.device.dev.pool.geom.paged {
             return Ok(());
@@ -228,13 +224,11 @@ impl<D: DeviceClient> Engine<D> {
     /// （块链/GDN 行都在 `start_one` 才借），也不动会话账 —— 会话是持久资产
     /// （2026-11-16 内容身份），一条排队请求被取消/拒收不应抹掉历史。
     /// 三条终局（准入拒/准入超时/客户端取消）必须走同一处，否则又是一套语义。
-    pub(crate) fn drop_queued_turn(
-        &mut self,
-        t: &crate::sched::turn::Turn,
-    ) {
+    pub(crate) fn drop_queued_turn(&mut self, t: &crate::sched::turn::Turn) {
         if self.ingress.admit_wait().map(|(id, _)| id) == Some(t.id) {
             self.ingress.clear_admit_wait();
         }
+        self.store.note_turn_finished(t.id);
         self.close_admission(t.id);
     }
 }

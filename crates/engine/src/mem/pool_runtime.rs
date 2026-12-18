@@ -44,18 +44,14 @@ impl<'a, D: DeviceClient> PoolRuntime<'a, D> {
     ) -> Result<owl_store::Applied> {
         // 两个账域各自"宿主关 ⇒ 该账域目标清零"(旧行为:宿主关 = 不换出,**也不做无谓驱逐**;
         // 两个账域独立,不能因为状态快照域开就顺手把 KV 面 Drop 掉)
-        let mut need = need;
-        if !self.engine.store.kv_host_enabled() {
-            need.slots = 0;
-        }
-        if self.engine.store.snap_host_budget_bytes() == 0 {
-            need.snap_bytes = 0;
-        }
+        let need = self.engine.store.normalize_need(need);
         if need.is_zero() {
             return Ok(owl_store::Applied::default());
         }
         // 保护面由 store 计算（engine 只报 turn/请求事实）。
-        let turn = self.engine.ingress
+        let turn = self
+            .engine
+            .ingress
             .startable_queue_idx()
             .and_then(|i| self.engine.ingress.queued_at(i))
             .map(|t| t.id)
@@ -72,16 +68,11 @@ impl<'a, D: DeviceClient> PoolRuntime<'a, D> {
                 )?;
                 p
             }
-            None => self.engine.ingress.housekeeping_protect(
-                &mut self.engine.store,
+            None => self.engine.store.protect_housekeeping(
                 page,
                 prefix_cache,
-                if matches!(need.why, owl_store::NeedWhy::Idle) {
-                    None
-                } else {
-                    Some(turn)
-                },
-                need.why,
+                Some(turn),
+                need.why(),
                 extra_snaps,
                 snap_capacity,
             )?,
@@ -89,27 +80,18 @@ impl<'a, D: DeviceClient> PoolRuntime<'a, D> {
         let mut verdict = self.engine.store.plan_need(need, &protect)?;
         // **快照空间不足 ⇒ store 出会话级回收计划，engine 只执行**：
         // 选 victim/成对下沉优先/drop 后账全部由 store 决定；每次落账后重 plan。
-        if verdict.deny.is_some() && (need.snap_bytes > 0 || need.host_snap_slots > 0) {
-            let (active, queued) = self.engine.ingress.protect_turn_facts_for_store();
+        if verdict.deny.is_some() && (need.snap_bytes() > 0 || need.host_snap_slots() > 0) {
             let mut tried: Vec<u64> = Vec::new();
             while verdict.deny.is_some() {
-                let Some(plan) = self.engine.store.plan_snap_reclaim_step(
-                    &protect.snaps,
-                    &active,
-                    &queued,
-                    page,
-                    &tried,
-                ) else {
+                let Some(plan) =
+                    self.engine
+                        .store
+                        .plan_snap_reclaim_step(&protect, page, &tried)
+                else {
                     break;
                 };
                 tried.push(plan.session);
-                match self.engine.execute_cold_reclaim_plan(&plan,
-                        &active,
-                        &queued,
-                        page,
-                    )
-                    .await
-                {
+                match self.engine.execute_cold_reclaim_plan(&plan, page).await {
                     Ok(true) => {
                         self.engine.sync_pool_account()?;
                     }
@@ -133,17 +115,16 @@ impl<'a, D: DeviceClient> PoolRuntime<'a, D> {
         //
         // 只动 idle 会话：active/queued 的块是在飞工作集，绝不在这里抢；
         // 当前排队 turn 自己的会话也在 `busy` 里（由 admission 的最后兜底处理）。
-        if verdict.deny.is_some() && need.slots > 0 {
+        if verdict.deny.is_some() && need.slots() > 0 {
             let free_before = self.engine.store.slots_free();
-            let (n, freed) = self.engine.evict_cold_sessions(need.slots, 0)
-                .await;
+            let (n, freed) = self.engine.evict_cold_sessions(need.slots(), 0).await;
             if n > 0 {
                 owl_shared::log_warn!(
                     "store",
                     "钩子:KV 不足 ⇒ 淘汰 {n} 个 idle 会话 / 腾 {freed} 页\
                      （free {free_before}→{}，目标 {} 槽）",
                     self.engine.store.slots_free(),
-                    need.slots
+                    need.slots()
                 );
                 verdict = self.engine.store.plan_need(need, &protect)?;
             }
@@ -181,11 +162,11 @@ impl<'a, D: DeviceClient> PoolRuntime<'a, D> {
             owl_shared::log_info!(
                 "store",
                 "腾位计划: why={:?} need_slots={} snap_bytes={} protect_chains={} protect_snaps={} in={} out={} out_span={} host={}({}) disk={}({}) drop={}({}) deny={:?}",
-                need.why,
-                need.slots,
-                need.snap_bytes,
-                protect.chains.len(),
-                protect.snaps.len(),
+                need.why(),
+                need.slots(),
+                need.snap_bytes(),
+                protect.chains().len(),
+                protect.snaps().len(),
                 n_in,
                 n_out,
                 out_span,
@@ -216,14 +197,14 @@ impl<'a, D: DeviceClient> PoolRuntime<'a, D> {
             }
             owl_shared::log_info!("store", "  逐票: {detail}");
             // 一张 Host 票的 span 远大于缺口 = 整链下沉放大（历史 TTFT 元凶）。
-            let relief = need.slots.max(need.host_kv_slots).max(1);
+            let relief = need.slots().max(need.host_kv_slots()).max(1);
             if out_span > relief.saturating_mul(4) && out_span >= 128 {
                 owl_shared::log_warn!(
                     "store",
                     "整链下沉放大: need={} out_span={} protect_chains={}（应只逐尾块/保护复用前缀）",
                     relief,
                     out_span,
-                    protect.chains.len()
+                    protect.chains().len()
                 );
             }
         }
@@ -237,7 +218,7 @@ impl<'a, D: DeviceClient> PoolRuntime<'a, D> {
             //
             // **日志限流**(2026-10-19；压力节点每拍都跑 ⇒ 不限流必刷屏)：
             // 首条 + 每 64 条打一次，带累计数；计数本身逐次入 metrics，不丢。
-            let kv_short = need.slots > 0 || need.host_kv_slots > 0;
+            let kv_short = need.slots() > 0 || need.host_kv_slots() > 0;
             let n = self.engine.telemetry.hk.note_degrade();
             if kv_short {
                 if n == 1 || n.is_multiple_of(64) {
@@ -261,16 +242,14 @@ impl<'a, D: DeviceClient> PoolRuntime<'a, D> {
                 });
             }
         }
-        let applied = self.engine.apply_verdict(&verdict)
-            .await?;
+        let applied = self.engine.apply_verdict(&verdict).await?;
         if reconcile_pairs {
-            self.engine.reconcile_idle_session_pairs()
-                .await?;
+            self.engine.reconcile_idle_session_pairs().await?;
         }
         owl_shared::log_debug!(
             "store",
             "钩子({:?}) 判 out={n_out} in={n_in} ⇒ 搬:KV 下沉 {} 驱逐 {} 溢盘 {} 回灌 {} / 快照 下沉 {} 溢盘 {} 丢 {} / 跳过 {}",
-            need.why,
+            need.why(),
             applied.offloaded,
             applied.dropped,
             applied.spilled,

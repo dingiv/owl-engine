@@ -19,7 +19,7 @@ use owl_iface::contract::{Bytes, DeviceClient, Dtype, ModelError, VramSnapshot};
 use owl_models::interpreters::eval_ops;
 use owl_models::module::kv_paged_policy;
 use owl_models::TensorOps;
-use owl_store::{auto_pool_tokens, PoolFixedInputs, PoolFixedTerms, PoolTokenTerms, SnapKey};
+use owl_store::{PoolFixedInputs, PoolFixedTerms, PoolTokenTerms, SnapKey};
 
 use crate::spec::MtpRingPlan;
 
@@ -3356,7 +3356,7 @@ impl<'a> AllocCtx<'a> {
         let pool_tokens = if plan.pool_auto {
             match ctx_max {
                 Some(m) => {
-                    let (pool, over) = auto_pool_tokens(
+                    let (pool, over) = owl_store::PoolPlan::auto_tokens(
                         plan.seq_tokens,
                         plan.pool_sessions,
                         m,
@@ -3588,7 +3588,7 @@ impl<'a> AllocCtx<'a> {
 /// 本函数只负责收集本 rank 的 boot 事实并打印 `[vram-gov]` 取证行;
 /// `base/fixed_after/cap` 的口径与计算唯一产地 =
 /// [`owl_store::pool_cap_tokens`]。
-fn pool_cap(
+fn pool_cap( // FIXME: 看一下这个，看一下这个，这个这个这个函数应该是不应该放在这里面的啊。
     plan: &PoolPlan,
     per_tok: &PoolTokenTerms,
     fixed_after: &PoolFixedTerms,
@@ -3598,7 +3598,7 @@ fn pool_cap(
     // ★ **按卡账**(2026-10-24):本 rank 的 total/free/live 全部来自
     // `PoolPlan.vram`(设备 account 快照),不再有进程级 LIVE 摊分。
     let live_per_card = plan.live_baseline_per_card.unwrap_or(plan.vram.live);
-    let Some(cap) = owl_store::pool_cap_tokens(owl_store::PoolCapInputs {
+    let cap_inputs = owl_store::PoolCapInputs {
         card_total_bytes: vram_total,
         card_free_bytes: plan.vram.free,
         live_baseline_bytes: live_per_card,
@@ -3606,8 +3606,8 @@ fn pool_cap(
         reserve_bytes: vram_reserve,
         fixed_after_bytes: fixed_after.total(),
         per_token_bytes: per_tok.total(),
-    })?
-    else {
+    };
+    let Some(cap) = cap_inputs.cap_tokens()? else {
         return Ok(None);
     };
     // **A1 取证**(2026-10-19):治理器是"池能多大"的唯一产地;这条打出
@@ -4484,11 +4484,13 @@ mod vram_budget_tests {
         // 27B/3080 档实测账：cap ≈ 380,746（不含 scratch），per_tok 17,536。
         let cap = 380_746usize;
         let per_tok = 17_536usize;
-        let (one, over) = auto_pool_tokens(262_144, 1, cap, per_tok, 1024, false).expect("单会话");
+        let (one, over) = owl_store::PoolPlan::auto_tokens(262_144, 1, cap, per_tok, 1024, false)
+            .expect("单会话");
         assert_eq!(one, 262_144, "单会话逐字节旧行为");
         assert!(!over);
 
-        let (two, over) = auto_pool_tokens(262_144, 2, cap, per_tok, 1024, false).expect("双并发");
+        let (two, over) = owl_store::PoolPlan::auto_tokens(262_144, 2, cap, per_tok, 1024, false)
+            .expect("双并发");
         assert!(!over);
         // 瞬态 1 GiB ≈ 61.2k tok ⇒ 池 ≈ 319k；必须覆盖 2×(100k+32k)=264k。
         assert!(two > 264_000, "并发池 {two} 必须装下 2×132k");
@@ -4500,10 +4502,13 @@ mod vram_budget_tests {
         );
 
         // 非超卖：cap 连单请求都装不下 ⇒ 响亮拒（不许静默缩 ctx）。
-        assert!(auto_pool_tokens(262_144, 2, 200_000, per_tok, 1024, false).is_err());
+        assert!(
+            owl_store::PoolPlan::auto_tokens(262_144, 2, 200_000, per_tok, 1024, false).is_err()
+        );
         // 超卖：允许池 < ctx（其余链块下沉）。
         let (small, over) =
-            auto_pool_tokens(262_144, 2, 200_000, per_tok, 1024, true).expect("超卖");
+            owl_store::PoolPlan::auto_tokens(262_144, 2, 200_000, per_tok, 1024, true)
+                .expect("超卖");
         assert!(over);
         assert!(small < 262_144);
     }

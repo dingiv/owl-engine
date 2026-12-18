@@ -2,6 +2,23 @@
 
 use super::{ImgSpan, Pos3};
 
+impl ImgSpan {
+    /// **块多模态指纹**（按页折叠；对象入口）。
+    pub fn block_tags(token_len: usize, page: usize, spans: &[ImgSpan]) -> Vec<u64> {
+        block_tags(token_len, page, spans)
+    }
+
+    /// **块多模态 + 位置指纹**（对象入口）。
+    pub fn block_tags_pos(
+        token_len: usize,
+        page: usize,
+        spans: &[ImgSpan],
+        positions: &[Pos3],
+    ) -> Vec<u64> {
+        block_tags_pos(token_len, page, spans, positions)
+    }
+}
+
 /// 按页折叠图像 span 指纹，生成每页的块 tag（无图像 span 时为空）。
 pub fn block_tags(token_len: usize, page: usize, spans: &[ImgSpan]) -> Vec<u64> {
     if page == 0 || spans.iter().all(|s| s.img_tag == 0) {

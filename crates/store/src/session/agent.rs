@@ -580,7 +580,7 @@ impl AgentSession {
         let slots: Vec<Option<u32>> = self.block_table[..blocks]
             .iter()
             .map(|slot| {
-                if crate::is_host_placeholder(*slot) {
+                if crate::KvBlockStore::is_host_placeholder(*slot) {
                     None
                 } else {
                     Some(*slot)

@@ -19,9 +19,8 @@
 use owl_cpu::CpuFace;
 use owl_iface::contract::{DeviceClient, Dtype, HeapRegion, PinnedRegion, SwapDir};
 use owl_store::{
-    commit_offload, commit_onload, plan_capacity, plan_offload, plan_offload_blocks, plan_onload,
-    reclaim_slot_table, BlockClass, ChainHash, EvictOut, KvBlockConfig, KvBlockStore, LruPolicy,
-    Need, NeedWhy, PieceSpec, PoolLayout, Room, Sink, SkipWhy, StateStore, StoreResult,
+    BlockClass, ChainHash, EvictOut, KvBlockConfig, KvBlockStore, LruPolicy, Need, NeedWhy,
+    PieceSpec, PoolLayout, Room, Sink, SkipWhy, StateStore, StoreResult,
 };
 
 const PIECE_ELEMS: usize = 64;
@@ -41,21 +40,21 @@ async fn engine_offload(
     tail: ChainHash,
 ) -> StoreResult<usize> {
     let (blocks, pieces, table) = {
-        let mut p = plan_offload(kv_blocks, tail)?; // 纯计划
+        let mut p = kv_blocks.plan_offload(tail)?; // 纯计划
         kv_blocks.begin_offload_plan(&mut p)?; // 显式借台
         (p.blocks, p.pieces, p.table)
     };
     let conn = match face.swap(SwapDir::Out, &pieces[0], Box::new(table)).await {
         Ok(c) => c,
         Err(e) => {
-            owl_store::abort_offload(kv_blocks, &blocks).expect("回滚"); // 内容已丢 ⇒ 条目一并删
+            kv_blocks.abort_offload(&blocks).expect("回滚"); // 内容已丢 ⇒ 条目一并删
             return Err(owl_store::StoreError::Invariant(format!(
                 "swap(Out) 失败:{e}"
             )));
         }
     };
-    let table = reclaim_slot_table(conn)?;
-    commit_offload(kv_blocks, &blocks, table)
+    let table = owl_store::SlotTable::reclaim(conn)?;
+    kv_blocks.commit_offload(&blocks, table)
 }
 
 /// 回灌**一批块**(一条 swap 搬 N 块)。
@@ -65,21 +64,21 @@ async fn engine_onload(
     chains: &[ChainHash],
 ) -> StoreResult<Vec<u32>> {
     let (cs, slots, pieces, table) = {
-        let spec = plan_onload(kv_blocks, chains)?; // 纯计划
+        let spec = kv_blocks.plan_onload(chains)?; // 纯计划
         let p = kv_blocks.begin_onload_plan(spec)?; // 显式取内容+分配槽
         (p.chains, p.slots, p.pieces, p.table)
     };
     let conn = match face.swap(SwapDir::In, &pieces[0], Box::new(table)).await {
         Ok(c) => c,
         Err(e) => {
-            owl_store::abort_onload(kv_blocks, &cs, &slots).expect("回滚"); // 槽归还 + 条目删
+            kv_blocks.abort_onload(&cs, &slots).expect("回滚"); // 槽归还 + 条目删
             return Err(owl_store::StoreError::Invariant(format!(
                 "swap(In) 失败:{e}"
             )));
         }
     };
-    let table = reclaim_slot_table(conn)?;
-    commit_onload(kv_blocks, &cs, &slots, table)
+    let table = owl_store::SlotTable::reclaim(conn)?;
+    kv_blocks.commit_onload(&cs, &slots, table)
 }
 
 // ───────────────────────── 夹具 ─────────────────────────
@@ -125,7 +124,8 @@ fn plan_kv(l: &KvBlockStore, need: Need) -> owl_store::Verdict {
         disk_enabled: false,
         bulk_drop_when_tier_full: false,
     };
-    plan_capacity(l, &state, &LruPolicy, need, &[], &[], room).expect("plan_capacity")
+    l.plan_capacity(&state, &LruPolicy, need, &[], &[], room)
+        .expect("plan_capacity")
 }
 
 async fn seed(face: &mut CpuFace, ps: &[PieceSpec], slot: u32, seed: u8) {
@@ -328,7 +328,7 @@ async fn engine_offload_blocks(
     chains: &[ChainHash],
 ) -> StoreResult<(usize, usize)> {
     let (blocks, pieces, table, skipped) = {
-        let mut p = plan_offload_blocks(kv_blocks, chains)?; // 纯计划
+        let mut p = kv_blocks.plan_offload_blocks(chains)?; // 纯计划
         if !p.blocks.is_empty() {
             kv_blocks.begin_offload_blocks_plan(&mut p)?; // 显式借台
         }
@@ -340,14 +340,14 @@ async fn engine_offload_blocks(
     let conn = match face.swap(SwapDir::Out, &pieces[0], Box::new(table)).await {
         Ok(c) => c,
         Err(e) => {
-            owl_store::abort_offload(kv_blocks, &blocks).expect("回滚");
+            kv_blocks.abort_offload(&blocks).expect("回滚");
             return Err(owl_store::StoreError::Invariant(format!(
                 "swap(Out) 失败:{e}"
             )));
         }
     };
-    let table = reclaim_slot_table(conn)?;
-    let n = commit_offload(kv_blocks, &blocks, table)?;
+    let table = owl_store::SlotTable::reclaim(conn)?;
+    let n = kv_blocks.commit_offload(&blocks, table)?;
     Ok((n, skipped.len()))
 }
 
@@ -390,7 +390,7 @@ async fn per_block_offload_skips_live_block_without_vetoing_others() {
     // ── 对照:链级票此时**整链 Busy**(一块活跃 ⇒ 整条链不出票)
     assert!(
         matches!(
-            plan_offload(&l, *a.last().expect("尾")),
+            l.plan_offload(*a.last().expect("尾")),
             Err(owl_store::StoreError::Busy(_))
         ),
         "链级票的粗化:一块活跃 ⇒ 整链否决(本测试要证的正是它的反面)"
@@ -400,7 +400,8 @@ async fn per_block_offload_skips_live_block_without_vetoing_others() {
     let (n, skipped) = engine_offload_blocks(&mut l, &mut face, &a)
         .await
         .expect("逐块下沉");
-    let why = plan_offload_blocks(&l, &[a[0], a[1], a[2]])
+    let why = l
+        .plan_offload_blocks(&[a[0], a[1], a[2]])
         .map(|p| p.skipped.len())
         .unwrap_or(0);
     eprintln!(
@@ -431,7 +432,7 @@ async fn per_block_offload_skips_live_block_without_vetoing_others() {
     );
 
     // ── 幂等(趁块还在宿主):重复请求全 `AlreadyHost`,零搬运、不借台
-    let again = plan_offload_blocks(&l, &[a[0], a[2]]).expect("重复请求");
+    let again = l.plan_offload_blocks(&[a[0], a[2]]).expect("重复请求");
     assert!(again.is_empty(), "已在宿主 ⇒ 无票(不借台、零副作用)");
     assert!(
         again
@@ -463,7 +464,9 @@ async fn per_block_offload_skips_live_block_without_vetoing_others() {
     ));
 
     // ── 未知身份 ⇒ `Unknown`(不静默当成功)
-    let unk = plan_offload_blocks(&l, &[ChainHash::new(0xDEAD)]).expect("未知身份");
+    let unk = l
+        .plan_offload_blocks(&[ChainHash::new(0xDEAD)])
+        .expect("未知身份");
     assert!(unk.is_empty());
     assert_eq!(unk.skipped[0].1, SkipWhy::Unknown);
 }
@@ -1325,16 +1328,16 @@ async fn gpu_only_planner_drops_without_lower_tier() {
         disk_enabled: false,
         bulk_drop_when_tier_full: false,
     };
-    let v = plan_capacity(
-        &l,
-        &state,
-        &LruPolicy,
-        Need::kv(2, NeedWhy::Grow),
-        &[],
-        &[],
-        room,
-    )
-    .expect("plan_capacity");
+    let v = l
+        .plan_capacity(
+            &state,
+            &LruPolicy,
+            Need::kv(2, NeedWhy::Grow),
+            &[],
+            &[],
+            room,
+        )
+        .expect("plan_capacity");
     assert!(v.deny.is_none(), "可丢面足够 ⇒ 不拒：{:?}", v.deny);
     assert!(!v.out.is_empty(), "单池缺口必须出 Drop 票");
     assert!(
@@ -1405,16 +1408,16 @@ async fn host_relief_evicts_snapshots_before_kv() {
         bulk_drop_when_tier_full: false,
     };
     // ① 有盘位 ⇒ 快照搬盘（内容不丢），不出 KV Drop 票。
-    let v = plan_capacity(
-        &l,
-        &state,
-        &LruPolicy,
-        Need::kv(1, NeedWhy::Grow),
-        &[],
-        &[],
-        room(1),
-    )
-    .expect("plan_capacity");
+    let v = l
+        .plan_capacity(
+            &state,
+            &LruPolicy,
+            Need::kv(1, NeedWhy::Grow),
+            &[],
+            &[],
+            room(1),
+        )
+        .expect("plan_capacity");
     let snaps: Vec<Sink> = v
         .out
         .iter()
@@ -1437,16 +1440,16 @@ async fn host_relief_evicts_snapshots_before_kv() {
     );
 
     // ② 盘也满 ⇒ 快照直接丢（仍是快照先走），KV 不动。
-    let v = plan_capacity(
-        &l,
-        &state,
-        &LruPolicy,
-        Need::kv(1, NeedWhy::Grow),
-        &[],
-        &[],
-        room(0),
-    )
-    .expect("plan_capacity");
+    let v = l
+        .plan_capacity(
+            &state,
+            &LruPolicy,
+            Need::kv(1, NeedWhy::Grow),
+            &[],
+            &[],
+            room(0),
+        )
+        .expect("plan_capacity");
     let snaps: Vec<Sink> = v
         .out
         .iter()
@@ -1515,16 +1518,16 @@ async fn three_pool_planner_spills_host_to_disk_before_dropping_device() {
         disk_enabled: true,
         bulk_drop_when_tier_full: false,
     };
-    let v = plan_capacity(
-        &l,
-        &state,
-        &LruPolicy,
-        Need::kv(3, NeedWhy::Grow),
-        &[],
-        &[],
-        room,
-    )
-    .expect("plan_capacity");
+    let v = l
+        .plan_capacity(
+            &state,
+            &LruPolicy,
+            Need::kv(3, NeedWhy::Grow),
+            &[],
+            &[],
+            room,
+        )
+        .expect("plan_capacity");
     assert!(v.deny.is_none(), "级联可满足 ⇒ 不拒：{:?}", v.deny);
     let sinks: Vec<Sink> = v.out.iter().map(|o| o.sink()).collect();
     assert_eq!(
@@ -1597,22 +1600,16 @@ fn snapshot_cascade_spills_host_before_dropping_gpu() {
         disk_enabled: true,
         bulk_drop_when_tier_full: false,
     };
-    let v = plan_capacity(
-        &l,
-        &state,
-        &LruPolicy,
-        Need {
-            slots: 0,
-            snap_bytes: 64,
-            host_kv_slots: 0,
-            host_snap_slots: 0,
-            why: NeedWhy::Grow,
-        },
-        &[],
-        &[],
-        room,
-    )
-    .expect("plan_capacity");
+    let v = l
+        .plan_capacity(
+            &state,
+            &LruPolicy,
+            Need::snap(0, 64, NeedWhy::Grow),
+            &[],
+            &[],
+            room,
+        )
+        .expect("plan_capacity");
     assert!(v.deny.is_none(), "级联可满足 ⇒ 不拒：{:?}", v.deny);
     assert_eq!(v.out.len(), 1, "宿主满时先只出溢盘票：{:?}", v.out);
     assert!(
@@ -1639,22 +1636,16 @@ fn snapshot_cascade_spills_host_before_dropping_gpu() {
         disk_enabled: true,
         bulk_drop_when_tier_full: false,
     };
-    let v2 = plan_capacity(
-        &l,
-        &state,
-        &LruPolicy,
-        Need {
-            slots: 0,
-            snap_bytes: 64,
-            host_kv_slots: 0,
-            host_snap_slots: 0,
-            why: NeedWhy::Grow,
-        },
-        &[],
-        &[],
-        room,
-    )
-    .expect("plan_capacity");
+    let v2 = l
+        .plan_capacity(
+            &state,
+            &LruPolicy,
+            Need::snap(0, 64, NeedWhy::Grow),
+            &[],
+            &[],
+            room,
+        )
+        .expect("plan_capacity");
     assert!(v2.deny.is_none(), "第二拍应可满足：{:?}", v2.deny);
     assert!(
         v2.out
@@ -1705,22 +1696,16 @@ fn two_tier_host_snapshot_relief_respects_role() {
         disk_enabled: false,
         bulk_drop_when_tier_full: false,
     };
-    let v = plan_capacity(
-        &l,
-        &state,
-        &LruPolicy,
-        Need {
-            slots: 0,
-            snap_bytes: 64,
-            host_kv_slots: 0,
-            host_snap_slots: 0,
-            why: NeedWhy::Grow,
-        },
-        &[],
-        &[],
-        room,
-    )
-    .expect("plan_capacity");
+    let v = l
+        .plan_capacity(
+            &state,
+            &LruPolicy,
+            Need::snap(0, 64, NeedWhy::Grow),
+            &[],
+            &[],
+            room,
+        )
+        .expect("plan_capacity");
     assert!(v.deny.is_none(), "应可满足：{:?}", v.deny);
     assert!(
         v.out
@@ -1764,22 +1749,16 @@ fn two_tier_host_snapshot_relief_respects_role() {
         2,
         owl_store::SnapRole::History,
     );
-    let v = plan_capacity(
-        &l,
-        &state,
-        &LruPolicy,
-        Need {
-            slots: 0,
-            snap_bytes: 64,
-            host_kv_slots: 0,
-            host_snap_slots: 0,
-            why: NeedWhy::Grow,
-        },
-        &[],
-        &[],
-        room,
-    )
-    .expect("plan_capacity");
+    let v = l
+        .plan_capacity(
+            &state,
+            &LruPolicy,
+            Need::snap(0, 64, NeedWhy::Grow),
+            &[],
+            &[],
+            room,
+        )
+        .expect("plan_capacity");
     assert!(v.deny.is_none(), "应可满足：{:?}", v.deny);
     assert!(
         v.out

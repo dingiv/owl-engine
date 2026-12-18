@@ -44,13 +44,9 @@ impl<D: DeviceClient> Engine<D> {
         // 恒开（P0.3 定谳：纳秒级打点；`prof` 只控制下面的分相打印）——
         // 不用 `(prof || true)` 那种让人误以为有条件的形式。
         let t_loophead = Some(std::time::Instant::now());
-        let need = self.step_need()?;
-        // `step_need` 在"无活跃 + 队列空"时返回 NeedWhy::Idle（零需求）。
-        // 这不是 Acquire::Capacity 的合法 kind；Idle 的整理由下方
-        // H5 `idle_tick` / Maintain::{Idle,HostPressure} 负责，不能在这里误报不变量。
-        // Phase 4 已删除 pump 的 N6（驱动 free 触发只制造 churn）；
-        // 压力整理只在 PoolExhausted 后走 `relieve_pressure`。
-        if !matches!(need.why, owl_store::NeedWhy::Idle) {
+        // 无活跃且队列空 ⇒ store 返回 None（零需求，不搬）。
+        // Idle 整理由下方 H5 `idle_tick` / Maintain::{Idle,HostPressure} 负责。
+        if let Some(need) = self.step_need()? {
             self.store_hook(StoreHook::capacity(need)).await?;
         }
         let loophead_ms = t_loophead

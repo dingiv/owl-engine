@@ -24,7 +24,7 @@ impl<D: DeviceClient> Engine<D> {
             return;
         }
         // 准入状态机归还预留(幂等;complete/abandon/腿终局全走这里)
-        self.ingress.note_finished(turn_id);
+        self.store.note_admission_finished(turn_id);
         // **store 单一围栏**：Grant + 准入账 + GDN 行一次归还（幂等）。
         // 不在这里逐项手还 —— 三本账同源，拆开就必然有半态（2026-11-06 真机）。
         match self.store.finish_turn(turn_id) {

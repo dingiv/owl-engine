@@ -4,9 +4,9 @@ use crate::utils::fnv1a64;
 
 use crate::engine::EngineKnobs;
 use crate::engine::StepProbes;
-use owl_store::Store;
 use crate::spec::DraftHead as _;
 use owl_iface::contract::ModelError;
+use owl_store::Store;
 
 // ============================================================================
 // chunk host 侧输入表(自 `feat/prefill-graph` 择取,2026-10-15;**不含图路**)
@@ -1676,16 +1676,8 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 let tag = format!("last base={base} t={t}");
                 let names = crate::debug::tap_names(probe_tap_ids.as_deref());
                 let face = self.graphs.session.face_mut();
-                crate::debug::scan_block(
-                    face,
-                    &tag,
-                    &hfb,
-                    t,
-                    d.hidden,
-                    &names[..1],
-                    d.dtype,
-                )
-                .await?;
+                crate::debug::scan_block(face, &tag, &hfb, t, d.hidden, &names[..1], d.dtype)
+                    .await?;
                 if let Some(mh) = mtp_h_blk.as_ref() {
                     let row_elems = mh.len / t.max(1);
                     crate::debug::scan_block(
@@ -1700,16 +1692,8 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                     .await?;
                 }
                 if let Some(tb2) = mtp_tap_blk.as_ref() {
-                    crate::debug::scan_block(
-                        face,
-                        &tag,
-                        tb2,
-                        t,
-                        d.hidden,
-                        &names[1..],
-                        d.dtype,
-                    )
-                    .await?;
+                    crate::debug::scan_block(face, &tag, tb2, t, d.hidden, &names[1..], d.dtype)
+                        .await?;
                 }
             }
             if !self.logit_dump.off() {
@@ -2006,16 +1990,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 let names = crate::debug::tap_names(probe_tap_ids.as_deref());
                 let tag = format!("mid base={base} t={t}");
                 let face = self.graphs.session.face_mut();
-                crate::debug::scan_block(
-                    face,
-                    &tag,
-                    &b,
-                    t,
-                    d.hidden,
-                    &names[..1],
-                    d.dtype,
-                )
-                .await?;
+                crate::debug::scan_block(face, &tag, &b, t, d.hidden, &names[..1], d.dtype).await?;
                 if let Some(mh) = mtp_h_blk.as_ref() {
                     let row_elems = mh.len / t.max(1);
                     crate::debug::scan_block(
@@ -2030,16 +2005,8 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                     .await?;
                 }
                 if let Some(tb2) = mtp_tap_blk.as_ref() {
-                    crate::debug::scan_block(
-                        face,
-                        &tag,
-                        tb2,
-                        t,
-                        d.hidden,
-                        &names[1..],
-                        d.dtype,
-                    )
-                    .await?;
+                    crate::debug::scan_block(face, &tag, tb2, t, d.hidden, &names[1..], d.dtype)
+                        .await?;
                 }
             }
             {

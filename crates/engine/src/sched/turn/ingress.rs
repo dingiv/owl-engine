@@ -10,8 +10,7 @@ impl TurnLedger {
     /// 提交后的 prompt token 数(turn 尚在队列/活跃期内有效;usage 真账
     /// 单源 —— 服务层在 submit 后即刻取用,终了后 turn 已焚,返回 None)
     pub fn turn_prompt_len(&self, turn: u64) -> Option<usize> {
-        self
-            .queued(turn)
+        self.queued(turn)
             .map(|t| t.prompt_ids.len())
             .or_else(|| self.active_of(turn).map(|a| a.prompt_ids.len()))
     }
@@ -23,18 +22,11 @@ impl TurnLedger {
     /// 单 turn 的**实际生成预算**（submit 夹紧后的值；`Accepted` 如实带出）。
     /// 排队/活跃两侧都查；不存在 = `None`。
     pub fn turn_max_new(&self, turn: u64) -> Option<usize> {
-        self
-            .queue
+        self.queue
             .iter()
             .find(|t| t.id == turn)
             .map(|t| t.spec.max_new)
-            .or_else(|| {
-                self
-                    .active
-                    .iter()
-                    .find(|a| a.id == turn)
-                    .map(|a| a.max_new)
-            })
+            .or_else(|| self.active.iter().find(|a| a.id == turn).map(|a| a.max_new))
     }
     /// 拒绝分桶快照（会话, 码, 次数；按次数降序，最多 `limit` 条）
     // 结构性豁免(2026-11-02 clippy 清理):排序键是复合比较(多字段/方向混合),抽 key 会丢掉可读性
@@ -85,14 +77,12 @@ impl TurnLedger {
     /// session（客户端在 `Accepted` 之前就断了）。调用方据此挑**接收方已关**的
     /// 那一条，而不是盲取消活跃 turn（否则会误杀上一条请求）。
     pub fn session_turns(&self, session: u64) -> Vec<u64> {
-        self
-            .active
+        self.active
             .iter()
             .filter(|a| a.session_id == session)
             .map(|a| a.id)
             .chain(
-                self
-                    .queue
+                self.queue
                     .iter()
                     .filter(|t| t.session_id == session)
                     .map(|t| t.id),
@@ -108,12 +98,9 @@ impl TurnLedger {
     /// 为什么"按位置取第一个"就够：同一会话的多个排队 turn 里，最靠前的那个
     /// 总是先被选中（前面的位置优先），所以不存在"后一个抢跑"。
     pub(crate) fn startable_queue_idx(&self) -> Option<usize> {
-        self.queue.iter().position(|t| {
-            !self
-                .active
-                .iter()
-                .any(|a| a.session_id == t.session_id)
-        })
+        self.queue
+            .iter()
+            .position(|t| !self.active.iter().any(|a| a.session_id == t.session_id))
     }
     /// **活跃 session 集合**（盘层 session 感知淘汰输入；纯 host）。
     pub(crate) fn active_session_ids(&self) -> Vec<u64> {
@@ -135,17 +122,14 @@ impl TurnLedger {
     /// 当前活跃 turn id(actor 侧"该发缓存纠正帧了吗"判据)
     pub fn active_turn_id(&self) -> Option<u64> {
         // B5.1:多活跃时给“本步执行 turn”;批动作(未选)= 活跃首
-        self
-            .executing
-            .or_else(|| self.active.first().map(|a| a.id))
+        self.executing.or_else(|| self.active.first().map(|a| a.id))
     }
     /// **全部在册 turn**（活跃在前、排队在后；断流扫描用）。
     ///
     /// 旧服务面只查 `active_turn_id()`（执行 turn / 活跃首）⇒ 多活跃档里
     /// 第二个/排队中的 turn 断流后不会被发现，资源一直挂到自然结束。
     pub(crate) fn live_turn_ids(&self) -> impl Iterator<Item = u64> + '_ {
-        self
-            .active
+        self.active
             .iter()
             .map(|a| a.id)
             .chain(self.queue.iter().map(|t| t.id))
@@ -154,17 +138,6 @@ impl TurnLedger {
     //
     // 为什么要有：fold/合批的恒等门必须"唯一变量"——同一 boot、同一权重，
     // 只切 fold 路径/合批开关，逐 token 比。编译期常量做不到单 boot A/B。
-    /// 当前活跃 turn 的容量票（P0-4；exec 子模块的块表增长入口用）。
-    pub(crate) fn grant_of_session(&self, session: u64) -> Result<owl_store::ReservationId> {
-        self
-            .active
-            .iter()
-            .find(|a| a.session_id == session)
-            .map(|a| a.grant)
-            .ok_or_else(|| ModelError::EngineInvariant {
-                what: format!("会话 {session:#x} 无活跃 turn 的 Grant"),
-            })
-    }
 }
 
 impl TurnLedger {
@@ -263,177 +236,6 @@ impl TurnLedger {
 }
 
 impl TurnLedger {
-    /// 活跃 turn 数(B5.1 多活跃;服务面灌流测量读 —— 并发是否真进引擎)。
-    /// **空闲会话的最新持久快照锚点**（跨会话保护面；ABA/多会话压力）。
-    ///
-    /// 只保护每个**无活跃/排队 turn**会话的最后一个 Durable 快照：允许
-    /// 逐 History，但不许把别人的尾锚点逐空。否则 B/C 进场后 A 的 KV
-    /// 单独留在宿主/盘上也不可组合，回到 A 只能冷灌。
-    pub(crate) fn idle_session_snap_anchors<D: owl_iface::contract::DeviceClient>(
-        &self,
-        store: &Store,
-        device: &crate::engine::DeviceSet<D>,
-    ) -> Vec<owl_store::SnapKey> {
-        use std::collections::HashSet;
-        let busy: HashSet<u64> = self
-            .active
-            .iter()
-            .map(|a| a.session_id)
-            .chain(self.queue.iter().map(|t| t.session_id))
-            .collect();
-        // 给活跃 turn 的旧尾/本次捕获**留出至少一个设备槽**：若把 4 槽全
-        // 划给 idle 锚点，新会话/新尾的 capture 会因无受害者可选而被静默跳过，
-        // 下一轮追问自然 cached=0（8135 多会话现场：短会话抢跑后长会话只剩旧点）。
-        let active_last = self
-            .active
-            .iter()
-            .filter(|a| a.last_snap.is_some())
-            .count();
-        let cap = device
-            .snap_capacity()
-            .saturating_sub(1 + active_last);
-        if cap == 0 {
-            return Vec::new();
-        }
-        // **LRU 最近优先**：会话表是 HashMap，旧实现 `.take(cap)` 取到的是
-        // 随机几条会话；多会话轮转时正在追问的那条会话锚点会被漏保护，
-        // 随后被别的会话 capture 挤掉（fetch 不回来 ⇒ 整段重算）。
-        let mut idle: Vec<(u64, u64, owl_store::SnapKey)> = store
-            .iter_sessions()
-            .filter(|s| !busy.contains(&s.id) && !s.tokens.is_empty())
-            .filter_map(|s| {
-                store
-                    .session_persistent_snap_at(s.id)
-                    .map(|(_, k)| (s.id, s.last_use, k))
-            })
-            .collect();
-        idle.sort_by_key(|(id, last_use, _)| (std::cmp::Reverse(*last_use), *id));
-        idle.truncate(cap);
-        idle.into_iter().map(|(_, _, k)| k).collect()
-    }
-}
-
-impl TurnLedger {
-    /// 收集 turn 账的**事实**（布局键/锚点）；不枚举保护 block。
-    fn protect_turn_facts(
-        &self,
-    ) -> (
-        Vec<owl_store::ProtectTurnFact>, // FIXME: 你这里为什么要使用这个类型 ProtectTurnFact？你暴露是不是？你想想，是不是暴露了过多的东东西到这个engine模块啊？你engine模块是不是僭越了？
-        Vec<owl_store::ProtectTurnFact>,
-    ) {
-        let active = self
-            .active
-            .iter()
-            .map(|a| owl_store::ProtectTurnFact {
-                session: a.session_id,
-                msg_snap_keys: a.msg_snap_keys.clone(),
-                last_snap: a.last_snap,
-                reuse_snap: a.reuse_snap,
-            })
-            .collect();
-        let queued = self
-            .queue
-            .iter()
-            .map(|t| owl_store::ProtectTurnFact {
-                session: t.session_id,
-                msg_snap_keys: t.msg_snap_keys.clone(),
-                last_snap: None,
-                reuse_snap: None,
-            })
-            .collect();
-        (active, queued)
-    }
-
-    /// 当前排队 turn 的前缀匹配事实（只报原始 prompt/位置/图像账；
-    /// 块指纹与保护名单由 store 算）。
-    pub(crate) fn queued_prompt_fact(&self, turn: u64) -> Option<owl_store::ProtectPromptFact<'_>> {
-        let t = self.queue.iter().find(|t| t.id == turn)?;
-        if t.prompt_ids.is_empty() {
-            return None;
-        }
-        Some(owl_store::ProtectPromptFact {
-            session: t.session_id,
-            prompt_ids: &t.prompt_ids,
-            img_spans: &t.img_spans,
-            positions: &t.positions,
-            positions_gap: t.positions_gap,
-            deletion_first_a: t.deletion.as_ref().and_then(|d| d.first()).map(|f| f.a),
-            deletion_ranges: t
-                .deletion
-                .as_ref()
-                .map(|d| d.ranges.as_slice())
-                .unwrap_or(&[]),
-        })
-    }
-
-    /// **准入/保洁的请求作用域保护面**：engine 只报事实，保护 block/snapshot
-    /// 名单由 store 的准入保护钩子决定。
-    ///
-    /// 生产路径已改走 `Store::plan_admission_for_request`（保护面 + 准入
-    /// dry-run 同源一次算完）；本方法保留给引擎内测试直接验证保护面。
-    #[cfg(test)]
-    pub(crate) fn admission_protect(
-        &self,
-        bank: &mut owl_store::Store,
-        page: usize,
-        prefix_cache: bool,
-        turn: u64,
-    ) -> Result<owl_store::Protected> {
-        let (active, queued) = self.protect_turn_facts();
-        let queued_prompt = self.queued_prompt_fact(turn);
-        Ok(bank.protect_admission(page, prefix_cache, &active, &queued, queued_prompt)?)
-    }
-
-    /// **保洁面保护**（pool_housekeeping）：store 算保护名单，并自行追加
-    /// 最近/空闲锚点；engine 不 pin block。
-    #[allow(clippy::too_many_arguments)] // 显式参数按契约展开
-    pub(crate) fn housekeeping_protect(
-        &self,
-        bank: &mut owl_store::Store,
-        page: usize,
-        prefix_cache: bool,
-        turn: Option<u64>,
-        need_why: owl_store::NeedWhy,
-        extra_snaps: &[owl_store::SnapKey],
-        snap_capacity: usize,
-    ) -> Result<owl_store::Protected> {
-        let (active, queued) = self.protect_turn_facts();
-        let queued_prompt = turn.and_then(|id| self.queued_prompt_fact(id));
-        Ok(bank.protect_housekeeping(
-            page,
-            prefix_cache,
-            &active,
-            &queued,
-            queued_prompt,
-            need_why,
-            extra_snaps,
-            snap_capacity,
-        )?)
-    }
-
-    /// **只保护当前 busy 会话事实 + 显式额外链/快照**（turn 启动/回灌面）。
-    pub(crate) fn busy_protect(
-        &self,
-        bank: &mut owl_store::Store,
-        extra_chains: &[owl_store::ChainHash],
-        extra_snaps: &[owl_store::SnapKey],
-    ) -> Result<owl_store::Protected> {
-        let (active, queued) = self.protect_turn_facts();
-        Ok(bank.protect_busy(&active, &queued, extra_chains, extra_snaps)?)
-    }
-
-    /// 给 store 提供 turn 事实（用于 `protected_snaps_for_drop`）。
-    pub(crate) fn protect_turn_facts_for_store(
-        &self,
-    ) -> (
-        Vec<owl_store::ProtectTurnFact>,
-        Vec<owl_store::ProtectTurnFact>,
-    ) {
-        self.protect_turn_facts()
-    }
-}
-
-impl TurnLedger {
     pub(crate) fn active_is_empty(&self) -> bool {
         self.active.is_empty()
     }
@@ -473,45 +275,14 @@ impl TurnLedger {
     pub(crate) fn clear_admit_wait(&mut self) {
         self.admit_wait = None;
     }
-    pub(crate) fn note_finished(&mut self, turn: u64) {
-        self.admission.note_finished(turn);
-    }
-
-    pub(crate) fn note_rejected(
-        &mut self,
-        session: u64,
-        now_ms: u64,
-        reason: crate::sched::Reason,
-    ) {
-        self.admission.note_rejected(session, now_ms, reason);
-    }
-
-    pub(crate) fn note_started(&mut self, facts: &crate::sched::TurnFacts) {
-        self.admission.note_started(facts);
-    }
-
     pub(crate) fn push_event(&mut self, event: crate::sched::turn::TurnEvent) {
         self.pending_events.push_back(event);
     }
 
-    pub(crate) fn pick_decode_turn(
-        &mut self,
-        facts: &[crate::sched::TurnFacts],
-    ) -> Option<u64> {
+    pub(crate) fn pick_decode_turn(&mut self, facts: &[crate::sched::TurnFacts]) -> Option<u64> {
         self.phase.pick_decode_turn(facts)
     }
 
-    pub(crate) fn decide_slots(
-        &mut self,
-        limits: &crate::sched::Limits,
-        store: &owl_store::StoreFacts,
-        head: &crate::sched::TurnFacts,
-        now_ms: u64,
-    ) -> crate::sched::Verdict {
-        self
-            .admission
-            .decide_slots(limits, store, head, now_ms)
-    }
 }
 
 impl TurnLedger {
@@ -532,21 +303,22 @@ impl TurnLedger {
         self.queue.remove(pos)
     }
 
-    pub(crate) fn retain_events(&mut self, mut f: impl FnMut(&crate::sched::turn::TurnEvent) -> bool) {
+    pub(crate) fn retain_events(
+        &mut self,
+        mut f: impl FnMut(&crate::sched::turn::TurnEvent) -> bool,
+    ) {
         self.pending_events.retain(|e| f(e));
     }
 
     pub(crate) fn active_id_for_session(&self, session: u64) -> Option<u64> {
-        self
-            .active
+        self.active
             .iter()
             .find(|a| a.session_id == session)
             .map(|a| a.id)
     }
 
     pub(crate) fn queued_id_for_session(&self, session: u64) -> Option<u64> {
-        self
-            .queue
+        self.queue
             .iter()
             .find(|t| t.session_id == session)
             .map(|t| t.id)
@@ -559,8 +331,7 @@ impl TurnLedger {
     }
 
     pub(crate) fn busy_session_ids(&self) -> std::collections::HashSet<u64> {
-        self
-            .active
+        self.active
             .iter()
             .map(|a| a.session_id)
             .chain(self.queue.iter().map(|t| t.session_id))
@@ -579,7 +350,9 @@ impl TurnLedger {
         self.pending_events.pop_front()
     }
 
-    pub(crate) fn take_events(&mut self) -> std::collections::VecDeque<crate::sched::turn::TurnEvent> {
+    pub(crate) fn take_events(
+        &mut self,
+    ) -> std::collections::VecDeque<crate::sched::turn::TurnEvent> {
         std::mem::take(&mut self.pending_events)
     }
 
@@ -608,14 +381,6 @@ impl TurnLedger {
         self.active().ok().map(|a| a.fed)
     }
 
-    pub(crate) fn admission_capacity(
-        &self,
-        limits: &crate::sched::Limits,
-        store: &owl_store::StoreFacts,
-        facts: &crate::sched::TurnFacts,
-    ) -> crate::sched::Capacity {
-        self.admission.capacity(limits, store, &[], facts)
-    }
 
     pub(crate) fn queued_session_ids(&self) -> impl Iterator<Item = u64> + '_ {
         self.queue.iter().map(|t| t.session_id)
@@ -625,5 +390,31 @@ impl TurnLedger {
 impl Default for TurnLedger {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl<D: DeviceClient> crate::engine::Engine<D> {
+    /// **把当前活跃 turn 快照事实同步给 store**（store 自持 active/queued 账）。
+    ///
+    /// 多活跃批相位里 `active_turn()` 没有执行选择器会报错；这里按活跃集
+    /// 逐个同步，确保每个 active turn 的保护面都与 engine 账一致。
+    pub(crate) fn sync_active_turn_gate(&mut self) {
+        let snaps: Vec<_> = self
+            .ingress
+            .actives()
+            .map(|a| {
+                (
+                    a.id,
+                    a.session_id,
+                    a.msg_snap_keys.clone(),
+                    a.last_snap,
+                    a.reuse_snap,
+                )
+            })
+            .collect();
+        for (id, session, keys, last_snap, reuse_snap) in snaps {
+            self.store
+                .note_turn_active(id, session, &keys, last_snap, reuse_snap);
+        }
     }
 }

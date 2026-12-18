@@ -117,7 +117,7 @@ pub fn embed_plan_of(eq: owl_shared::config::EmbedQuant) -> Option<owl_models::m
     }
 }
 pub use graph_plan::{GraphPlan, GraphPlanDesc, PlanOutcome};
-pub use sched::turn::Ingress;
+pub use sched::turn::TurnLedger;
 pub use engine::{DeviceSet, Engine, Telemetry, TokenizeReply};
 pub use service::{
     BatchStatsSnapshot, BootSpec, Booted, DeviceOpts, DiagSnapshot, EngineClient, EngineService,

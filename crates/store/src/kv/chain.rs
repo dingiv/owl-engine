@@ -21,9 +21,9 @@
 //! **这一份**实现 —— 两处实现 = 两套身份,迟早对不上(HARD 门:
 //! 游标 ≡ 缓存哈希链,见 `tree.rs` 测试与 engine 侧回归)。
 
-use crate::id::ChainHash;
+use crate::utils::id::ChainHash;
 #[cfg(test)]
-use crate::id::TOKENS_PER_BLOCK;
+use crate::utils::id::TOKENS_PER_BLOCK;
 
 /// **块的多模态内容指纹**(该块覆盖的图像内容的 64 位摘要;0 = 无图像)。
 ///
@@ -94,6 +94,23 @@ pub fn tail_hash(
         parent = hash_block(parent, block, tags.get(i).copied().unwrap_or(0));
     }
     Some(parent)
+}
+
+impl ChainHash {
+    /// **块内容身份**（`parent → block tokens` 的父链哈希；公开入口）。
+    pub fn hash_block(parent: ChainHash, tokens: &[u32], tag: BlockTag) -> ChainHash {
+        hash_block(parent, tokens, tag)
+    }
+
+    /// **链尾内容身份**（从零逐块算；一次性入口，热路径用 [`ChainCursor`]）。
+    pub fn tail_hash(
+        tokens: &[u32],
+        block_tokens: usize,
+        full_blocks: usize,
+        tags: &[BlockTag],
+    ) -> Option<ChainHash> {
+        tail_hash(tokens, block_tokens, full_blocks, tags)
+    }
 }
 
 /// 链哈希游标(**懒惰推进**;会话级状态,生命周期跟随链)。

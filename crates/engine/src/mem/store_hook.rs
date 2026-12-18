@@ -255,7 +255,7 @@ impl StoreHook {
     /// 计数先落账，不把错误吞成正常标签。
     pub(crate) fn label(&self) -> &'static str {
         match self {
-            Self::Acquire(Acquire::Capacity { need, .. }) => match need.why {
+            Self::Acquire(Acquire::Capacity { need, .. }) => match need.why() {
                 owl_store::NeedWhy::Admit => "acquire.admit",
                 owl_store::NeedWhy::Grow => "acquire.grow",
                 _ => "acquire.invalid",

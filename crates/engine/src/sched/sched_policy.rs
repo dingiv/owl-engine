@@ -16,8 +16,8 @@
 //! ```text
 //! ┌─────────────── Admission（准入）───────────────┐   ┌────────── PhaseSched（相位）──────────┐
 //! │ 输入: StoreFacts + 队首/活跃 TurnFacts           │   │ 输入: &[TurnFacts]（相位/欠账）        │
-//! │ 状态: 会话守卫 / 退避表(页账在 store Grant)     │   │ 状态: rr 游标 / 距上一片 prefill 的拍数 │
-//! │ 输出: Admit | Hold | Reject{reason,retry_after}  │   │ 输出: Plan{kind, turn}                 │
+//! │ 状态: 无（会话守卫/退避/页账都在 store）         │   │ 状态: rr 游标 / 距上一片 prefill 的拍数 │
+//! │ 输出: 容量快照；门控判决由 store 给               │   │ 输出: Plan{kind, turn}                 │
 //! │ 律: A1..A4（见下）                               │   │ 律: P1..P4（见下）                     │
 //! └──────────────────────────────────────────────────┘   └────────────────────────────────────────┘
 //! ```
@@ -26,10 +26,10 @@
 //!
 //! # 不变式
 //!
-//! ## 准入（Admission）
-//! - **A1 单一放行口**：引擎先问本模块 `decide_slots`（槽位/同会话/退避），
-//!   再问 store `plan_admission`（完整预算/腾位）；两边都 `Admit` 才启动。
-//!   其它路径不得自行判定"容量够"。
+//! ## 准入（门控已下沉 store）
+//! - **A1 单一放行口**：引擎先问 store 的准入门控（`admission_gate_check`：
+//!   槽位/同会话/退避），再问 store `plan_admission`（完整预算/腾位）；两边都
+//!   `Admit` 才启动。其它路径不得自行判定"容量够"。
 //! - **A2 内存口径归 store**：租约/地板/腾位计划由 `plan_admission` /
 //!   `ReservationLedger` 持有；本模块只读 `StoreFacts.in_flight_turns`，
 //!   不再算第二套 `need_pages`。
@@ -52,7 +52,7 @@
 //!
 //! ```text
 //! schedule:
-//!   decide_slots(store_facts, head, now)        // 先判槽位/会话/退避
+//!   store.admission_gate_check(...)             // 先判槽位/会话/退避
 //!   store.plan_admission(floor, ctx, ...)       // 再纯 dry-run，判完整预算/腾位
 //!     ├ Admit    -> store.commit_admission(实际值) -> start
 //!     ├ EvictThen-> engine 执行 plan_need/swap -> 重新 plan
@@ -62,7 +62,6 @@
 //! ```
 
 use owl_store::StoreFacts;
-use std::collections::{BTreeMap, BTreeSet};
 
 // ===========================================================================
 // §1 静态几何（boot 派生一次；由引擎注入）
@@ -278,7 +277,7 @@ impl TurnFacts {
 }
 
 // ===========================================================================
-// §3 准入状态机（Admission）
+// §3 准入容量快照（门控状态机已下沉 store）
 // ===========================================================================
 
 /// 容量快照（诊断/门用；一次判定的中间结果，纯值）
@@ -337,179 +336,43 @@ pub enum Verdict {
     Reject { reason: Reason, retry_after_ms: u32 },
 }
 
-/// 准入状态机
+/// **本轮生成预算**（token；2026-11-16 用户裁决）。
 ///
-/// **页账不在这里**：`reserved_pages`/`in_flight_turns` 由 store 的
-/// `ReservationLedger` 注入 `StoreFacts`；本状态机只保留会话守卫与退避。
-#[derive(Debug, Default)]
-pub struct Admission {
-    /// 会话 → 在场 turn（同会话并发守卫；值 = turn id）
-    sess_turn: BTreeMap<u64, u64>,
-    /// 退避表：会话 → 最近一次拒绝时刻（毫秒；防打摆子）
-    backoff: BTreeMap<u64, u64>,
-    /// 已放行的 turn 集合（幂等；重复 `Admit` 不允许）
-    once: BTreeSet<u64>,
-}
-
-impl Admission {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// **本轮生成预算**（token；2026-11-16 用户裁决）。
-    ///
-    /// 不再"按剩余空间反推封顶"：预算在 submit 时定死 = `min(max_generation_length,
-    /// max_context_length − prompt)`，由 [`TurnFacts::max_new`] 带进 store `plan_admission`。
-    /// **本函数只作诊断/历史对照**；生产放行由 store plan 决定，不切在跑者份额。
-    ///
-    /// `running` = 活跃 turn（它们已占预留）；`incoming` = 待判 turn。
-    pub fn capacity(
-        &self,
-        l: &Limits,
-        s: &StoreFacts,
-        running: &[TurnFacts],
-        incoming: &TurnFacts,
-    ) -> Capacity {
-        // **页账单源 = store**（`reserved_pages` 就是在跑 turn 的预留;不许再
-        // 叠加 `running` 的 need —— 那会双算（本骨架第一版就踩了,测试抓到））。
-        let used_pages = s.reserved_pages;
-        let usable = s.usable_pages(l.reserve_pages);
-        let n_slots = l.max_batch.min(l.gdn_slots).max(1);
-        // 预留 = 整份预算（prompt 新增段 + 生成预算）；不再有"按剩余反推"。
-        let per_turn = incoming.need_pages(l).max(1);
-        let n_mem = if !l.oversub {
-            usable / per_turn
-        } else {
-            // 超卖档：设备工作集之外的空间要落宿主/磁盘 ⇒ 两腿取小
-            let offload = incoming.offload_pages(l).max(1);
-            let n_host = (s.host_free_pages.saturating_add(s.disk_free_pages)) / offload;
-            (usable / per_turn).min(n_host)
-        };
-        // `running` 的用途 = 诊断（最大在跑 turn 的尺寸;门/日志读）
-        let largest_running = running.iter().map(|t| t.need_pages(l)).max().unwrap_or(0);
-        glue(capacity_result(
-            n_slots,
-            n_mem,
-            used_pages,
-            usable,
-            largest_running,
-        ))
-    }
-
-    /// **生产放行判定**：只做槽位/同会话/退避；内存是否够由 store 的
-    /// `plan_admission` 决定（scheduler 先调本函数，再 plan/commit）。
-    pub fn decide_slots(
-        &mut self,
-        l: &Limits,
-        s: &StoreFacts,
-        head: &TurnFacts,
-        now_ms: u64,
-    ) -> Verdict {
-        // ① 同会话守卫（引擎不变量：同会话两 turn 会共享 KV/GDN = 互踩）
-        // **只排队，不拒绝**：唯一允许拒服务的是资源不足；同会话串行是
-        // 调度顺序，不是失败。等前一个 turn 收口后本 turn 自然放行。
-        if let Some(t) = self.sess_turn.get(&head.session) {
-            if *t != head.turn {
-                return Verdict::Hold;
-            }
-        }
-        // ② 槽位（并发上限 = min(max_batch, gdn_slots)）
-        let n_slots = l.max_batch.min(l.gdn_slots).max(1);
-        if s.in_flight_turns >= n_slots {
-            return Verdict::Hold;
-        }
-        // ③ 退避（同会话刚被拒过 ⇒ 本拍不重判）
-        if let Some(ts) = self.backoff.get(&head.session) {
-            if now_ms.saturating_sub(*ts) < 200 {
-                return Verdict::Hold;
-            }
-        }
-        Verdict::Admit
-    }
-
-    /// **测试/诊断专用**：旧的“槽位 + 容量”判决，保留为历史对照。
-    /// 生产路径走 [`Self::decide_slots`] + store `plan_admission`。
-    #[cfg(test)]
-    pub fn decide(
-        &mut self,
-        l: &Limits,
-        s: &StoreFacts,
-        running: &[TurnFacts],
-        head: &TurnFacts,
-        now_ms: u64,
-    ) -> Verdict {
-        // ① 同会话守卫（同 decide_slots：串行 = 排队，不是拒绝）
-        if let Some(t) = self.sess_turn.get(&head.session) {
-            if *t != head.turn {
-                return Verdict::Hold;
-            }
-        }
-        // ② 槽位 / 预算装得下吗（**整份预算**：上下文 + 最大输出长度）
-        let cap = self.capacity(l, s, running, head);
-        let need = head.need_pages(l);
-        if need > cap.usable_pages {
-            return Verdict::Reject {
-                reason: Reason::NoMemory {
-                    need_pages: need,
-                    free_pages: cap.usable_pages,
-                },
-                retry_after_ms: 1000,
-            };
-        }
-        // **超卖档：宿主/磁盘腿**（被挤出去的上下文必须有地方落）
-        if l.oversub {
-            let off = head.offload_pages(l);
-            // **宿主腿**:空闲 + **已驻留** 都算可用 —— 前缀命中的块在宿主里
-            // 已经是同一份内容(`offload_pages` 按整链算 ⇒ 不加上就双算)。
-            // 真放不下时 store 的下沉会响亮 `Exhausted`(不静默),所以这里不必保守到拒。
-            let host = s
-                .host_free_pages
-                .saturating_add(s.host_used_pages)
-                .saturating_add(s.disk_free_pages);
-            if off > host {
-                return Verdict::Reject {
-                    reason: Reason::NoMemory {
-                        need_pages: off,
-                        free_pages: host,
-                    },
-                    retry_after_ms: 1000,
-                };
-            }
-        }
-        if s.in_flight_turns >= cap.n_slots {
-            return Verdict::Hold; // 槽满但内存够 ⇒ 排队（不是失败）
-        }
-        // ③ 退避（同会话刚被拒过 ⇒ 本拍不重判，避免同一拍反复出队/入队）
-        if let Some(ts) = self.backoff.get(&head.session) {
-            if now_ms.saturating_sub(*ts) < 200 {
-                return Verdict::Hold;
-            }
-        }
-        Verdict::Admit
-    }
-
-    /// 引擎在**真正起 turn 后**回报（会话守卫/幂等；页账由 store grant 记）。
-    pub fn note_started(&mut self, t: &TurnFacts) {
-        if self.once.insert(t.turn) {
-            self.sess_turn.insert(t.session, t.turn);
-        }
-    }
-
-    /// 引擎在 turn 终了（complete/abandon/拒）后回报（会话守卫归还）。
-    pub fn note_finished(&mut self, turn: u64) {
-        self.once.remove(&turn);
-        self.sess_turn.retain(|_, t| *t != turn);
-    }
-
-    /// 记账拒绝（供退避用；服务面/引擎在拒时调用）。
-    pub fn note_rejected(&mut self, session: u64, now_ms: u64, reason: Reason) {
-        let _ = reason;
-        self.backoff.insert(session, now_ms);
-    }
-
-    pub fn in_flight(&self) -> usize {
-        self.once.len()
-    }
+/// 不再"按剩余空间反推封顶"：预算在 submit 时定死 = `min(max_generation_length,
+/// max_context_length − prompt)`，由 [`TurnFacts::max_new`] 带进 store `plan_admission`。
+/// **本函数只作诊断/历史对照**；生产放行由 store plan 决定，不切在跑者份额。
+///
+/// `running` = 活跃 turn（它们已占预留）；`incoming` = 待判 turn。
+pub fn capacity(
+    l: &Limits,
+    s: &StoreFacts,
+    running: &[TurnFacts],
+    incoming: &TurnFacts,
+) -> Capacity {
+    // **页账单源 = store**（`reserved_pages` 就是在跑 turn 的预留;不许再
+    // 叠加 `running` 的 need —— 那会双算（本骨架第一版就踩了,测试抓到））。
+    let used_pages = s.reserved_pages;
+    let usable = s.usable_pages(l.reserve_pages);
+    let n_slots = l.max_batch.min(l.gdn_slots).max(1);
+    // 预留 = 整份预算（prompt 新增段 + 生成预算）；不再有"按剩余反推"。
+    let per_turn = incoming.need_pages(l).max(1);
+    let n_mem = if !l.oversub {
+        usable / per_turn
+    } else {
+        // 超卖档：设备工作集之外的空间要落宿主/磁盘 ⇒ 两腿取小
+        let offload = incoming.offload_pages(l).max(1);
+        let n_host = (s.host_free_pages.saturating_add(s.disk_free_pages)) / offload;
+        (usable / per_turn).min(n_host)
+    };
+    // `running` 的用途 = 诊断（最大在跑 turn 的尺寸;门/日志读）
+    let largest_running = running.iter().map(|t| t.need_pages(l)).max().unwrap_or(0);
+    glue(capacity_result(
+        n_slots,
+        n_mem,
+        used_pages,
+        usable,
+        largest_running,
+    ))
 }
 
 /// 小工具：把中间量装进 [`Capacity`]（保持结构体字段全显式）
@@ -1012,7 +875,7 @@ mod tests {
         assert_eq!(t.reusable_prefix(), 900);
         assert_eq!(t.incremental_prompt(), 100);
         assert_eq!(t.need_pages(&l), 10, "300 新增 tok / 32 = 10 页");
-        let c = Admission::new().capacity(&l, &s, &[], &t);
+        let c = capacity(&l, &s, &[], &t);
         assert_eq!(c.n_mem, 1, "20 页池装得下一份 10 页的预留");
     }
 
@@ -1021,15 +884,14 @@ mod tests {
     #[test]
     fn non_oversub_capacity_follows_ctx() {
         let l = limits_non_oversub();
-        let a = Admission::new();
         let s = store(520, 0);
         let t = turn(1, 10, 4096, 4096);
         assert_eq!(t.need_pages(&l), 256);
-        let cap = a.capacity(&l, &s, &[], &t);
+        let cap = capacity(&l, &s, &[], &t);
         assert_eq!(cap.n_mem, 2);
         let big = turn(2, 11, 8192, 8192);
         assert_eq!(big.need_pages(&l), 512);
-        let cap = a.capacity(&l, &s, &[], &big);
+        let cap = capacity(&l, &s, &[], &big);
         assert_eq!(cap.n_mem, 1);
         // 两路 half ctx 已在跑（store 已记 512 页预留）⇒ 新人放不下
         let running = [turn(1, 10, 4096, 4096), turn(2, 11, 4096, 4096)];
@@ -1038,7 +900,7 @@ mod tests {
             reserved_pages: 512,
             ..Default::default()
         };
-        let cap = a.capacity(&l, &busy, &running, &turn(3, 12, 4096, 4096));
+        let cap = capacity(&l, &busy, &running, &turn(3, 12, 4096, 4096));
         assert_eq!(cap.n_mem, 0, "两份已占满 512 页，第三个不许进");
         assert_eq!(cap.largest_running_pages, 256, "诊断面:最大在跑预留");
     }
@@ -1047,90 +909,17 @@ mod tests {
     #[test]
     fn oversub_capacity_ignores_ctx() {
         let l = limits_oversub();
-        let a = Admission::new();
         let s = store(1016, 0);
         let small = turn(1, 10, 2048, 2048);
         let huge = turn(2, 11, 200_000, 8192);
         assert_eq!(small.need_pages(&l), 64);
         assert_eq!(huge.need_pages(&l), 64, "超卖:只驻工作集");
-        assert_eq!(a.capacity(&l, &s, &[], &small).n_mem, 15);
-        assert_eq!(a.capacity(&l, &s, &[], &huge).n_mem, 15);
+        assert_eq!(capacity(&l, &s, &[], &small).n_mem, 15);
+        assert_eq!(capacity(&l, &s, &[], &huge).n_mem, 15);
     }
 
-    /// 准入：内存够 ⇒ 放行；槽满 ⇒ Hold（不是拒绝）；同会话 ⇒ 拒；在跑者不被挤。
-    #[test]
-    fn admission_verdicts_are_explicit() {
-        let l = limits_non_oversub();
-        let s = store(520, 0);
-        let mut a = Admission::new();
-        let t1 = turn(1, 10, 4096, 4096); // 256 页
-        assert_eq!(a.decide(&l, &s, &[], &t1, 0), Verdict::Admit);
-        a.note_started(&t1);
-        // 同会话第二 turn ⇒ Hold（排队，不是拒绝）
-        let dup = turn(2, 10, 1024, 1024);
-        assert_eq!(a.decide(&l, &s, &[t1], &dup, 0), Verdict::Hold);
-        // 新会话 + 槽位还有 1 个 ⇒ Admit（页账由 store 注入:第一人已占 256）
-        let s1 = StoreFacts {
-            free_pages: 264,
-            reserved_pages: 256,
-            in_flight_turns: 1,
-            ..Default::default()
-        };
-        let t2 = turn(3, 11, 1024, 1024); // 64 页
-        assert_eq!(a.decide(&l, &s1, &[t1], &t2, 0), Verdict::Admit);
-        a.note_started(&t2);
-        // 槽位满（2）⇒ 第三人 Hold（内存仍够:320/512）
-        let s2 = StoreFacts {
-            free_pages: 200,
-            reserved_pages: 320,
-            in_flight_turns: 2,
-            ..Default::default()
-        };
-        let t3 = turn(4, 12, 1024, 1024);
-        assert_eq!(a.decide(&l, &s2, &[t1, t2], &t3, 0), Verdict::Hold);
-        // 在跑者终了 ⇒ 名额与预留一起回来（剩第二人的 64 页）
-        a.note_finished(1);
-        assert_eq!(a.in_flight(), 1);
-    }
-
-    /// **生产放行口**：`decide_slots` 只做会话/槽位/退避；内存由 store plan 管。
-    #[test]
-    fn decide_slots_checks_session_slots_and_backoff() {
-        let l = limits_non_oversub(); // max_batch = gdn_slots = 2
-        let mut a = Admission::new();
-        let t1 = turn(1, 10, 1024, 64);
-        assert_eq!(a.decide_slots(&l, &store(100, 0), &t1, 0), Verdict::Admit);
-        a.note_started(&t1);
-
-        // 同会话第二个 turn：会话守卫先于槽位，排队而非拒绝
-        let dup = turn(2, 10, 1024, 64);
-        assert_eq!(a.decide_slots(&l, &store(100, 0), &dup, 0), Verdict::Hold);
-
-        // 槽满：Hold，不是拒绝
-        let busy = StoreFacts {
-            in_flight_turns: 2,
-            ..store(100, 0)
-        };
-        assert_eq!(
-            a.decide_slots(&l, &busy, &turn(3, 11, 1024, 64), 0),
-            Verdict::Hold
-        );
-
-        // 退避窗口：200ms 内 Hold，过期后 Admit
-        a.note_rejected(11, 1_000, Reason::NoSlot);
-        assert_eq!(
-            a.decide_slots(&l, &store(100, 0), &turn(4, 11, 1024, 64), 1_199),
-            Verdict::Hold
-        );
-        assert_eq!(
-            a.decide_slots(&l, &store(100, 0), &turn(4, 11, 1024, 64), 1_200),
-            Verdict::Admit
-        );
-    }
-
-    /// **用户裁决门（2026-11-16；2026-11-17 A 修订口径）**：预算 =
-    /// 上下文 + 本请求输出上限，装不下 ⇒ 拒；**在跑者已预留的空间不会被
-    /// 新人挤占**（也不需要给新人留头寸 —— 它自己的预算先要装得下）。
+    /// **预算口径**：预算 = 上下文 + 本请求输出上限；容量按预留页计算，
+    /// 预算本身不被准入改写。
     #[test]
     fn budget_is_ctx_plus_max_output_and_not_squeezable() {
         let l = Limits {
@@ -1140,7 +929,6 @@ mod tests {
             reserve_pages: 8,
             ..Default::default()
         };
-        let mut a = Admission::new();
         // 200K 池 = 6250 页；可用 = 6242 页 = 199,744 tok
         let s0 = StoreFacts {
             free_pages: 6250,
@@ -1149,9 +937,8 @@ mod tests {
         // A：ctx 142K + 预算 50K ⇒ 6000 页
         let ta = turn(1, 10, 142_000, 50_000);
         assert_eq!(ta.need_pages(&l), 6000);
-        assert_eq!(a.decide(&l, &s0, &[], &ta, 0), Verdict::Admit);
-        a.note_started(&ta);
-        // B：ctx 300 + 预算 8192 ⇒ 266 页 > 剩余 242 ⇒ **拒**（不是挤压 A）
+        assert_eq!(capacity(&l, &s0, &[], &ta).n_mem, 1);
+        // B：ctx 300 + 预算 8192 ⇒ 266 页 > 剩余 242 ⇒ 容量 0
         let tb = turn(2, 11, 300, 8192);
         assert_eq!(tb.need_pages(&l), 266);
         let s1 = StoreFacts {
@@ -1160,34 +947,14 @@ mod tests {
             in_flight_turns: 1,
             ..Default::default()
         };
-        match a.decide(&l, &s1, &[ta], &tb, 0) {
-            Verdict::Reject {
-                reason:
-                    Reason::NoMemory {
-                        need_pages,
-                        free_pages,
-                    },
-                ..
-            } => {
-                assert_eq!((need_pages, free_pages), (266, 242));
-                assert_eq!(
-                    Reason::NoMemory {
-                        need_pages,
-                        free_pages
-                    }
-                    .code(),
-                    "no_memory"
-                );
-            }
-            other => panic!("预算装不下应拒，得到 {other:?}"),
-        }
+        let cap = capacity(&l, &s1, &[ta], &tb);
+        assert_eq!((cap.usable_pages, cap.n_mem), (242, 0));
         // A 终了 ⇒ 预留回来 ⇒ B 放行（B 的预算从来没被改写过）
-        a.note_finished(1);
         let s2 = StoreFacts {
             free_pages: 6250,
             ..Default::default()
         };
-        assert_eq!(a.decide(&l, &s2, &[], &tb, 0), Verdict::Admit);
+        assert!(capacity(&l, &s2, &[], &tb).n_mem >= 1);
         assert_eq!(tb.max_new, 8192, "预算不得被准入改写（不再有封顶）");
     }
 
@@ -1274,10 +1041,9 @@ mod scenario_tests {
     const SIM_PREFILL_CHUNK: usize = 64;
 
     /// 时间线模拟器：**每拍** = ①准入（队列→活跃）②相位（谁跑）③推进/终局。
-    /// 与引擎的调用序一致（`decide` → `note_started` → `phase.next` → 推进 → `note_finished`）。
+    /// 准入门控的会话守卫/退避已归 store；这里只模拟容量/槽位与相位时序。
     pub(super) struct Sim {
         l: Limits,
-        adm: Admission,
         ph: PhaseSched,
         queued: Vec<TurnFacts>,
         actives: Vec<TurnFacts>,
@@ -1298,7 +1064,6 @@ mod scenario_tests {
         pub(super) fn new(l: Limits, total_pages: usize) -> Self {
             Self {
                 l,
-                adm: Admission::new(),
                 ph: PhaseSched::new(),
                 queued: Vec::new(),
                 actives: Vec::new(),
@@ -1330,23 +1095,56 @@ mod scenario_tests {
             self.queued.push(t);
         }
 
+        /// 模拟准入判决：只看容量/超卖宿主腿/槽位（会话守卫/退避在 store 门控）。
+        fn decide(&self, s: &StoreFacts, head: &TurnFacts) -> Verdict {
+            let cap = capacity(&self.l, s, &self.actives, head);
+            let need = head.need_pages(&self.l);
+            if need > cap.usable_pages {
+                return Verdict::Reject {
+                    reason: Reason::NoMemory {
+                        need_pages: need,
+                        free_pages: cap.usable_pages,
+                    },
+                    retry_after_ms: 1000,
+                };
+            }
+            if self.l.oversub {
+                let off = head.offload_pages(&self.l);
+                let host = s
+                    .host_free_pages
+                    .saturating_add(s.host_used_pages)
+                    .saturating_add(s.disk_free_pages);
+                if off > host {
+                    return Verdict::Reject {
+                        reason: Reason::NoMemory {
+                            need_pages: off,
+                            free_pages: host,
+                        },
+                        retry_after_ms: 1000,
+                    };
+                }
+            }
+            if s.in_flight_turns >= cap.n_slots {
+                return Verdict::Hold;
+            }
+            Verdict::Admit
+        }
+
         /// 一拍；返回 false = 彻底空了（无人可跑）
         pub(super) fn step(&mut self) -> bool {
             self.now += 1;
             // ① 准入
             while let Some(head) = self.queued.first().copied() {
                 let s = self.store();
-                match self.adm.decide(&self.l, &s, &self.actives, &head, self.now) {
+                match self.decide(&s, &head) {
                     Verdict::Admit => {
                         // 预算在 submit 时定死（不再有"按剩余反推封顶"）
                         let t = self.queued.remove(0);
-                        self.adm.note_started(&t);
                         self.actives.push(t);
                     }
                     Verdict::Hold => break,
                     Verdict::Reject { reason, .. } => {
                         let t = self.queued.remove(0);
-                        self.adm.note_rejected(t.session, self.now, reason);
                         self.rejected.push((t.turn, reason));
                     }
                 }
@@ -1412,7 +1210,6 @@ mod scenario_tests {
                 .collect();
             for id in done {
                 self.actives.retain(|t| t.turn != id);
-                self.adm.note_finished(id);
                 self.finished.push(id);
             }
             true
@@ -1627,72 +1424,6 @@ mod edge_tests {
 
     // ── 准入：退避 / 会话互斥 / 幂等 ──────────────────────────────
 
-    /// 拒绝后立刻重试 = Hold（退避窗 200ms）；越过窗口 = Admit。
-    ///
-    /// 注：同会话在跑时的重试会先被 `SessionBusy` 拦住（优先级更高）；
-    /// 退避只对"**新会话**曾被临时拒（内存/槽位）"生效。
-    #[test]
-    fn reject_backoff_is_honored_then_expires() {
-        let l = l();
-        let s = store(6250, 0, 0);
-        let mut a = Admission::new();
-        let t = gen(1, 20, 100, 32);
-        a.note_rejected(
-            20,
-            5000,
-            Reason::NoMemory {
-                need_pages: 1,
-                free_pages: 0,
-            },
-        );
-        assert_eq!(
-            a.decide(&l, &s, &[], &t, 5100),
-            Verdict::Hold,
-            "退避窗内应 Hold"
-        );
-        assert_eq!(
-            a.decide(&l, &s, &[], &t, 5300),
-            Verdict::Admit,
-            "越过窗口应放行"
-        );
-    }
-
-    /// 同会话 exclusivity：A 在跑 ⇒ 同会话新 turn = SessionBusy；A 终了后放行。
-    #[test]
-    fn same_session_is_exclusive_until_finish() {
-        let l = l();
-        let s = store(6250, 0, 0);
-        let mut a = Admission::new();
-        let a1 = gen(1, 77, 1000, 64);
-        assert_eq!(a.decide(&l, &s, &[], &a1, 0), Verdict::Admit);
-        a.note_started(&a1);
-        let a2 = gen(2, 77, 500, 64);
-        assert_eq!(
-            a.decide(&l, &s, &[a1], &a2, 0),
-            Verdict::Hold,
-            "同会话应排队等待，不拒绝"
-        );
-        a.note_finished(1);
-        assert_eq!(
-            a.decide(&l, &s, &[], &a2, 10_000),
-            Verdict::Admit,
-            "前者终了后应放行"
-        );
-    }
-
-    /// note_started / note_finished 幂等（重复调用不许重复记账/下溢）。
-    #[test]
-    fn ledger_notes_are_idempotent() {
-        let mut a = Admission::new();
-        let t = gen(1, 10, 1000, 64);
-        a.note_started(&t);
-        a.note_started(&t);
-        assert_eq!(a.in_flight(), 1);
-        a.note_finished(1);
-        a.note_finished(1);
-        assert_eq!(a.in_flight(), 0);
-    }
-
     // ── 准入：容量算式边界 ───────────────────────────────────────
 
     /// prompt 恰好占满可用池 ⇒ 预算装不下 ⇒ 拒（不是"进来再夹生成"）。
@@ -1700,7 +1431,6 @@ mod edge_tests {
     fn prompt_that_fills_pool_is_rejected() {
         let l = l();
         let s = store(6250, 0, 0); // usable = 6242 页 = 199,744 tok
-        let mut a = Admission::new();
         // prompt = 199,744（= 恰好用满）⇒ cap 0
         let t = TurnFacts {
             turn: 1,
@@ -1714,13 +1444,7 @@ mod edge_tests {
             spec: false,
         };
         assert_eq!(t.need_pages(&l), 6244, "199,744 + 64 tok = 6244 页");
-        assert!(matches!(
-            a.decide(&l, &s, &[], &t, 0),
-            Verdict::Reject {
-                reason: Reason::NoMemory { .. },
-                ..
-            }
-        ));
+        assert_eq!(capacity(&l, &s, &[], &t).n_mem, 0);
     }
 
     /// 超卖档：生成预算**不占设备** ⇒ 预算再大也只按工作集算页。
@@ -1732,10 +1456,9 @@ mod edge_tests {
         l.chunk_pages = 32;
         let s = store(4, 0, 0); // 只剩 4 页，但超卖只看工作集
         let t = gen(1, 10, 200_000, 2_000_000);
-        let a = Admission::new();
         assert_eq!(t.need_pages(&l), 64, "超卖只看工作集 + chunk");
         assert_eq!(
-            a.capacity(&l, &s, &[], &t).n_mem,
+            capacity(&l, &s, &[], &t).n_mem,
             0,
             "但设备侧仍按工作集算不进来"
         );
@@ -1745,15 +1468,14 @@ mod edge_tests {
     #[test]
     fn cache_counts_but_reserve_is_subtracted() {
         let l = l();
-        let a = Admission::new();
         let t = gen(1, 10, 1024, 1024); // 64 页/人
         assert_eq!(
-            a.capacity(&l, &store(100, 0, 0), &[], &t).n_mem,
+            capacity(&l, &store(100, 0, 0), &[], &t).n_mem,
             1,
             "(100−8)/64 = 1"
         );
         assert_eq!(
-            a.capacity(&l, &store(100, 100, 0), &[], &t).n_mem,
+            capacity(&l, &store(100, 100, 0), &[], &t).n_mem,
             3,
             "(200−8)/64 = 3"
         );
@@ -1765,12 +1487,11 @@ mod edge_tests {
     #[test]
     fn n_eff_is_min_of_slots_and_memory() {
         let l = l();
-        let a = Admission::new();
         let huge = gen(1, 10, 32, 352); // 384 tok = 12 页
         let tiny = gen(2, 11, 32, 352);
-        let c = a.capacity(&l, &store(20, 0, 0), &[], &tiny); // usable 12 页 / 12 页
+        let c = capacity(&l, &store(20, 0, 0), &[], &tiny); // usable 12 页 / 12 页
         assert_eq!((c.n_slots, c.n_mem, c.n_eff), (2, 1, 1), "内存成为瓶颈");
-        let c = a.capacity(&l, &store(6250, 0, 0), &[], &huge);
+        let c = capacity(&l, &store(6250, 0, 0), &[], &huge);
         assert_eq!((c.n_slots, c.n_eff), (2, 2), "槽位成为瓶颈");
         assert!(c.n_mem >= 2, "内存侧远超槽位（n_mem={}）", c.n_mem);
     }
@@ -1779,18 +1500,17 @@ mod edge_tests {
     #[test]
     fn capacity_is_monotone() {
         let l = l();
-        let a = Admission::new();
         let t = gen(1, 10, 2048, 2048);
         let mut prev = 0;
         for free in (100..=1000).step_by(50) {
-            let n = a.capacity(&l, &store(free, 0, 0), &[], &t).n_mem;
+            let n = capacity(&l, &store(free, 0, 0), &[], &t).n_mem;
             assert!(n >= prev, "空闲页增加不许让 n_mem 下降（{prev} → {n}）");
             prev = n;
         }
         let mut prev = usize::MAX;
         for prompt in (256..=4000).step_by(256) {
             let t = gen(1, 10, prompt, 2048);
-            let n = a.capacity(&l, &store(6250, 0, 0), &[], &t).n_mem;
+            let n = capacity(&l, &store(6250, 0, 0), &[], &t).n_mem;
             assert!(n <= prev, "ctx 增加不许让 n_mem 上升（{prev} → {n}）");
             prev = n;
         }
@@ -2095,48 +1815,16 @@ mod more_tests {
         }
     }
 
-    /// **A3**：判决（拒绝新人）不许改在跑者的账 —— `admitted`/预留页一字不动。
-    #[test]
-    fn admission_does_not_disturb_the_running() {
-        let l = l();
-        let mut a = Admission::new();
-        let running = gen(1, 10, 199_000, 64);
-        a.note_started(&running);
-        let before = a.in_flight();
-        let used = running.need_pages(&l);
-        let s2 = StoreFacts {
-            free_pages: 6250 - used,
-            reserved_pages: used,
-            in_flight_turns: 1,
-            host_free_pages: 1 << 20,
-            ..Default::default()
-        };
-        let newcomer = gen(2, 11, 1000, 64);
-        let v = a.decide(&l, &s2, &[running], &newcomer, 0);
-        assert!(
-            matches!(
-                v,
-                Verdict::Reject {
-                    reason: Reason::NoMemory { .. },
-                    ..
-                }
-            ),
-            "{v:?}"
-        );
-        assert_eq!(a.in_flight(), before, "在跑者名额不许被拒新扰动");
-    }
-
     /// **缓存页可回收**：`free=0` 但 `cache>0` 时仍能进人（先逐缓存，不逐活跃）。
     #[test]
     fn cache_only_pool_can_still_admit() {
         let l = l();
-        let a = Admission::new();
         let t = gen(1, 10, 1024, 1024); // 64 页
-        let c = a.capacity(&l, &store(0, 100, 0), &[], &t);
+        let c = capacity(&l, &store(0, 100, 0), &[], &t);
         assert_eq!(c.usable_pages, 92, "usable = cache − reserve");
         assert_eq!(c.n_mem, 1);
         // 缓存太少 ⇒ 进不来（不像"free=0 就必拒"，缓存是真容量）
-        let c = a.capacity(&l, &store(0, 40, 0), &[], &t);
+        let c = capacity(&l, &store(0, 40, 0), &[], &t);
         assert_eq!(c.n_mem, 0);
     }
 
@@ -2158,12 +1846,11 @@ mod more_tests {
         l.chunk_pages = 32;
         l.max_batch = 16;
         l.gdn_slots = 16;
-        let a = Admission::new();
         let t = gen(1, 10, 10_000, 64);
         // 1024 页池：usable 1016；每人对 64 页 ⇒ 15
-        assert_eq!(a.capacity(&l, &store(1024, 0, 0), &[], &t).n_mem, 15);
+        assert_eq!(capacity(&l, &store(1024, 0, 0), &[], &t).n_mem, 15);
         // 已预留 14 人 = 896 页 ⇒ 余额 120 页 ⇒ 还能进 1
-        let c = a.capacity(&l, &store(1024 - 896, 0, 896), &[], &t);
+        let c = capacity(&l, &store(1024 - 896, 0, 896), &[], &t);
         assert_eq!(c.n_mem, ((1024 - 896) - 8) / 64);
         assert_eq!(c.n_mem, 1);
     }
@@ -2237,39 +1924,24 @@ mod p0_tests {
         l.chunk_pages = 32;
         l.max_batch = 2;
         l.gdn_slots = 2;
-        let mut a = Admission::new();
         let t = gen(1, 10, 200_000, 64);
         let off = t.offload_pages(&l);
         assert!(off > 6000, "20 万 ctx 应要沉 {off} 页");
-        // 宿主够 ⇒ 放行
+        // 宿主够 ⇒ 容量 >= 1
         let ok = StoreFacts {
             free_pages: 1024,
             host_free_pages: off + 10,
             ..Default::default()
         };
-        assert_eq!(a.decide(&l, &ok, &[], &t, 0), Verdict::Admit);
-        // 宿主不够 ⇒ 拒（NoMemory 报的是**宿主页**收支）
+        assert!(capacity(&l, &ok, &[], &t).n_mem >= 1);
+        // 宿主不够 ⇒ 容量 0（宿主页收支）
         let tight = StoreFacts {
             free_pages: 1024,
             host_free_pages: off / 2,
             ..Default::default()
         };
-        match a.decide(&l, &tight, &[], &t, 0) {
-            Verdict::Reject {
-                reason:
-                    Reason::NoMemory {
-                        need_pages,
-                        free_pages,
-                    },
-                ..
-            } => {
-                assert_eq!(need_pages, off);
-                assert_eq!(free_pages, off / 2);
-            }
-            other => panic!("宿主不够应拒，得到 {other:?}"),
-        }
-        // 容量侧也按宿主截断
-        let c = a.capacity(&l, &tight, &[], &t);
+        let c = capacity(&l, &tight, &[], &t);
+        assert_eq!(c.n_mem, 0);
         assert!(c.n_mem <= (off / 2) / off.max(1) + 1);
     }
 
@@ -2283,7 +1955,6 @@ mod p0_tests {
         l.chunk_pages = 32;
         l.max_batch = 2;
         l.gdn_slots = 2;
-        let mut a = Admission::new();
         let t = gen(1, 10, 200_000, 64);
         let off = t.offload_pages(&l);
         assert!(off > 6000, "20 万 ctx 应要沉 {off} 页");
@@ -2293,14 +1964,9 @@ mod p0_tests {
             disk_free_pages: off + 10,
             ..Default::default()
         };
-        assert_eq!(
-            a.decide(&l, &s, &[], &t, 0),
-            Verdict::Admit,
-            "宿主满但盘够 ⇒ 放行"
-        );
         assert!(
-            a.capacity(&l, &s, &[], &t).n_mem >= 1,
-            "容量侧同样把盘算进去"
+            capacity(&l, &s, &[], &t).n_mem >= 1,
+            "宿主满但盘够 ⇒ 容量 >= 1"
         );
     }
 
@@ -2313,11 +1979,7 @@ mod p0_tests {
             host_free_pages: 0,
             ..Default::default()
         };
-        let mut a = Admission::new();
-        assert_eq!(
-            a.decide(&l, &s, &[], &gen(1, 10, 1000, 64), 0),
-            Verdict::Admit
-        );
+        assert!(capacity(&l, &s, &[], &gen(1, 10, 1000, 64)).n_mem >= 1);
     }
 }
 

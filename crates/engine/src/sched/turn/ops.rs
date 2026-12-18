@@ -33,45 +33,29 @@ impl<D: DeviceClient> Engine<D> {
     // **Phase 2**:生成相位的目标必须覆盖**本 pump 内 spec 轮的 propose**,
     // 不能只算 verify 的 `pos+depth+1`;否则 ⑦ 轮末 propose 的 `ensure_for_len`
     // 会在纯分配处撞墙。
-    pub(super) fn step_need(&mut self) -> Result<owl_store::Need> {
-        use owl_store::NeedWhy;
+    pub(super) fn step_need(&mut self) -> Result<Option<owl_store::Need>> {
         let page = self.device.page1();
-        let slots_for = |tokens: usize| tokens.div_ceil(page);
-        // ① 待准入(队列 front)**且无活跃**:准入即要覆盖整个 prompt。
-        // (有活跃时它只是排队 —— 准入判决留给 scheduler，不许把
-        //  “别人的 prompt”算成当前批的保洁缺口。)
+        // ① 待准入(队列 front)且无活跃:准入即覆盖整个 prompt。
         if self.ingress.active_is_empty() {
             if let Some(t) = self.ingress.queue_front() {
-                let (sid, plen) = (t.session_id, t.prompt_ids.len());
-                let dev = {
-                    let tags = crate::vision::block_tags_pos(
-                        t.prompt_ids.len(),
-                        page,
-                        &t.img_spans,
-                        &t.positions,
-                    );
-                    let (hit, recall) = self.store.match_prefix_tagged(&t.prompt_ids, &tags)?;
-                    self.store.reuse_face(&hit, &recall, plen, page).1
-                };
-                let have = self
-                    .store
-                    .session_opt(sid)
-                    .map(|s| s.block_table.len())
-                    .unwrap_or(0);
-                // `dev`（复用面里在设备的块）与 `have`（会话当前表）可能指向
-                // **同一批前缀**：直接相减会双重扣减（2026-11-06 真机：need=0
-                // ⇒ 一拍不腾位 ⇒ ensure 撞墙）。取两者上限（安全下界；精确缺口
-                // 由 `start_one_planned → ensure_start_chain` 在 plan 之后补算）。
-                return Ok(owl_store::Need::kv(
-                    slots_for(plen).saturating_sub(dev.max(have)),
-                    NeedWhy::Admit,
-                ));
+                let (sid, prompt_ids, img_spans, positions) = (
+                    t.session_id,
+                    t.prompt_ids.clone(),
+                    t.img_spans.clone(),
+                    t.positions.clone(),
+                );
+                return Ok(Some(self.store.step_admit_need(
+                    page,
+                    sid,
+                    &prompt_ids,
+                    &img_spans,
+                    &positions,
+                )?));
             }
-            return Ok(owl_store::Need::kv(0, NeedWhy::Idle));
+            return Ok(None);
         }
-        // ② 活跃集:**逐 turn 求和**(B5.1 —— 批内每行都会长块链;只算
-        // 首 turn 会少腾槽 ⇒ 批步中途 Exhausted 把整批打掉)
-        let mut need = 0usize;
+        // ② 活跃集:逐 turn 求目标 token(引擎相位/投机事实),缺口由 store 算。
+        let mut targets: Vec<(u64, usize)> = Vec::with_capacity(self.ingress.active_len());
         for act in self.ingress.actives() {
             let target = match prefill_step_chunk_msg(
                 act.fed,
@@ -84,16 +68,11 @@ impl<D: DeviceClient> Engine<D> {
                 crate::engine::SNAP_MSG_MIN_SPAN,
             ) {
                 Some(chunk) => act.fed + chunk,
-                None => self.device.generation_target(act.fed), // 生成相位(act.fed = pos)
+                None => self.device.generation_target(act.fed),
             };
-            let have = self
-                .store
-                .session_opt(act.session_id)
-                .map(|s| s.block_table.len())
-                .unwrap_or(0);
-            need += slots_for(target).saturating_sub(have);
+            targets.push((act.session_id, target));
         }
-        Ok(owl_store::Need::kv(need, NeedWhy::Grow))
+        Ok(Some(self.store.step_grow_need(page, &targets)))
     }
 
     /// **实得地板回吐**(设计卷 §2.4 的"报告面"):一行说清
@@ -143,12 +122,7 @@ impl<D: DeviceClient> Engine<D> {
         why: String,
         retry_after_ms: Option<u64>,
     ) -> Result<()> {
-        let Some(pos) = self
-            .ingress
-            .queue
-            .iter()
-            .position(|t| t.id == turn_id)
-        else {
+        let Some(pos) = self.ingress.queue.iter().position(|t| t.id == turn_id) else {
             return Ok(()); // 已被别处取走(幂等)
         };
         let Some(t) = self.ingress.take_queued(pos) else {
@@ -161,16 +135,14 @@ impl<D: DeviceClient> Engine<D> {
         });
         // 服务面按 `admission:<code>` 翻 429 + Retry-After；缺这个前缀会
         // 落进普通 500/SSE 错误路径，agent 客户端看起来就像“请求卡死”。
-        self.ingress
-            .pending_events
-            .push_back(TurnEvent::Failed {
-                turn: turn_id,
-                err: crate::sched::turn::TurnError::rejected(crate::sched::turn::AdmissionReject::new(
-                    code,
-                    retry_after_ms,
-                    why,
-                )),
-            });
+        self.ingress.pending_events.push_back(TurnEvent::Failed {
+            turn: turn_id,
+            err: crate::sched::turn::TurnError::rejected(crate::sched::turn::AdmissionReject::new(
+                code,
+                retry_after_ms,
+                why,
+            )),
+        });
         self.sync_pool_account()?;
         Ok(())
     }

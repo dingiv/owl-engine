@@ -30,23 +30,57 @@ StoreCore(store 组合核心)  身份映射 · 召回语义(Exact / ContextOnly)
 原因：引擎对分支账零引用，但 `sync_active_branch` 仍在每请求/每次推进链的
 热路径上克隆历史；B6 已撤回公开 `session`/`branch`，内容路由由前缀树自然分叉。
 
-### `StoreCore` 文件切分（2026-11-18）
+### 模块布局（2026-12-22 按域分文件夹，顶层只留 lib.rs）
 
-`StoreCore` 是跨账域组合根，生产实现按域落在 `src/store_core/`：
+`src/` 顶层只有 `lib.rs`（模块声明 + 根导出）；每个领域一个文件夹、入口统一
+写 `mod.rs`，实现细节继续封装在领域内的子模块。外部只经 `lib.rs` 根导出或
+`Store`/`StoreCore` 公共方法访问：
 
 ```text
-store_core.rs          StoreCore 类型 + 轻量访问器（约 430 行）
-store_core/boot.rs     open/open_world + MemoryPlan 注入 + 几何
-store_core/admin.rs    准入 plan/commit + Reservation/Grant + check/plan_need
-store_core/kv.rs       KV 块账房访问 / 前缀命中 / 块表增长 / KV 下沉计划
-store_core/state.rs    GDN 行 / 快照 / 宿主与设备搬运计划
-store_core/disk.rs     KV + 快照盘层 attach/adopt/spill/fill/evict
-store_core/report.rs   report / kv_block_accounting / ledger_cell / kv_block_stats
-store_core/index.rs    Mean-K 索引账
-store_core/tests.rs    StoreCore 测试入口（helpers）+ tests/{admin,kv,state,disk,report}.rs
+src/lib.rs            crate 唯一门面（mod 声明 + 根导出）
+src/utils/            基础类型与只读报告
+  error.rs            StoreError / StoreResult
+  id.rs               ChainHash / SnapKey / PrefixId
+  report.rs           StoreReport / EventBook 等报告 DTO 与 StoreCore 实现
+src/pool/             存储池组合根（原 store + state 池侧）
+  mod.rs              Store / StoreCore + 跨域组合
+  boot.rs / facts.rs  装配与只读事实
+  plan.rs             MemoryPlan 显存计划
+  snapshot.rs         SnapshotStore（快照宿主/布局/盘侧账）
+  snapshot_ops.rs     StoreCore 快照搬运/回收/布局计划
+  tests.rs + tests/   StoreCore 测试
+src/gdn/              GDN 状态账与快照语义
+  mod.rs              StateStore（行/快照语义、Snap* 类型）
+  plan.rs             GDN 快照布局规划
+src/kv/               KV 块账房
+  mod.rs              KvBlockStore / 配置 / 计划 DTO
+  store.rs            低层 KvStore（槽池 + 内容前缀树）
+  chain.rs / slot.rs / tree.rs
+  ops.rs              StoreCore 的 KV 跨域计划
+src/kvmem/            KVMem 选择层（原 select）
+  mod.rs              索引 / 打分 / 选择预算
+  ops.rs              StoreCore 的索引账
+src/tier/             三层账与级联/卸载
+  mod.rs              Tier / TierBudget / LedgerBook / 报告行
+  host.rs / disk.rs   宿主层 / 磁盘层
+  disk/               store(账房) / ops(StoreCore 计划) / index(链索引) / trim(boot 缩容)
+  hooks.rs + hooks/core.rs   GPU→Host→Disk→Drop 级联计划
+  shared_budget.rs    共享层预算
+src/policy/           策略 / 准入 / 预算
+  mod.rs              驱逐/队列策略
+  admission.rs        准入 DTO（AdmissionPlan/Applied/Protected）
+  gate.rs / ops.rs / reservations.rs   AdmissionGate / 准入落账 / 票账
+  pressure.rs         压力策略
+  budget.rs           预算分解与容量式（同文件）
+src/session/          客户端会话账与生命周期
+  mod.rs + agent/table/tags/boot/ingress/leave_gap/protect/reclaim/snap_layout/sessions/turn_gate/tests
+src/moe/              MoE 专家分布账
+  mod.rs + audit.rs
 ```
 
-子模块只 `impl StoreCore`；`kv_blocks` / `snapshot` / `disk` / `gate` 子域字段直接公开给调用方访问，子域各自暴露方法，本层只保留跨账域组合语义（召回、准入、搬运编排、报告）。
+依赖方向：`lib.rs` → 领域 `mod.rs` 门面 → 领域子模块 → 更底层公共类型；
+子模块不反向引用门面实现，不把内部计划/策略类型暴露到根导出；外部消费只认
+`lib.rs` 的根导出和 `Store`/`StoreCore` 的公共方法。
 
 ### KV 三层迁移的统一计划（2026-12-03）
 
@@ -281,8 +315,8 @@ StoreCore::commit_admission(实际 floor/槽数)          // Grant + admission +
     SessionStore 的同屋方法。
     **2026-11-29 对象拆分第二刀**：`StoreCore` 的 `state/snap_host/snap_disk/
     snap_layout/snap_layout_peer/snap_bytes` 六个字段收进 `SnapshotStore`
-    (`store_core/snapshot.rs`)；`StoreCore` 字段变为 `snapshot + disk + ...`。纯快照
-    方法已迁入 `impl SnapshotStore`（35 个），`store_core/state.rs` 只留委托与
+    (`state/store.rs`)；`StoreCore` 字段变为 `snapshot + disk + ...`。纯快照
+    方法已迁入 `impl SnapshotStore`（35 个），`state/ops.rs` 只留委托与
     需要 `kv_blocks/world/evict` 的跨域搬运计划。
     **2026-11-29 对象拆分第三刀**：新增 `DiskStore`（KV 盘 + 快照盘），
     `StoreCore` 字段变为 `snapshot + disk: DiskStore + ...`；`SnapshotStore` 不再
@@ -295,9 +329,9 @@ StoreCore::commit_admission(实际 floor/槽数)          // Grant + admission +
     `gate: AdmissionStore`；纯票账/准入账 9 个方法已迁入
     `impl AdmissionStore`。
     `impl AdmissionStore`。
-    **2026-11-29 盘 I/O 窄接口**：新增 `DiskLedger` trait（`disk_ledger.rs`），
-    `impl DiskLedger for Store`；`engine::mem::disk_runtime` 改为
-    `&mut impl DiskLedger`，不再依赖整个 Store。
+    **盘 I/O 接口收口**：`DiskLedger` trait 已删除（账本能力全部收进 `Store`
+    的具名方法）；`engine::mem::disk_runtime` 改为直接接收 `&mut Store`，
+    只做 I/O 编排与计划/结果往返。
     2026-11-16 第三刀：报告面拆 `disk_blocks`（`KvStats`/`KvBlockStats`），
     `StoreCore::report`/`kv_block_stats` 从 DiskTier 扣除盘上-only；checkpoint 的 store
     侧计划收为 `StoreCore::plan_checkpoint_kv`（连续前缀 + 真实 carrier + 配额），

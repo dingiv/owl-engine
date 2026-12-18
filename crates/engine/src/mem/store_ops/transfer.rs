@@ -31,7 +31,7 @@ impl<D: DeviceClient> Engine<D> {
         let mut table: Option<owl_store::SlotTable> = None;
         for w in p.waiters {
             match w.await {
-                Ok(conn) => table = Some(owl_store::reclaim_slot_table(conn)?),
+                Ok(conn) => table = Some(owl_store::SlotTable::reclaim(conn)?),
                 Err(e) => {
                     let pairs: Vec<(owl_store::ChainHash, u32)> =
                         p.blocks.iter().map(|(_, h, s)| (*h, *s)).collect();

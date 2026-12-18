@@ -55,10 +55,11 @@ fn core(host_bytes: usize) -> StoreCore {
         class: BlockClass::KvPage,
         label: "snap-test",
     };
-    let cell = owl_store::shared_ledger(owl_store::TierBudget {
+    let cell = (owl_store::TierBudget {
         host_bytes: inputs.host_bytes,
         disk_bytes: inputs.disk_bytes,
-    });
+    })
+    .into_shared_ledger();
     StoreCore::open(
         inputs,
         AdmissionPolicy::new(2, QueuePolicy::Reject),
@@ -131,7 +132,7 @@ async fn snapshot_offload_and_reload_is_byte_identical() {
         .swap(SwapDir::Out, &pieces[0], Box::new(table))
         .await
         .expect("swap(Out)");
-    let table = owl_store::reclaim_slot_table(conn).expect("回执取台");
+    let table = owl_store::SlotTable::reclaim(conn).expect("回执取台");
     r.commit_snap_offload(k, table).expect("下沉记账");
     assert_eq!(r.snapshot.state.locate(k), Some(Tier::Host), "层应下沉");
     assert_eq!(r.snapshot.host.used_bytes(), SNAP_BYTES, "宿主层应真有驻留");
@@ -144,7 +145,7 @@ async fn snapshot_offload_and_reload_is_byte_identical() {
         .swap(SwapDir::In, &pieces[0], Box::new(table))
         .await
         .expect("swap(In)");
-    let table = owl_store::reclaim_slot_table(conn).expect("回执取台");
+    let table = owl_store::SlotTable::reclaim(conn).expect("回执取台");
     r.commit_snap_onload(k, table).expect("回灌记账");
     assert_eq!(r.snapshot.state.locate(k), Some(Tier::Gpu), "层应回设备");
     assert_eq!(r.snapshot.host.used_bytes(), 0, "宿主层应清空");
@@ -167,7 +168,7 @@ async fn snapshot_offload_and_reload_is_byte_identical() {
         .swap(SwapDir::Out, &p1[0], Box::new(t1))
         .await
         .expect("swap");
-    r.commit_snap_offload(k2, owl_store::reclaim_slot_table(c1).expect("台"))
+    r.commit_snap_offload(k2, owl_store::SlotTable::reclaim(c1).expect("台"))
         .expect("落账");
     assert_eq!(
         r.snapshot.host.free_slots().expect("宿主空闲"),
@@ -187,7 +188,7 @@ async fn snapshot_offload_and_reload_is_byte_identical() {
         .swap(SwapDir::Out, &p3[0], Box::new(t3))
         .await
         .expect("swap");
-    r.commit_snap_offload(k3, owl_store::reclaim_slot_table(c3).expect("台"))
+    r.commit_snap_offload(k3, owl_store::SlotTable::reclaim(c3).expect("台"))
         .expect("落账");
     assert_eq!(
         r.snapshot.state.locate(k2),
@@ -317,7 +318,7 @@ async fn recapture_drops_stale_host_copy() {
         .swap(SwapDir::Out, &pieces[0], Box::new(table))
         .await
         .expect("swap");
-    r.commit_snap_offload(k, owl_store::reclaim_slot_table(conn).expect("台"))
+    r.commit_snap_offload(k, owl_store::SlotTable::reclaim(conn).expect("台"))
         .expect("落账");
     assert_eq!(r.snapshot.state.locate(k), Some(Tier::Host));
     assert_eq!(r.snapshot.host.used_bytes(), SNAP_BYTES);
@@ -349,7 +350,7 @@ async fn recapture_drops_stale_host_copy() {
         .swap(SwapDir::Out, &pieces[0], Box::new(table))
         .await
         .expect("swap");
-    r.commit_snap_offload(k, owl_store::reclaim_slot_table(conn).expect("台"))
+    r.commit_snap_offload(k, owl_store::SlotTable::reclaim(conn).expect("台"))
         .expect("再沉落账(不得撞不变量)");
     assert_eq!(r.snapshot.state.locate(k), Some(Tier::Host));
 }
@@ -395,12 +396,12 @@ async fn host_eviction_respects_snap_role_before_lru() {
 
     for (k, slot) in [(k_tail, 0u32), (k_history, 1u32)] {
         let pieces = r.plan_snap_offload(k, slot).expect("下沉计划");
-    let table = r.begin_snap_offload().expect("借宿主槽台");
+        let table = r.begin_snap_offload().expect("借宿主槽台");
         let conn = face
             .swap(SwapDir::Out, &pieces[0], Box::new(table))
             .await
             .expect("swap(Out)");
-        r.commit_snap_offload(k, owl_store::reclaim_slot_table(conn).expect("台"))
+        r.commit_snap_offload(k, owl_store::SlotTable::reclaim(conn).expect("台"))
             .expect("下沉落账");
     }
     assert_eq!(
@@ -419,7 +420,9 @@ async fn host_eviction_respects_snap_role_before_lru() {
     )
     .expect("登记新 History");
     let _ = r.plan_snap_offload(k_new, 2).expect("纯计划");
-    let relief = r.plan_snap_host_reclaim(k_new).expect("store 按角色出让位票");
+    let relief = r
+        .plan_snap_host_reclaim(k_new)
+        .expect("store 按角色出让位票");
     r.commit_host_relief(&relief).expect("提交让位");
 
     assert_eq!(

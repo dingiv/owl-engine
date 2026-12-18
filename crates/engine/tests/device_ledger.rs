@@ -36,10 +36,9 @@ async fn ledger_captures_load_pool_and_graph_phases() {
     };
     // 账本**由测试预造**并交给引擎(boot 期接管的那一本)—— 与生产 `EngineBuilder::on`
     // 内部造的同一形状,只是为了能在外面读账。
-    let cell = owl_store::shared_ledger(owl_store::tier_budget_of(
-        cfg.knobs.ram_pool_size,
-        cfg.knobs.disk_pool_size,
-    ));
+    let cell =
+        owl_store::TierBudget::from_pool_sizes(cfg.knobs.ram_pool_size, cfg.knobs.disk_pool_size)
+            .into_shared_ledger();
     let face = CpuFace::mock(MockLimits {
         null_kernels: true,
         graph_capture: true,
@@ -54,7 +53,7 @@ async fn ledger_captures_load_pool_and_graph_phases() {
         .expect("装载");
     {
         // 装载完:权重类必须有账(相位上下文 = Weight)
-        let b = owl_store::book_lock(&cell).expect("账本锁");
+        let b = owl_store::LedgerBook::lock(&cell).expect("账本锁");
         let rows = b.open_rows();
         let weight: usize = rows
             .iter()
@@ -72,7 +71,7 @@ async fn ledger_captures_load_pool_and_graph_phases() {
     }
     let mut running = engine.run(loaded).await.expect("装配(warmup + 图捕获)");
     {
-        let b = owl_store::book_lock(&cell).expect("账本锁");
+        let b = owl_store::LedgerBook::lock(&cell).expect("账本锁");
         let rows = b.open_rows();
         let pool: usize = rows
             .iter()
@@ -105,7 +104,7 @@ async fn ledger_captures_load_pool_and_graph_phases() {
     let text = running.generate("你好", 4).await.expect("生成");
     eprintln!("[ledger] 空转档生成(数值无意义): {text:?}");
     let (hf, wu, owb) = running.device.handle_probe();
-    let b = owl_store::book_lock(&cell).expect("账本锁");
+    let b = owl_store::LedgerBook::lock(&cell).expect("账本锁");
     eprintln!(
         "[ledger] turn 后 open={} 条;hook_fail={hf} window_unclosed={wu} 窗内块={owb}",
         b.open_count()
@@ -123,7 +122,7 @@ async fn ledger_captures_load_pool_and_graph_phases() {
 fn ledger_budget_mismatch_is_rejected() {
     // store 侧已有单测覆盖(store_core.rs `open_rejects_unmeasured_budget_and_geometry`);
     // 这里只钉住引擎侧**同一个算式**(tier_budget_of)是唯一产地。
-    let a = owl_store::tier_budget_of(512, 0);
+    let a = owl_store::TierBudget::from_pool_sizes(512, 0);
     assert_eq!(
         a.host_bytes,
         512 << 20,

@@ -13,8 +13,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use super::chain::{content_fingerprint, hash_block, BlockTag};
-use crate::error::{StoreError, StoreResult};
-use crate::id::ChainHash;
+use crate::utils::error::{StoreError, StoreResult};
+use crate::utils::id::ChainHash;
 
 /// 树里的一格 = 一个逻辑块(内容身份 + 设备绑定)。
 #[derive(Clone, Copy, Debug)]
@@ -391,7 +391,7 @@ impl PrefixTree {
     /// **单块登记**(两条入口的唯一实现):返回新块身份;`None` = 哈希碰撞(断链)。
     ///
     /// **占位符归一**(2026-10-20):`slot = Some(u32::MAX)` = 该块内容在宿主
-    /// ([`crate::kv_block_store::HOST_PLACEHOLDER`])⇒ 归一成 `None`("无设备绑定")。
+    /// ([`crate::kv::HOST_PLACEHOLDER`])⇒ 归一成 `None`("无设备绑定")。
     /// 旧实现把它当**真槽**存进 `Entry.slot` ⇒ 后读 `bound_slot`/`decref`
     /// 拿 u32::MAX 去碰槽池 = 越界响亮拒(虚拟化档 turn 收口必踩:
     /// `register_chain_owned` 的整张表本来就会带占位符)。
@@ -404,7 +404,7 @@ impl PrefixTree {
         slot: Option<u32>,
         update: &mut TreeUpdate,
     ) -> Option<ChainHash> {
-        let slot = slot.filter(|s| *s != crate::kv_block_store::HOST_PLACEHOLDER);
+        let slot = slot.filter(|s| *s != crate::kv::HOST_PLACEHOLDER);
         let hash = hash_block(base, block, tag);
         let fingerprint = content_fingerprint(block, tag);
         match self.entries.get(&hash) {

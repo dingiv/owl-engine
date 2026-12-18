@@ -28,11 +28,10 @@ impl<D: DeviceClient> Engine<D> {
         self.pending_out = Some(pending);
         Ok(())
     }
-    /// 现场压力信号：设备侧 `driver_free` 与 boot reserve 之外，其余池/宿主/
-    /// 盘余量由 store 账本自己读出。
-    pub(crate) fn pressure_signals(
-        &self,
-    ) -> owl_store::StoreResult<owl_store::PressureSignals> {
+    /// 压力策略的唯一设备事实：驱动 free 与 boot reserve。
+    /// 其余池/宿主/盘余量与信号对象由 store 自己构造，engine 不再感知
+    /// `PressureSignals` 类型。
+    pub(crate) fn pressure_driver_facts(&self) -> (u64, u64) {
         let mut driver_free = self.device.dev.graphs.dev_ctx_face().vram_snapshot().free;
         if let Some(p) = self.device.peer.as_ref() {
             driver_free = driver_free.min(p.graphs.dev_ctx_face().vram_snapshot().free);
@@ -44,7 +43,7 @@ impl<D: DeviceClient> Engine<D> {
             .vram_activation_reserve
             .saturating_sub(owl_shared::config::POOL_GRAPH_WARMUP_RESERVE_MB)
             << 20;
-        self.store.pressure_signals(driver_free, reserve_bytes)
+        (driver_free, reserve_bytes)
     }
 
     /// 显式关会话（客户端声明不再续；账本清票，块链归还账房）。
