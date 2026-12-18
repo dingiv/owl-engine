@@ -103,6 +103,19 @@ table = "pinned"
 [store.gdn]
 snap_device_slots = 0
 
+
+[sampling]
+# Qwen4 模型卡 thinking 模式推荐（checkpoint generation_config: do_sample=true,
+# temp=1.0 / top_k=20 / top_p=0.95）；full.toml 缺省是 greedy，会在长工具回路
+# 里锁死成逐字重复的 tool_call 循环。
+mode = "sampling"
+temp = 1.0
+topk = 20
+topp = 0.95
+rep_penalty = 1.0
+frequency_penalty = 0.0
+presence_penalty = 0.0
+
 [spec]
 # DFlash2 草稿：单卡档默认开。
 #
