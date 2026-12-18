@@ -247,8 +247,11 @@ impl Store {
             return None;
         }
         let s = self.sessions.get(session)?;
-        let old_blocks = s.tokens.len() / page;
-        if old_blocks == 0 || s.block_hashes.len() < old_blocks {
+        // 可复用的旧页只到 `block_hashes`（链身份只在前缀 prefill 边界推进；
+        // 生成尾跨页后 `tokens` 会比 hash 账多出整页，旧实现直接整条拒绝
+        // leave-gap）。删点落在未 hash 尾页内仍由下方 `r.b > old_len` 拒绝。
+        let old_blocks = s.block_hashes.len().min(s.tokens.len() / page);
+        if old_blocks == 0 {
             return None;
         }
         let old_len = old_blocks.checked_mul(page)?;

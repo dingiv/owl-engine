@@ -1230,6 +1230,59 @@ fn leave_gap_prefix_plan_counts_reused_suffix_and_protects_only_reused() {
     );
 }
 
+/// **生成尾跨页不得整条拒绝 leave-gap**：`block_hashes` 只在 prefill 边界
+/// 推进；assistant 输出把 tokens 推过页界后，`tokens/page` 比 hash 账多 1 页。
+/// 旧实现 `block_hashes.len() < old_blocks ⇒ None` 会整条不吸收；正确行为是
+/// 只复用已 hash 的整页前缀（未 hash 尾页由新 prefill 重算）。
+#[test]
+fn leave_gap_plan_clamps_to_hashed_blocks_when_generated_tail_crosses_page() {
+    use crate::{ChainHash, GapRestore, SnapKey, TextDelete};
+    let page = 32usize;
+    let mut bank = bank_of(plan(64, page, false, true));
+    let (sid, _) = bank.sessions.get_or_create(Some(1)).expect("建会话");
+    let hashed_blocks = 8usize;
+    let total_blocks = 9usize; // 第 9 页 = 生成尾跨页、尚未进 block_hashes
+    let tokens: Vec<u32> = (0..(total_blocks * page) as u32).collect();
+    let mut table = Vec::new();
+    bank.core
+        .kv_blocks
+        .ensure_for_len(&mut table, tokens.len())
+        .expect("块表");
+    bank.core
+        .kv_blocks
+        .register_chain_tagged(&tokens, &table, &[])
+        .expect("登记旧链");
+    let mut parent = ChainHash::new(0);
+    let hashes: Vec<ChainHash> = (0..hashed_blocks)
+        .map(|b| {
+            parent = crate::ChainHash::hash_block(parent, &tokens[b * page..(b + 1) * page], 0);
+            parent
+        })
+        .collect();
+    let tail = SnapKey::at_boundary(hashes[hashed_blocks - 1]);
+    {
+        let s = bank.sessions.session_mut(sid).expect("会话");
+        s.tokens = tokens.clone();
+        s.block_hashes = hashes.clone();
+        s.tail_snap = Some(tail);
+        s.tail_at = Some(hashed_blocks * page);
+    }
+    let del = TextDelete {
+        a: 2 * page,
+        b: 4 * page,
+        text_a: 2 * page,
+        text_b: 4 * page,
+    };
+    let mut new_prompt: Vec<u32> = tokens[..del.a].to_vec();
+    new_prompt.extend_from_slice(&tokens[del.b..]);
+    let plan = bank
+        .plan_leave_gap_reuse(sid, &new_prompt, &[del], page, |k| k == tail)
+        .expect("生成尾跨页也必须能吸收删图");
+    assert_eq!(plan.old_blocks, hashed_blocks, "只复用已 hash 的整页");
+    assert_eq!(plan.cached_tokens, 6 * page, "0,1 + 4,5,6,7 共 6 页");
+    assert_eq!(plan.layout.restore, GapRestore::TailSnapshot);
+}
+
 /// **图像段不可被前缀切点截半**：`clamp_prefix_outside_images` 必须把落
 /// 在图像段内部的切点退到段首；`truncate_prefix` 同律（真机 400：
 /// abort 落账半张图后 `positions_after_splice: 图像段跨越尾巴起点`）。
