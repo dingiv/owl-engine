@@ -1298,6 +1298,7 @@ impl<D: DeviceClient> GraphFleet<D> {
                     emb: e.clone(),
                     state: st.clone(),
                     slots: s.clone(),
+                    state_cand: None,
                 }),
                 _ => None,
             };
@@ -1847,6 +1848,7 @@ impl<D: DeviceClient> GraphFleet<D> {
         let qsa_on = qsa_kvs.is_some();
         let qsa_nb = pool.geom.nb;
         let ple_states = pool.ple_states();
+        let ple_spec_states = pool.ple_spec_states();
         let ple_embed = boot
             .model
             .as_any()
@@ -1954,7 +1956,13 @@ impl<D: DeviceClient> GraphFleet<D> {
         };
         // 设备端 greedy accept（单流；DP 词表切档不做，local argmax 不是全局 id）
         let accept_on = !batch_mode && depth > 0 && !head_split;
-        let fold_on = accept_on && !env.gdn.scalar;
+        // **禁止图内 fold（2026-12-19 定谳）**：图内 fold 的 `cu=[0, device_accept_m+1]`
+        // 来自 `owl_spec_accept_greedy`（按 target argmax 与 drafts 比），而采样请求的
+        // 接受行数由 host 拒绝采样决定（`m_host` 几乎恒不等于 `m_greedy`）。图内 fold
+        // 会把主 GDN 态按**贪心 m** 推进 ⇒ 采样档 GDN 递归态错位，短 prompt 即退化成
+        // 乱码（nospec 与贪心档不受影响）。图必须在采样前后都保持「主池停在 state@pos」，
+        // 由 host `spec_fold_to(records, m_host+1)` 精确提交（那条路本来就完整）。
+        let fold_on = false;
         if accept_on {
             vouts.push(OutputSlot {
                 name: "accept".into(),
@@ -2349,6 +2357,11 @@ impl<D: DeviceClient> GraphFleet<D> {
             }
             if let Some(t) = qsa_tables.as_ref() {
                 ctx.qsa_tables = Some(t);
+                // 投机 verify：主 carry 不能被 T 行全量推进（只接受前 m+1 行）
+                // ⇒ 图内写候选，收 m 后由引擎拷贝精确那份回主 carry。
+                if !batch_mode {
+                    ctx.qsa_spec_cand = true;
+                }
             }
             let ple_run = match (
                 &ple_emb,
@@ -2359,6 +2372,11 @@ impl<D: DeviceClient> GraphFleet<D> {
                     emb: e.clone(),
                     state: st.clone(),
                     slots: s.clone(),
+                    state_cand: if batch_mode {
+                        None
+                    } else {
+                        ple_spec_states.as_ref().and_then(|v| v.first()).cloned()
+                    },
                 }),
                 _ => None,
             };

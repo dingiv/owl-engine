@@ -906,9 +906,81 @@ macro_rules! gemm_f8w_a16_tc_mt_spec {
 
 gemm_f8w_a16_tc_mt_spec!(GemmF8wA16TcMtF16, "owl_gemm_f8w_a16_tc_mt_f16", F16);
 gemm_f8w_a16_tc_mt_spec!(GemmF8wA16TcMtBf16, "owl_gemm_f8w_a16_tc_mt_bf16", BF16);
+gemm_f8w_a16_tc_mt_spec!(GemmF8wLinA16TcMtF16, "owl_gemm_f8w_lin_a16_tc_mt_f16", F16);
+gemm_f8w_a16_tc_mt_spec!(GemmF8wLinA16TcMtBf16, "owl_gemm_f8w_lin_a16_tc_mt_bf16", BF16);
 
 pub static GEMM_F8W_A16_TC_MT_F16: KernelMeta = meta_of::<GemmF8wA16TcMtF16>();
 pub static GEMM_F8W_A16_TC_MT_BF16: KernelMeta = meta_of::<GemmF8wA16TcMtBf16>();
+pub static GEMM_F8W_LIN_A16_TC_MT_F16: KernelMeta = meta_of::<GemmF8wLinA16TcMtF16>();
+pub static GEMM_F8W_LIN_A16_TC_MT_BF16: KernelMeta = meta_of::<GemmF8wLinA16TcMtBf16>();
+
+/// `owl_gemm_f8w_a16_tc_smallm_f16` —— **dense block-FP8 小 m 张量核 GEMM**
+/// （tokens 1..=8；线性正规编码，BN=32/BK=64/K 4 组 16 warp；driver 按
+/// rows/cols 同一语义键分派到 `_b8` / `_g8` / 本档）。
+pub struct GemmF8wA16TcSmallmF16;
+#[kernel_tags("dom.elem", "role.gemm", "phase.decode", "phase.prefill")]
+impl KernelSpec for GemmF8wA16TcSmallmF16 {
+    const ENTRY: &'static str = "owl_gemm_f8w_a16_tc_smallm_f16";
+    const SRC: &'static str = "cu/elems/gemm_f8w_a16_tc.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("w", Dtype::F8E4M3, 2),
+        Param::t_in("s", Dtype::F32, 2),
+        Param::t_in("x", Dtype::F16, 2),
+        Param::i32("rows"),
+        Param::i32("cols"),
+        Param::i32("tokens"),
+        Param::i32("nkb"),
+        Param::t_out("y", Dtype::F16, 2),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+pub static GEMM_F8W_A16_TC_SMALLM_F16: KernelMeta = meta_of::<GemmF8wA16TcSmallmF16>();
+
+/// 小行数档（BN=8，128 线程，grid=rows/8）—— 同参数面，查同一个 driver 语义键。
+pub struct GemmF8wA16TcSmallmF16B8;
+#[kernel_tags("dom.elem", "role.gemm", "phase.decode", "phase.prefill")]
+impl KernelSpec for GemmF8wA16TcSmallmF16B8 {
+    const ENTRY: &'static str = "owl_gemm_f8w_a16_tc_smallm_f16_b8";
+    const SRC: &'static str = "cu/elems/gemm_f8w_a16_tc.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("w", Dtype::F8E4M3, 2),
+        Param::t_in("s", Dtype::F32, 2),
+        Param::t_in("x", Dtype::F16, 2),
+        Param::i32("rows"),
+        Param::i32("cols"),
+        Param::i32("tokens"),
+        Param::i32("nkb"),
+        Param::t_out("y", Dtype::F16, 2),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+pub static GEMM_F8W_A16_TC_SMALLM_F16_B8: KernelMeta = meta_of::<GemmF8wA16TcSmallmF16B8>();
+
+/// 中等行数档（BN=32，K 分 8 组，1024 线程，动态 shared 67584B）。
+pub struct GemmF8wA16TcSmallmF16G8;
+#[kernel_tags("dom.elem", "role.gemm", "phase.decode", "phase.prefill")]
+impl KernelSpec for GemmF8wA16TcSmallmF16G8 {
+    const ENTRY: &'static str = "owl_gemm_f8w_a16_tc_smallm_f16_g8";
+    const SRC: &'static str = "cu/elems/gemm_f8w_a16_tc.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("w", Dtype::F8E4M3, 2),
+        Param::t_in("s", Dtype::F32, 2),
+        Param::t_in("x", Dtype::F16, 2),
+        Param::i32("rows"),
+        Param::i32("cols"),
+        Param::i32("tokens"),
+        Param::i32("nkb"),
+        Param::t_out("y", Dtype::F16, 2),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+pub static GEMM_F8W_A16_TC_SMALLM_F16_G8: KernelMeta = meta_of::<GemmF8wA16TcSmallmF16G8>();
 
 /// `owl_gemv_f8w_f16` —— **FP8(e4m3) 块缩放 W8A16 GEMV**（decode 形态）。
 ///
@@ -941,6 +1013,56 @@ impl KernelSpec for GemvF8wF16 {
 }
 
 pub static GEMV_F8W_F16: KernelMeta = meta_of::<GemvF8wF16>();
+
+/// `owl_gemv_f8w_lin_f16` —— dense block-FP8 专用（线性正规编码 LUT）；
+/// 语义/几何与 `GemvF8wF16` 完全相同，只是权重编码解码走线性正规式。
+pub struct GemvF8wLinF16;
+#[kernel_tags("dom.elem", "role.gemv", "phase.decode")]
+impl KernelSpec for GemvF8wLinF16 {
+    const ENTRY: &'static str = "owl_gemv_f8w_lin_f16";
+    const SRC: &'static str = "cu/elems/gemv_f8w_f16.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("w", Dtype::F8E4M3, 2),
+        Param::t_in("s", Dtype::F32, 2),
+        Param::t_in("x", Dtype::F16, 2),
+        Param::i32("rows"),
+        Param::i32("cols"),
+        Param::i32("tokens"),
+        Param::i32("nkb"),
+        Param::i32("qsplit"),
+        Param::t_out("y", Dtype::F16, 2),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+pub static GEMV_F8W_LIN_F16: KernelMeta = meta_of::<GemvF8wLinF16>();
+
+/// `owl_gemv_f8w_f16_multi` —— **dense block-FP8 小 m（2..=8）按行铺开 GEMV**：
+/// 4 warp/CTA 各管 1 行（grid=rows/4），权重只读一次，x 512-K 分块进 shared；
+/// 权重编码 = dense 线性正规码（`owl_f8g_to_f_lin`）。
+pub struct GemvF8wF16Multi;
+
+#[kernel_tags("dom.elem", "role.gemv", "phase.decode")]
+impl KernelSpec for GemvF8wF16Multi {
+    const ENTRY: &'static str = "owl_gemv_f8w_f16_multi";
+    const SRC: &'static str = "cu/elems/gemv_f8w_f16.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("w", Dtype::F8E4M3, 2),
+        Param::t_in("s", Dtype::F32, 2),
+        Param::t_in("x", Dtype::F16, 2),
+        Param::i32("rows"),
+        Param::i32("cols"),
+        Param::i32("tokens"),
+        Param::i32("nkb"),
+        Param::t_out("y", Dtype::F16, 2),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static GEMV_F8W_F16_MULTI: KernelMeta = meta_of::<GemvF8wF16Multi>();
 
 /// `owl_moe_expert_gemm_f8w_f16` —— **MoE grouped expert GEMM**（prefill 形态）。
 ///
@@ -4234,6 +4356,52 @@ impl KernelSpec for GemvF16 {
     const DETERMINISM: Determinism = Determinism::Deterministic;
 }
 pub static GEMV_F16: KernelMeta = meta_of::<GemvF16>();
+
+/// `owl_gemv_f16_multi` —— **F16 小 m（2..=8）按行铺开 GEMM**（4 warp/CTA 各 1 行，
+/// grid=n/4；权重读一遍，x 分块进 shared）。补 F16 稠密件（GDN 投影）在 verify
+/// 走 cuBLAS 低占用 GEMM 的缺口。
+pub struct GemvF16Multi;
+
+#[kernel_tags("dom.elem", "role.gemv", "phase.decode")]
+impl KernelSpec for GemvF16Multi {
+    const ENTRY: &'static str = "owl_gemv_f16_multi";
+    const SRC: &'static str = "cu/elems/gemv_f16.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("x", Dtype::F16, 2),
+        Param::t_in("w", Dtype::F16, 2),
+        Param::t_out("out", Dtype::F16, 2),
+        Param::i32("m"),
+        Param::i32("k"),
+        Param::i32("n"),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+pub static GEMV_F16_MULTI: KernelMeta = meta_of::<GemvF16Multi>();
+
+/// `owl_gemm_f16_smallm_f16` —— **F16 小 m（1..=8）张量核 GEMM**
+/// （GDN `in_proj_qkv` 等 F16 稠密投影的 decode/verify 档；BN=32/BK=64/K4，
+/// cp.async 双缓冲 + m16n8k16 mma，red 与 A 复用 shared union）。
+pub struct GemmF16SmallmF16;
+
+#[kernel_tags("dom.elem", "role.gemm", "phase.decode", "phase.prefill")]
+impl KernelSpec for GemmF16SmallmF16 {
+    const ENTRY: &'static str = "owl_gemm_f16_smallm_f16";
+    const SRC: &'static str = "cu/elems/gemm_f16_smallm.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("x", Dtype::F16, 2),
+        Param::t_in("w", Dtype::F16, 2),
+        Param::t_out("out", Dtype::F16, 2),
+        Param::i32("m"),
+        Param::i32("k"),
+        Param::i32("n"),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+pub static GEMM_F16_SMALLM_F16: KernelMeta = meta_of::<GemmF16SmallmF16>();
 
 pub struct MoeRouterRankF32;
 

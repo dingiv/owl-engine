@@ -241,6 +241,14 @@ async fn step(
         compressed: fx.compressed.clone(),
         carry: fx.carry.clone(),
         carry_len: fx.carry_len.clone(),
+        spec_carry_cand: TensorOps::zeros(
+            Dtype::F16,
+            vec![QSA_SPEC_CARRY_ROWS, 1, 3, IDX_DIM],
+        ),
+        spec_carry_len_cand: TensorOps::zeros(
+            Dtype::U32,
+            vec![QSA_SPEC_CARRY_ROWS, 1],
+        ),
     };
 
     let mut ctx = ForwardCtx::minimal(tokens);

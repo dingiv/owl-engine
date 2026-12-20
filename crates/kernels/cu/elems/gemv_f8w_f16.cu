@@ -58,6 +58,14 @@ __device__ __forceinline__ float owl_f8g_to_f(unsigned int b) {
     return __uint_as_float(sb | ((118u + k) << 23) | (((m << (3u - k)) & 0x7u) << 20));
 }
 
+// 线性正规编码 → float（dense block-FP8：e 全为正规数，无 subnormal/NaN）。
+__device__ __forceinline__ float owl_f8g_to_f_lin(unsigned int b) {
+    const unsigned int sb = (b & 0x80u) << 24;
+    const unsigned int e = (b >> 3) & 0xFu;
+    const unsigned int m = b & 0x7u;
+    return __uint_as_float(sb | ((e + 120u) << 23) | (m << 20));
+}
+
 // warp 内一个 lane 的部分和（两级软件流水：先取下一 chunk 的 16 B）。
 __device__ __forceinline__ float owl_f8g_lane_acc(
     const unsigned char* __restrict__ wrow,
@@ -100,6 +108,13 @@ __device__ __forceinline__ void owl_f8g_stage(
     for (int j = tid; j < cols; j += nthreads) xs[j + (j >> 5)] = xrow[j];
 }
 
+__device__ __forceinline__ void owl_f8g_stage_lin(
+    const __half* __restrict__ xrow, __half* xs, float* lut,
+    const int cols, const int tid, const int nthreads) {
+    for (int i = tid; i < 256; i += nthreads) lut[i] = owl_f8g_to_f_lin((unsigned int)i);
+    for (int j = tid; j < cols; j += nthreads) xs[j + (j >> 5)] = xrow[j];
+}
+
 extern "C" __global__ void owl_gemv_f8w_f16(
     const unsigned char* __restrict__ w,  // [rows, cols] e4m3
     const float* __restrict__ s,          // [ceil(rows/128), nkb]
@@ -128,6 +143,47 @@ extern "C" __global__ void owl_gemv_f8w_f16(
     const int row = row0 + row_local;
     if (row >= rows) return;
 
+    float acc = owl_f8g_lane_acc(w + (size_t)row * cols, s + (size_t)(row >> 7) * nkb,
+                                 xs, lut, cols, lane, q, qsplit);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
+    if (qsplit == 1) {
+        if (lane == 0) y[(size_t)token * rows + row] = __float2half(acc);
+        return;
+    }
+    if (lane == 0) red[warp] = acc;
+    __syncthreads();
+    if (tid < rows_per_cta) {
+        const int r = row0 + tid;
+        if (r < rows) {
+            float sum = 0.0f;
+            for (int i = 0; i < qsplit; ++i) sum += red[tid * qsplit + i];
+            y[(size_t)token * rows + r] = __float2half(sum);
+        }
+    }
+}
+
+extern "C" __global__ void owl_gemv_f8w_lin_f16(
+    const unsigned char* __restrict__ w, const float* __restrict__ s,
+    const __half* __restrict__ x, const int rows, const int cols, const int tokens,
+    const int nkb, const int qsplit, __half* __restrict__ y) {
+    extern __shared__ unsigned char xs_raw[];
+    __half* xs = reinterpret_cast<__half*>(xs_raw);
+    __shared__ float red[OWL_F8G_WARPS];
+    __shared__ float lut[256];
+    const int token = (int)blockIdx.y;
+    if (token >= tokens) return;
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int rows_per_cta = OWL_F8G_WARPS / qsplit;
+    const int row0 = (int)blockIdx.x * rows_per_cta;
+    owl_f8g_stage_lin(x + (size_t)token * cols, xs, lut, cols, tid, (int)blockDim.x);
+    __syncthreads();
+    const int row_local = warp / qsplit;
+    const int q = warp - row_local * qsplit;
+    const int row = row0 + row_local;
+    if (row >= rows) return;
     float acc = owl_f8g_lane_acc(w + (size_t)row * cols, s + (size_t)(row >> 7) * nkb,
                                  xs, lut, cols, lane, q, qsplit);
 #pragma unroll
@@ -211,6 +267,100 @@ extern "C" __global__ void owl_moe_expert_gemv_f8w_f16(
             float sum = 0.0f;
             for (int i = 0; i < qsplit; ++i) sum += red[tid * qsplit + i];
             ye[(size_t)r * rows + rr] = __float2half(sum);
+        }
+    }
+}
+
+// ============================================================================
+// **FP8 GEMV-multi（小 m：2..=8）**：权重只读一次，4 warp/CTA 各管 1 行，
+// 每个 CTA 4 行；x 按 K=512 分块、带 pad 落 shared（全 tokens 共用）。
+//
+// 为什么需要它：MT GEMM 的 grid=(rows/128, ceil(tokens/64)) 在 verify（T=5）
+// 只有 rows/128 个 CTA（[256,8192] 仅 2 个！）⇒ 实测每个 [2048,2048] 级矩阵
+// ~150µs、330 个稠密矩阵合计 ~40ms/轮。本核按行铺开 grid=rows/4，权重读一遍，
+// x 分块 shared 供 4 行共享；4 warp/Cta 均摊，带宽形态。
+//
+// 语义与 MT GEMM 同：e4m3 × 128×128 块缩放 × f16 激活 → f32 累加。
+// 契约：cols % 128 == 0；2 <= tokens <= 8；y = [tokens, rows] f16。
+// ============================================================================
+#define OWL_F8GM_KCHUNK 512
+#define OWL_F8GM_TOKMAX 8
+#define OWL_F8GM_XSTRIDE 576  // 32 group × (16 half + 2 pad)
+
+// ============================================================================
+// **FP8 GEMV-multi（小 m：2..=8）**：权重只读一次，4 warp/CTA 各管 1 行，
+// 每个 CTA 4 行；x 按 K=512 分块、带 pad 落 shared（全 tokens 共用）。
+//
+// 为什么需要它：MT GEMM 的 grid=(rows/128, ceil(tokens/64)) 在 verify（T=5）
+// 只有 rows/128 个 CTA（[256,8192] 仅 2 个！）⇒ 实测每个 [2048,2048] 级矩阵
+// ~150µs、330 个稠密矩阵合计 ~40ms/轮。本核按行铺开 grid=rows/4，权重读一遍，
+// x 分块 shared 供 4 行共享；4 warp/Cta 均摊，带宽形态。
+//
+// 语义与 MT GEMM 同：e4m3 × 128×128 块缩放 × f16 激活 → f32 累加。
+// 契约：cols % 128 == 0；2 <= tokens <= 8；y = [tokens, rows] f16。
+// ============================================================================
+#define OWL_F8GM_KCHUNK 512
+#define OWL_F8GM_TOKMAX 8
+#define OWL_F8GM_XSTRIDE 576  // 32 group × (16 half + 2 pad)
+
+extern "C" __global__ void owl_gemv_f8w_f16_multi(
+    const unsigned char* __restrict__ w,  // [rows, cols] e4m3
+    const float* __restrict__ s,          // [ceil(rows/128), nkb]
+    const __half* __restrict__ x,         // [tokens, cols] f16
+    const int rows, const int cols, const int tokens, const int nkb,
+    __half* __restrict__ y) {             // [tokens, rows] f16
+    extern __shared__ unsigned char xs_raw[];
+    __half* xs = reinterpret_cast<__half*>(xs_raw);
+    __shared__ float lut[256];
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int row = (int)blockIdx.x * 4 + warp;
+    const int nt = tokens > OWL_F8GM_TOKMAX ? OWL_F8GM_TOKMAX : tokens;
+    for (int i = tid; i < 256; i += 128) lut[i] = owl_f8g_to_f_lin((unsigned int)i);
+    float acc[OWL_F8GM_TOKMAX];
+#pragma unroll
+    for (int t = 0; t < OWL_F8GM_TOKMAX; ++t) acc[t] = 0.0f;
+    for (int k0 = 0; k0 < cols; k0 += OWL_F8GM_KCHUNK) {
+        int klen = cols - k0;
+        if (klen > OWL_F8GM_KCHUNK) klen = OWL_F8GM_KCHUNK;
+        for (int t = 0; t < nt; ++t) {
+            const __half* xr = x + (size_t)t * cols + k0;
+            __half* dst = xs + t * OWL_F8GM_XSTRIDE;
+            for (int j = tid; j < klen; j += 128)
+                dst[(j >> 4) * 18 + (j & 15)] = xr[j];
+        }
+        __syncthreads();
+        if (row < rows) {
+            const int col_local = lane * 16;
+            if (col_local < klen) {
+                const unsigned char* wp = w + (size_t)row * cols + k0 + col_local;
+                const uint4 u = *reinterpret_cast<const uint4*>(wp);
+                const unsigned char* wb = reinterpret_cast<const unsigned char*>(&u);
+                float wv[16];
+#pragma unroll
+                for (int i = 0; i < 16; ++i) wv[i] = lut[wb[i]];
+                const int kb = (k0 + col_local) >> 7;
+                const float scale = s[(size_t)(row >> 7) * nkb + kb];
+                for (int t = 0; t < nt; ++t) {
+                    const __half* xp = xs + t * OWL_F8GM_XSTRIDE + lane * 18;
+                    float part = 0.0f;
+#pragma unroll
+                    for (int i = 0; i < 16; ++i)
+                        part = __fmaf_rn(wv[i], __half2float(xp[i]), part);
+                    acc[t] = __fmaf_rn(part, scale, acc[t]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (row < rows) {
+        for (int t = 0; t < nt; ++t) {
+            float v = acc[t];
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1)
+                v += __shfl_down_sync(0xffffffffu, v, off);
+            if (lane == 0) y[(size_t)t * rows + row] = __float2half(v);
         }
     }
 }

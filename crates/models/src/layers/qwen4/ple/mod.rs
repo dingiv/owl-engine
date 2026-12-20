@@ -36,6 +36,9 @@ pub mod seam;
 
 pub use seam::PleRun;
 
+/// 投机 verify 状态候选行数上限（= `SPEC_VERIFY_ROWS_MAX`）。
+pub const PLE_SPEC_STATE_ROWS: usize = 16;
+
 use crate::contract::ModelError;
 use crate::module::{Loadable, LoaderCtx, LoaderOps, Weight};
 use crate::ops::SemanticKernel;
@@ -197,6 +200,39 @@ impl PleLayer {
         hidden.add(&gated).add(&conv)
     }
 
+    /// **投机 verify 专用**：同 [`Self::forward`]，但主 `state` 只读，把
+    /// 接受前 n 行（n=1..T）的 conv 状态候选写入 `state_cand [T,C,S]`。
+    pub fn forward_spec(
+        &self,
+        emb: &TensorOps,
+        hidden: &TensorOps,
+        state: &TensorOps,
+        slots: &TensorOps,
+        state_cand: &TensorOps,
+        tokens: usize,
+    ) -> TensorOps {
+        let c = self.channels();
+        if let Some(e) = self.shape_guard(emb, hidden, tokens) {
+            return TensorOps::poisoned(self.dtype, vec![tokens, c], e);
+        }
+        let (k, d, state_len) = self.conv_geom();
+        let (_key, _value, gated, conv_in) = self.gate_stage(emb, hidden, tokens);
+        let conv = TensorOps::call(SemanticKernel::PleConvPrefillSpec)
+            .arg(&conv_in)
+            .arg(&self.conv1d.decl())
+            .arg(state)
+            .arg(slots)
+            .arg_usize(tokens)
+            .arg_usize(c)
+            .arg_usize(k)
+            .arg_usize(d)
+            .arg_usize(state_len)
+            .arg(state_cand)
+            .aux(&[c])
+            .with_shape(self.dtype, vec![tokens, c]);
+        hidden.add(&gated).add(&conv)
+    }
+
     /// **decode 单步**:`emb [B,E]` / `hidden [B,C]` / `slots [B]`。
     pub fn forward_step(
         &self,
@@ -270,7 +306,28 @@ impl PleLayer {
     ) -> (TensorOps, TensorOps, TensorOps, TensorOps) {
         let h = self.hidden;
         let c = h * self.hc;
-        let key = emb.matmul_nt(&self.key_proj.decl()); // [T, C]
+        // F16 小 m 张量核快路（2026-12-20）：`ple.key_proj [C,E]` 是每轮一次的
+        // 大 F16 投影（8192×2048，verify/decode m≤8）；与 GDN `in_proj_qkv` 同一
+        // 小 m F16 GEMM 核（cuBLAS 通用 GEMM 在该形状只有 ~711GB/s）。
+        let sh = emb.shape();
+        let key = if emb.dtype() == Dtype::F16
+            && sh.len() == 2
+            && (1..=8).contains(&sh[0])
+            && c >= 4096
+            && self.embed_dim % 256 == 0
+        {
+            let m = sh[0];
+            TensorOps::call(SemanticKernel::GemmF16SmallmF16)
+                .arg(emb)
+                .arg(&self.key_proj.decl())
+                .arg_i32(m as i32)
+                .arg_i32(self.embed_dim as i32)
+                .arg_i32(c as i32)
+                .aux(&[m, c, self.embed_dim])
+                .with_shape(Dtype::F16, vec![m, c])
+        } else {
+            emb.matmul_nt(&self.key_proj.decl()) // [T, C]
+        };
         let value = emb.matmul_nt(&self.value_proj.decl()); // [T, H]
         let gate = TensorOps::call(SemanticKernel::PleGate)
             .arg(&key)

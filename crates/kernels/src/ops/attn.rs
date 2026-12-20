@@ -356,9 +356,9 @@ impl KernelSpec for Int8PrefillPagedF16Pv {
     };
 }
 
-/// **INT8 prefill attention 的 KV 分片**（Br=128 / 8 warp；T≤1024）。
+/// **INT8 prefill attention 的 KV 分片**（Br=64 / 4 warp；T≤1024）。
 /// 输出 f32 partial `[nparts,T,Hq,D+2]`；`D+2` 末尾是 online-softmax 的 m/l。
-/// 大 q tile 把每层 KV 读量减半，KV 分片补足 SM 并行度。
+/// 4 warp +43KB smem ⇒ 2 CTA/SM(8 warps)独立遮 stall;T=320 波尾 3→2 波。
 pub struct Int8PrefillSplit;
 
 #[kernel_tags("dom.attn", "role.attn", "phase.prefill", "kv.main.int8")]

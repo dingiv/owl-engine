@@ -119,6 +119,22 @@ pub(crate) fn cast_16(x: &TensorOps, dt: crate::contract::Dtype) -> TensorOps {
 /// r ∈ [0, outer),dst[r·out_dim + d] = src[r·src_dim + start + d]。
 /// attention q gate 切分 / GDN qkv 投影列切分与 conv 权重行切分共用。
 /// dtype 跟随 src 声明(F5 整模切换;纯 gather 拷贝,f16 位型直搬)。
+fn arena_offset_through_views(t: &TensorOps) -> Option<usize> {
+    match &t.op {
+        crate::ops::Op::Seg { .. } => Some(0),
+        crate::ops::Op::Reshape => t
+            .parents
+            .first()
+            .and_then(|p| arena_offset_through_views(p)),
+        crate::ops::Op::SliceView { offset_elems } => t
+            .parents
+            .first()
+            .and_then(|p| arena_offset_through_views(p))
+            .map(|o| o + offset_elems),
+        _ => None,
+    }
+}
+
 pub(crate) fn narrow_strided(
     src: &TensorOps,
     outer: usize,
@@ -131,7 +147,14 @@ pub(crate) fn narrow_strided(
     // r·src_dim + start + d 连续 ⟺ outer==1(单行)∨ src_dim==out_dim
     // (无跨行间隙)——两者平铺域同为 [start, start + outer·out_dim)。
     // decode T=1 的全部 narrow 命中此臂;非连续(prefill 批量)仍物化。
-    if outer == 1 || src_dim == out_dim {
+    //
+    // **arena 段例外**（2026-12-16 协议约束）：`Arg::Segment` 只能指向
+    // 段首，非零偏移的 SliceView 作为数据实参无法过线。段上取非零切片
+    // ⇒ 退回 `Narrow` 物化核（源段仍以 offset 0 传入，核内按 start 读）。
+    let arena_slices_nonzero = arena_offset_through_views(src)
+        .map(|off| off + start != 0)
+        .unwrap_or(false);
+    if (outer == 1 || src_dim == out_dim) && !arena_slices_nonzero {
         return src.slice_view(start, shape);
     }
     let dt = src.dtype;

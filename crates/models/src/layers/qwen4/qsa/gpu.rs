@@ -1913,3 +1913,72 @@ mod paged_tests {
         assert!(!out.is_poisoned());
     }
 }
+
+/// 投机 verify 的 QSA carry 候选（算「接受前 n 行」的 carry，n=1..T）。
+/// 主 `carry` 只读不写；写 `carry_cand`（t_in scratch）+ `carry_len_cand`（dst）。
+#[allow(clippy::too_many_arguments)]
+pub fn spec_carry_candidates(
+    k: &TensorOps,
+    carry_in: &TensorOps,
+    carry_len_in: &TensorOps,
+    seq_base: &TensorOps,
+    dep: &TensorOps,
+    carry_cand: &TensorOps,
+    carry_len_cand: &TensorOps,
+    t: usize,
+    d: usize,
+) -> TensorOps {
+    let cshape = carry_in.shape();
+    let bad = |detail: String| {
+        TensorOps::poisoned(
+            Dtype::U32,
+            vec![crate::layers::qwen4::qsa::QSA_SPEC_CARRY_ROWS, 1],
+            detail,
+        )
+    };
+    if cshape.len() != 3 || cshape[1] != 3 || cshape[2] != d {
+        return bad(format!(
+            "QSA spec carry candidates: carry {:?} 必须是 [S,3,{d}]",
+            cshape
+        ));
+    }
+    let s = cshape[0];
+    let want_cand = [crate::layers::qwen4::qsa::QSA_SPEC_CARRY_ROWS, s, 3, d];
+    if k.shape() != [t, d]
+        || k.dtype != Dtype::F16
+        || carry_in.dtype != Dtype::F16
+        || carry_len_in.shape() != [s]
+        || carry_len_in.dtype != Dtype::U32
+        || seq_base.shape() != [s]
+        || seq_base.dtype != Dtype::U32
+        || dep.shape().iter().product::<usize>() == 0
+        || carry_cand.shape() != want_cand
+        || carry_cand.dtype != Dtype::F16
+        || carry_len_cand.shape() != [crate::layers::qwen4::qsa::QSA_SPEC_CARRY_ROWS, s]
+        || carry_len_cand.dtype != Dtype::U32
+    {
+        return bad(format!(
+            "QSA spec carry candidates: 形状/dtype 不匹配 k={:?} carry={:?} len={:?} base={:?} cand={:?} cand_len={:?}",
+            k.shape(),
+            carry_in.shape(),
+            carry_len_in.shape(),
+            seq_base.shape(),
+            carry_cand.shape(),
+            carry_len_cand.shape()
+        ));
+    }
+    TensorOps::call_dst(carry_len_cand, SemanticKernel::QsaSpecCarryCandidates)
+        .arg(k)
+        .arg(carry_in)
+        .arg(carry_len_in)
+        .arg(seq_base)
+        .arg(dep)
+        .arg_i32(s as i32)
+        .arg_i32(d as i32)
+        .arg_i32(t as i32)
+        .arg(carry_cand)
+        .with_shape(
+            Dtype::U32,
+            vec![crate::layers::qwen4::qsa::QSA_SPEC_CARRY_ROWS, s],
+        )
+}

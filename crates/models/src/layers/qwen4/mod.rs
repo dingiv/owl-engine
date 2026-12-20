@@ -671,6 +671,7 @@ impl Qwen4Model {
         let gdn_options = GdnOptions {
             act_silu: t.gdn.output_gate_type == "silu",
             split_proj: true,
+            selective_f16_qkv: false,
         };
         let mut layers = Vec::with_capacity(t.layer_types.len());
         for (i, kind) in t.layer_types.iter().enumerate() {
@@ -1342,6 +1343,7 @@ impl Qwen4Model {
             qsa_kvs: None,
             qsa_tables: ctx.qsa_tables,
             qsa_cache: ctx.qsa_kvs.and_then(|s| s.get(kvi)),
+            qsa_spec_cand: ctx.qsa_spec_cand,
             ts_buf: ctx.ts_buf.clone(),
             attn_v2: ctx.attn_v2.clone(),
             prefill_split: ctx.prefill_split.clone(),
@@ -2199,6 +2201,7 @@ impl Qwen4Model {
         let gdn_options = GdnOptions {
             act_silu: t.gdn.output_gate_type == "silu",
             split_proj: true,
+            selective_f16_qkv: false,
         };
         let mtp = crate::layers::qwen4::mtp::Qwen4Mtp::new_src_kind(
             t,
@@ -2303,16 +2306,24 @@ pub fn build_decoder_layer(
     )
     .with_fusion(crate::layers::qwen4::hyper::HcFusion::Fused);
     let mixer = match kind {
-        LayerKind::LinearAttention => Qwen4Mixer::Gdn(GatedDeltaNet::new_with_options(
-            t.gdn.num_key_heads,
-            t.gdn.key_head_dim,
-            t.gdn.num_value_heads,
-            t.gdn.value_head_dim,
-            t.hidden_size,
-            t.rms_norm_eps,
-            ls,
-            gdn_options,
-        )),
+        LayerKind::LinearAttention => {
+            // **GDN selective F16**（2026-12-20）：qkv/b/a 保 F16（递归状态输入/门控），
+            // z/out 走 block-FP8（省 ~480MiB，为 262k/400k 上下文腾显存；64K/100K
+            // marker 此前已验证通过）。uniform Fp8Block 之外保持原计划。
+            let selective = matches!(ls.uniform_plan(), Some(QuantPlan::Fp8Block));
+            let mut gopts = gdn_options;
+            gopts.selective_f16_qkv = selective;
+            Qwen4Mixer::Gdn(GatedDeltaNet::new_with_options(
+                t.gdn.num_key_heads,
+                t.gdn.key_head_dim,
+                t.gdn.num_value_heads,
+                t.gdn.value_head_dim,
+                t.hidden_size,
+                t.rms_norm_eps,
+                ls,
+                gopts,
+            ))
+        }
         LayerKind::IndexedAttention => {
             let idx_rotary = (t.qsa.head_dim as f32 * t.qsa.partial_rotary_factor).round() as usize;
             let qsa_indexer = Qwen4QsaIndexerCfg {
@@ -2564,6 +2575,7 @@ mod tests {
             emb: TensorOps::zeros(Dtype::F16, vec![t, model.ple().unwrap().embed_dim()]),
             state: TensorOps::zeros(Dtype::F32, vec![1, hc * h, 9]),
             slots: TensorOps::zeros(Dtype::F32, vec![1]),
+            state_cand: None,
         };
         let ctx = ForwardCtx::minimal(t);
         let out = crate::layers::qwen4::ple::seam::inject(

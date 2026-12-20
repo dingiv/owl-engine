@@ -282,10 +282,21 @@ impl SparseMoe {
         // `Linear` 字段同时喂解释器的 AR 判定），所以装载面/运行面不会再分家。
         // 漏掉本调用 = 解释器 AR 一个**已复制**的张量 = 两 rank 各加一遍
         // （Qwen4 TP2 实案：shared 贡献翻倍 ⇒ 输出整体失真）。
+        // **shared expert 用 W4A16AWQ，不跟 dense block-FP8**（2026-12-19 性能修复）：
+        // shared gate|up/down 是小矩阵（512/2048），W4A16 走 `g32_add_shared` 融合
+        // 核（gate_up->silu->add_shared 2 发）；FP8 走 3 个通用 f8w 节点且带宽极低。
+        let plan_src: crate::module::PlanSource<'a> = plan.into();
+        let shared_src = match plan_src.uniform_plan() {
+            Some(crate::module::QuantPlan::Fp8Block) => {
+                crate::module::PlanSource::from(crate::module::QuantPlan::W4A16Awq)
+                    .with_facts(plan_src.facts())
+            }
+            _ => plan_src,
+        };
         let shared = if merge_shared {
-            Mlp::new_merged(h, spec.shared_intermediate, plan).with_replicated_tp()
+            Mlp::new_merged(h, spec.shared_intermediate, shared_src).with_replicated_tp()
         } else {
-            Mlp::new(h, spec.shared_intermediate, plan).with_replicated_tp()
+            Mlp::new(h, spec.shared_intermediate, shared_src).with_replicated_tp()
         };
         Self {
             spec,

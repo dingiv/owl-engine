@@ -23,7 +23,9 @@ pub fn family_of_plan(p: QuantPlan) -> OpFamily {
         // 装载期 W4 g32：权重是 4 bit、激活 f16 ⇒ 归 W4A16 族（注意它的核不是
         // marlin 而是自研 g32 核，但族判据用的是"W4A16 权重 + f16 激活"这个事实）
         QuantPlan::W4G32Derive => OpFamily::MarlinW4A16,
-        QuantPlan::F16 | QuantPlan::I8W | QuantPlan::I8W8 => OpFamily::CublasF16,
+        QuantPlan::Fp8Block | QuantPlan::F16 | QuantPlan::I8W | QuantPlan::I8W8 => {
+            OpFamily::CublasF16
+        }
     }
 }
 

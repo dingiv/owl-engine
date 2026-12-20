@@ -35,6 +35,13 @@
 //   与 `gemm_i8w_a16_tc_mt` 同分块 ⇒ 同一套 M/N 边界结论可直接复用。
 //
 // 约束：`cols % 128 == 0`（否则一个 k-tile 会跨 scale 块）、`tokens >= 1`。
+//
+// **两种字节编码并存（2026-12-20）**：
+//   - 专家 bank（`moe_expert_*` / 标准 `mt_*` 入口）：检查点原生 E4M3FN，
+//     `owl_f8mt_hbits` 含 subnormal/NaN；
+//   - dense block-FP8（`Fp8BlockPack` 装载期量化 → `_lin_*` / `smallm_*`）：
+//     线性正规码 `value=(1+m/8)*2^(e-7)`（无 subnormal/NaN，0x7F=480，
+//     全零块 scale=0），两字节一次 `prmt+移位+加` 无分支转换。
 // ============================================================================
 
 #include <cuda_fp16.h>
@@ -68,6 +75,33 @@ __device__ __forceinline__ unsigned int owl_f8mt_pack2(unsigned int lo, unsigned
     return owl_f8mt_hbits(lo) | (owl_f8mt_hbits(hi) << 16);
 }
 
+// Linear-normal dense FP8 pair conversion: e4m3-shaped byte -> half via
+//   low7 = e<<3|m,  value = (1+m/8)*2^(e-7)
+// i.e. half bits = (low7<<7) + 0x2000, sign at bit15.  Two bytes packed in
+// one 32-bit op (no LUT, no branch; matches transform::encode_fp8_linear).
+__device__ __forceinline__ unsigned int owl_f8sm_pair_fast(unsigned int w) {
+    const unsigned int u = __byte_perm(w, 0u, 0x4140u);
+    const unsigned int low = u & 0x007F007Fu;
+    const unsigned int sgn = (u & 0x00800080u) << 8;
+    return sgn | ((low << 7) + 0x20002000u);
+}
+
+template <typename T, bool BF16>
+__device__ __forceinline__ unsigned int owl_f8mt_pair_lin(
+    const unsigned char* p, float ws, __half2 ws2) {
+    const unsigned short w = *reinterpret_cast<const unsigned short*>(p);
+    const unsigned int bits = owl_f8sm_pair_fast((unsigned int)w);
+    const __half2 v = *reinterpret_cast<const __half2*>(&bits);
+    if constexpr (BF16) {
+        const float2 f = __half22float2(v);
+        const __nv_bfloat162 o = __floats2bfloat162_rn(f.x * ws, f.y * ws);
+        return *reinterpret_cast<const unsigned int*>(&o);
+    } else {
+        const __half2 o = __hmul2(v, ws2);
+        return *reinterpret_cast<const unsigned int*>(&o);
+    }
+}
+
 template <typename T> __device__ __forceinline__ T owl_f8mt_from_f(float x);
 template <> __device__ __forceinline__ __half owl_f8mt_from_f<__half>(float x) {
     return __float2half(x);
@@ -98,6 +132,18 @@ __device__ __forceinline__ void owl_f8mt_cp_async_16(void* dst, const void* src,
     const uint32_t s = (uint32_t)__cvta_generic_to_shared(dst);
     const int sz = valid ? 16 : 0;
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                 :: "r"(s), "l"(src), "r"(sz));
+#else
+    uint4 v = {0, 0, 0, 0};
+    if (valid) v = *reinterpret_cast<const uint4*>(src);
+    *reinterpret_cast<uint4*>(dst) = v;
+#endif
+}
+__device__ __forceinline__ void owl_f8mt_cp_async_16_ca(void* dst, const void* src, bool valid) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    const uint32_t s = (uint32_t)__cvta_generic_to_shared(dst);
+    const int sz = valid ? 16 : 0;
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n"
                  :: "r"(s), "l"(src), "r"(sz));
 #else
     uint4 v = {0, 0, 0, 0};
@@ -148,7 +194,7 @@ __device__ __forceinline__ void owl_f8mt_load_tile(
     owl_f8mt_cp_commit();
 }
 
-template <typename T, bool BF16>
+template <typename T, bool BF16, bool LIN = false>
 __device__ __forceinline__ void owl_f8w_tile_body(
     const unsigned char* __restrict__ w,   // [rows, cols]（已按 expert 偏移）
     const float* __restrict__ s,           // [rows/128, nkb]（已按 expert 偏移）
@@ -208,10 +254,10 @@ __device__ __forceinline__ void owl_f8w_tile_body(
             const int bn1 = bn0 + 8;
             const unsigned char* p0 = &bs[stage][bn0][kk + 2 * t4];
             const unsigned char* p1 = &bs[stage][bn1][kk + 2 * t4];
-            const uint32_t b00 = owl_f8mt_pair<T, BF16>(p0, ws, ws2);
-            const uint32_t b01 = owl_f8mt_pair<T, BF16>(p0 + 8, ws, ws2);
-            const uint32_t b10 = owl_f8mt_pair<T, BF16>(p1, ws, ws2);
-            const uint32_t b11 = owl_f8mt_pair<T, BF16>(p1 + 8, ws, ws2);
+            const uint32_t b00 = LIN ? owl_f8mt_pair_lin<T, BF16>(p0, ws, ws2) : owl_f8mt_pair<T, BF16>(p0, ws, ws2);
+            const uint32_t b01 = LIN ? owl_f8mt_pair_lin<T, BF16>(p0 + 8, ws, ws2) : owl_f8mt_pair<T, BF16>(p0 + 8, ws, ws2);
+            const uint32_t b10 = LIN ? owl_f8mt_pair_lin<T, BF16>(p1, ws, ws2) : owl_f8mt_pair<T, BF16>(p1, ws, ws2);
+            const uint32_t b11 = LIN ? owl_f8mt_pair_lin<T, BF16>(p1 + 8, ws, ws2) : owl_f8mt_pair<T, BF16>(p1 + 8, ws, ws2);
 #pragma unroll
             for (int mt = 0; mt < OWL_F8MT_M_TILES; ++mt) {
                 if (mt * 16 >= m_count) continue;  // 整块 A 行都在 token 外
@@ -295,6 +341,254 @@ __device__ __forceinline__ void owl_f8w_tile_body(
     __syncthreads();
 }
 
+
+// ============================================================================
+// **FP8 小块缩放 W8A16 小 m（1..=8）张量核 GEMM**（2026-12-20 线性正规编码）
+// m16n8k16 f16 MMA；M=16 行只用到 tokens≤8 行；BN 行、BK=64、K GROUPS 组切分；
+// 权重按 `encode_fp8_linear` 的线性正规码存储，转换 = 无 LUT/无分支的位运算。
+// 约束：cols%256==0（GROUPS=4 整除 nchunks）、tokens 1..=8。
+// ============================================================================
+#define OWL_F8SM_BK 64
+#define OWL_F8SM_ASTRIDE (OWL_F8SM_BK + 8)
+#define OWL_F8SM_BSTRIDE (OWL_F8SM_BK + 16)
+
+template <int BN, int GROUPS>
+__device__ __forceinline__ void owl_f8sm_body(
+    const unsigned char* __restrict__ w,
+    const float* __restrict__ s,
+    const __half* __restrict__ x,
+    const int rows, const int cols, const int tokens, const int nkb,
+    __half* __restrict__ y) {
+    constexpr int WPG = BN / 8;
+    constexpr int GTHREADS = WPG * 32;
+    constexpr int BK = OWL_F8SM_BK;
+    constexpr int ASTR = OWL_F8SM_ASTRIDE;
+    constexpr int BSTR = OWL_F8SM_BSTRIDE;
+    __shared__ unsigned char bs[GROUPS][2][BN][BSTR];
+    __shared__ __half as[GROUPS][2][8][ASTR];
+    __shared__ float red[GROUPS][WPG * 64];
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int grp = warp / WPG;
+    const int lw = warp % WPG;
+    const int ltid = tid - grp * GTHREADS;
+    const int g = lane >> 2;
+    const int t4 = lane & 3;
+    const int block_n = (int)blockIdx.x * BN;
+    const int nchunks = cols / BK;
+    const int cpg = nchunks / GROUPS;
+    const int c_base = grp * cpg;
+    auto load = [&](int stage, int k0) {
+        const int bchunks = BN * (BK / 16);
+        for (int idx = ltid; idx < bchunks; idx += GTHREADS) {
+            const int r = idx / (BK / 16);
+            const int j = idx % (BK / 16);
+            const int n = block_n + r;
+            const bool ok = n < rows;
+            const unsigned char* src = ok ? w + (size_t)n * cols + k0 + j * 16 : w;
+            owl_f8mt_cp_async_16(&bs[grp][stage][r][j * 16], src, ok);
+        }
+        const int achunks = tokens * (BK / 8);
+        for (int idx = ltid; idx < achunks; idx += GTHREADS) {
+            const int t = idx / (BK / 8);
+            const int j = idx % (BK / 8);
+            owl_f8mt_cp_async_16_ca(&as[grp][stage][t][j * 8],
+                                    x + (size_t)t * cols + k0 + j * 8, true);
+        }
+        owl_f8mt_cp_commit();
+    };
+    load(0, c_base * BK);
+    float c0 = 0.f, c1 = 0.f, c2 = 0.f, c3 = 0.f;
+    int stage = 0;
+    for (int j = 0; j < cpg; ++j) {
+        owl_f8mt_cp_wait();
+        asm volatile("bar.sync %0, %1;" :: "r"(grp + 1), "r"(GTHREADS));
+        if (j + 1 < cpg) load(stage ^ 1, (c_base + j + 1) * BK);
+        const int k0 = (c_base + j) * BK;
+        const float ws = s[(size_t)(block_n / OWL_F8MT_SCALE_BLOCK) * (size_t)nkb +
+                           (size_t)(k0 / OWL_F8MT_SCALE_BLOCK)];
+        const __half2 ws2 = __float2half2_rn(ws);
+        for (int kk = 0; kk < BK; kk += 16) {
+            const unsigned char* p0 = &bs[grp][stage][lw * 8 + g][kk + 2 * t4];
+            const unsigned short w0 = *reinterpret_cast<const unsigned short*>(p0);
+            const unsigned short w1 = *reinterpret_cast<const unsigned short*>(p0 + 8);
+            uint32_t bits0 = owl_f8sm_pair_fast((unsigned int)w0);
+            uint32_t bits1 = owl_f8sm_pair_fast((unsigned int)w1);
+            __half2 hv0 = *reinterpret_cast<__half2*>(&bits0);
+            __half2 hv1 = *reinterpret_cast<__half2*>(&bits1);
+            __half2 sb0 = __hmul2(hv0, ws2);
+            __half2 sb1 = __hmul2(hv1, ws2);
+            const uint32_t b0 = *reinterpret_cast<uint32_t*>(&sb0);
+            const uint32_t b1 = *reinterpret_cast<uint32_t*>(&sb1);
+            uint32_t a0 = 0, a2 = 0;
+            if (g < tokens) {
+                a0 = *reinterpret_cast<const uint32_t*>(&as[grp][stage][g][kk + 2 * t4]);
+                a2 = *reinterpret_cast<const uint32_t*>(&as[grp][stage][g][kk + 2 * t4 + 8]);
+            }
+            const uint32_t a1 = 0, a3 = 0;
+            asm volatile(
+                "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+        }
+        stage ^= 1;
+    }
+    red[grp][lw * 64 + lane * 2] = c0;
+    red[grp][lw * 64 + lane * 2 + 1] = c1;
+    __syncthreads();
+    if (grp == 0) {
+        const int row0 = block_n + lw * 8 + 2 * t4;
+        if (g < tokens) {
+            float v0 = red[0][lw * 64 + lane * 2];
+            float v1 = red[0][lw * 64 + lane * 2 + 1];
+#pragma unroll
+            for (int q = 1; q < GROUPS; ++q) {
+                v0 += red[q][lw * 64 + lane * 2];
+                v1 += red[q][lw * 64 + lane * 2 + 1];
+            }
+            if (row0 < rows) y[(size_t)g * rows + row0] = __float2half(v0);
+            if (row0 + 1 < rows) y[(size_t)g * rows + row0 + 1] = __float2half(v1);
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(512, 2)
+owl_gemm_f8w_a16_tc_smallm_f16(
+    const unsigned char* __restrict__ w, const float* __restrict__ s,
+    const __half* __restrict__ x, const int rows, const int cols, const int tokens,
+    const int nkb, __half* __restrict__ y) {
+    owl_f8sm_body<32, 4>(w, s, x, rows, cols, tokens, nkb, y);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 6)
+owl_gemm_f8w_a16_tc_smallm_f16_b8(
+    const unsigned char* __restrict__ w, const float* __restrict__ s,
+    const __half* __restrict__ x, const int rows, const int cols, const int tokens,
+    const int nkb, __half* __restrict__ y) {
+    owl_f8sm_body<8, 4>(w, s, x, rows, cols, tokens, nkb, y);
+}
+
+// dynamic-shared variant: GROUPS=8 (BN=32, 1024 threads, 67584 B) for mid rows.
+template <int BN, int GROUPS>
+__device__ __forceinline__ void owl_f8sm_dyn_body(
+    unsigned char* __restrict__ dynmem,
+    const unsigned char* __restrict__ w, const float* __restrict__ s,
+    const __half* __restrict__ x, const int rows, const int cols, const int tokens,
+    const int nkb, __half* __restrict__ y) {
+    constexpr int WPG = BN / 8;
+    constexpr int GTHREADS = WPG * 32;
+    constexpr int BK = OWL_F8SM_BK;
+    constexpr int ASTR = OWL_F8SM_ASTRIDE;
+    constexpr int BSTR = OWL_F8SM_BSTRIDE;
+    constexpr int BS_SZ = GROUPS * 2 * BN * BSTR;
+    constexpr int AS_SZ = GROUPS * 2 * 8 * ASTR * 2;
+    unsigned char* bs = dynmem;
+    __half* as = reinterpret_cast<__half*>(dynmem + BS_SZ);
+    float* red = reinterpret_cast<float*>(dynmem + BS_SZ + AS_SZ);
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int grp = warp / WPG;
+    const int lw = warp % WPG;
+    const int ltid = tid - grp * GTHREADS;
+    const int g = lane >> 2;
+    const int t4 = lane & 3;
+    const int block_n = (int)blockIdx.x * BN;
+    const int nchunks = cols / BK;
+    const int cpg = nchunks / GROUPS;
+    const int c_base = grp * cpg;
+    auto Bptr = [&](int st, int r) -> unsigned char* {
+        return bs + (((grp * 2 + st) * BN + r) * BSTR);
+    };
+    auto Aptr = [&](int st, int t) -> __half* {
+        return as + (((grp * 2 + st) * 8 + t) * ASTR);
+    };
+    auto load = [&](int stage, int k0) {
+        const int bchunks = BN * (BK / 16);
+        for (int idx = ltid; idx < bchunks; idx += GTHREADS) {
+            const int r = idx / (BK / 16);
+            const int j = idx % (BK / 16);
+            const int n = block_n + r;
+            const bool ok = n < rows;
+            const unsigned char* src = ok ? w + (size_t)n * cols + k0 + j * 16 : w;
+            owl_f8mt_cp_async_16(Bptr(stage, r) + j * 16, src, ok);
+        }
+        const int achunks = tokens * (BK / 8);
+        for (int idx = ltid; idx < achunks; idx += GTHREADS) {
+            const int t = idx / (BK / 8);
+            const int j = idx % (BK / 8);
+            owl_f8mt_cp_async_16_ca(Aptr(stage, t) + j * 8,
+                                    x + (size_t)t * cols + k0 + j * 8, true);
+        }
+        owl_f8mt_cp_commit();
+    };
+    load(0, c_base * BK);
+    float c0 = 0.f, c1 = 0.f, c2 = 0.f, c3 = 0.f;
+    int stage = 0;
+    for (int j = 0; j < cpg; ++j) {
+        owl_f8mt_cp_wait();
+        asm volatile("bar.sync %0, %1;" :: "r"(grp + 1), "r"(GTHREADS));
+        if (j + 1 < cpg) load(stage ^ 1, (c_base + j + 1) * BK);
+        const int k0 = (c_base + j) * BK;
+        const float ws = s[(size_t)(block_n / OWL_F8MT_SCALE_BLOCK) * (size_t)nkb +
+                           (size_t)(k0 / OWL_F8MT_SCALE_BLOCK)];
+        const __half2 ws2 = __float2half2_rn(ws);
+        for (int kk = 0; kk < BK; kk += 16) {
+            const unsigned char* p0 = Bptr(stage, lw * 8 + g) + kk + 2 * t4;
+            const unsigned short w0 = *reinterpret_cast<const unsigned short*>(p0);
+            const unsigned short w1 = *reinterpret_cast<const unsigned short*>(p0 + 8);
+            uint32_t bits0 = owl_f8sm_pair_fast((unsigned int)w0);
+            uint32_t bits1 = owl_f8sm_pair_fast((unsigned int)w1);
+            __half2 hv0 = *reinterpret_cast<__half2*>(&bits0);
+            __half2 hv1 = *reinterpret_cast<__half2*>(&bits1);
+            __half2 sb0 = __hmul2(hv0, ws2);
+            __half2 sb1 = __hmul2(hv1, ws2);
+            const uint32_t b0 = *reinterpret_cast<uint32_t*>(&sb0);
+            const uint32_t b1 = *reinterpret_cast<uint32_t*>(&sb1);
+            uint32_t a0 = 0, a2 = 0;
+            if (g < tokens) {
+                a0 = *reinterpret_cast<const uint32_t*>(Aptr(stage, g) + kk + 2 * t4);
+                a2 = *reinterpret_cast<const uint32_t*>(Aptr(stage, g) + kk + 2 * t4 + 8);
+            }
+            const uint32_t a1 = 0, a3 = 0;
+            asm volatile(
+                "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+        }
+        stage ^= 1;
+    }
+    red[(grp * WPG + lw) * 64 + lane * 2] = c0;
+    red[(grp * WPG + lw) * 64 + lane * 2 + 1] = c1;
+    __syncthreads();
+    if (grp == 0) {
+        const int row0 = block_n + lw * 8 + 2 * t4;
+        if (g < tokens) {
+            float v0 = red[(lw) * 64 + lane * 2];
+            float v1 = red[(lw) * 64 + lane * 2 + 1];
+#pragma unroll
+            for (int q = 1; q < GROUPS; ++q) {
+                v0 += red[(q * WPG + lw) * 64 + lane * 2];
+                v1 += red[(q * WPG + lw) * 64 + lane * 2 + 1];
+            }
+            if (row0 < rows) y[(size_t)g * rows + row0] = __float2half(v0);
+            if (row0 + 1 < rows) y[(size_t)g * rows + row0 + 1] = __float2half(v1);
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(1024, 1)
+owl_gemm_f8w_a16_tc_smallm_f16_g8(
+    const unsigned char* __restrict__ w, const float* __restrict__ s,
+    const __half* __restrict__ x, const int rows, const int cols, const int tokens,
+    const int nkb, __half* __restrict__ y) {
+    extern __shared__ unsigned char dynmem[];
+    owl_f8sm_dyn_body<32, 8>(dynmem, w, s, x, rows, cols, tokens, nkb, y);
+}
+
 extern "C" __global__ void owl_gemm_f8w_a16_tc_mt_f16(
     const unsigned char* __restrict__ w, const float* __restrict__ s,
     const __half* __restrict__ x, const int rows, const int cols, const int tokens,
@@ -315,6 +609,29 @@ extern "C" __global__ void owl_gemm_f8w_a16_tc_mt_bf16(
     const int m_count = min(OWL_F8MT_BM, tokens - m_base);
     owl_f8w_tile_body<__nv_bfloat16, true>(w, s, x, rows, cols, nkb, m_base, m_count,
                                            (int)blockIdx.x * OWL_F8MT_BN, y);
+}
+
+
+extern "C" __global__ void owl_gemm_f8w_lin_a16_tc_mt_f16(
+    const unsigned char* __restrict__ w, const float* __restrict__ s,
+    const __half* __restrict__ x, const int rows, const int cols, const int tokens,
+    const int nkb, __half* __restrict__ y) {
+    const int m_base = (int)blockIdx.y * OWL_F8MT_BM;
+    if (m_base >= tokens) return;
+    const int m_count = min(OWL_F8MT_BM, tokens - m_base);
+    owl_f8w_tile_body<__half, false, true>(w, s, x, rows, cols, nkb, m_base, m_count,
+                                           (int)blockIdx.x * OWL_F8MT_BN, y);
+}
+
+extern "C" __global__ void owl_gemm_f8w_lin_a16_tc_mt_bf16(
+    const unsigned char* __restrict__ w, const float* __restrict__ s,
+    const __nv_bfloat16* __restrict__ x, const int rows, const int cols, const int tokens,
+    const int nkb, __nv_bfloat16* __restrict__ y) {
+    const int m_base = (int)blockIdx.y * OWL_F8MT_BM;
+    if (m_base >= tokens) return;
+    const int m_count = min(OWL_F8MT_BM, tokens - m_base);
+    owl_f8w_tile_body<__nv_bfloat16, true, true>(w, s, x, rows, cols, nkb, m_base, m_count,
+                                                 (int)blockIdx.x * OWL_F8MT_BN, y);
 }
 
 // ============================================================================

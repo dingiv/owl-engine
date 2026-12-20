@@ -148,8 +148,18 @@ impl HyperConnection {
         );
         assert!(eps.is_finite() && eps > 0.0, "HyperConnection: eps 非法");
         let width = hc * hidden;
-        let down_plan = src.of(role.down_key(), lowrank, width);
-        let up_plan = src.of(role.up_key(), width, lowrank);
+        // **HC 低秩件用 W4A16AWQ，不跟 dense block-FP8**（2026-12-19 性能修复）：
+        // 这两件形状（[lowrank, hc*H] / [hc*H, lowrank]）是 HC 专属小件，W4A16 触发
+        // `forward_g32_silu` / `forward_g32_up_mix` 融合核（`hc_up_mix` 一发），而
+        // FP8 退化成 4 个通用 f8w 节点 ≈ 96µs/层（40 层 ≈ 3.8ms/轮，占 verify 1/5）。
+        let hc_src = match src.uniform_plan() {
+            Some(QuantPlan::Fp8Block) => {
+                PlanSource::from(QuantPlan::W4A16Awq).with_facts(src.facts())
+            }
+            _ => src,
+        };
+        let down_plan = hc_src.of(role.down_key(), lowrank, width);
+        let up_plan = hc_src.of(role.up_key(), width, lowrank);
         let mut down = Linear::new(role.down_key(), lowrank, width, down_plan);
         // HC down 的 scale_silu 可折进隔离版 Marlin 最终 C 写回；
         // 仅 AWQ Marlin 臂生效，m=1 的 g32 GEMV 仍走外部 scale_silu。

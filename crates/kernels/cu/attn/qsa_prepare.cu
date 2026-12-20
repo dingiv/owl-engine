@@ -131,7 +131,11 @@ __device__ __forceinline__ void qsa_prepare_compress_body(
         }
         __syncthreads();
     }
-    const float inv = rsqrtf(s[0] / (float)D + eps);
+    // 先取归约结果进寄存器并加屏障，避免快的 warp 覆写 s[d] 后
+    // 慢 warp 才读 s[0]（会算出随机 inv，x_0<0 时产生 NaN）。
+    const float s0 = s[0];
+    __syncthreads();
+    const float inv = rsqrtf(s0 / (float)D + eps);
     const float x = mean * inv * (1.0f + __half2float(k_norm[d]));
     s[d] = x;
     __syncthreads();
@@ -234,5 +238,67 @@ extern "C" __global__ void owl_qsa_carry_update_f16(
     }
     if (d == 0) {
         carry_len_out[seq] = out_len;
+    }
+}
+
+// ============================================================================
+// 投机 verify 的 QSA carry 候选（2026-12-19）：
+//   verify 图一次处理 T 行（anchor + drafts），但最终只接受前 n=m+1 行
+//   （m=接受的 draft 数；n∈[1,T]）。旧路径把 carry 按全部 T 行原地推进 ⇒
+//   部分接受时 carry 指向被拒 draft，下一轮压缩 group / attention 漂。
+//   本核按旧 carry + 当前块前 n 行，一次算出 n=1..T 的全部 carry 候选；
+//   host 收 m 后用 copy_batch 把第 n-1 份拷回主 carry/carry_len。
+// ============================================================================
+extern "C" __global__ void owl_qsa_spec_carry_candidates_f16(
+    const __half* __restrict__ k,          // [T,D] 本块 raw indexer K
+    const __half* __restrict__ carry_in,   // [S,3,D] 右对齐旧 carry
+    const int* __restrict__ carry_len_in,  // [S]
+    const int* __restrict__ seq_base,      // [S]
+    const __half* __restrict__ dep,        // 树序依赖边（不解引用）
+    int S, int D, int T,
+    __half* __restrict__ carry_cand,       // [T,S,3,D]
+    int* __restrict__ carry_len_cand) {    // [T,S]
+    (void)dep;
+    const int n = blockIdx.x + 1;          // 接受前 n 行
+    const int seq = blockIdx.y;
+    const int d = threadIdx.x;
+    if (seq >= S || d >= D || n > T) {
+        return;
+    }
+    const int base = seq_base[seq];
+    const int clen = carry_len_in[seq] < 3 ? carry_len_in[seq] : 3;
+    const int out_len = (clen + n < 3) ? (clen + n) : 3;
+
+    float cvals[3];
+#pragma unroll
+    for (int ci = 0; ci < 3; ++ci) {
+        cvals[ci] = (ci >= 3 - clen)
+            ? __half2float(carry_in[((long long)seq * 3 + ci) * D + d])
+            : 0.0f;
+    }
+    float vals[3] = {0.0f, 0.0f, 0.0f};
+    for (int i = 0; i < out_len; ++i) {
+        const int dst = 3 - out_len + i;
+        const int p = base + n - out_len + i;
+        if (p >= base) {
+            const int local = p - base;
+            if (local >= 0 && local < n) {
+                vals[dst] = __half2float(k[(long long)local * D + d]);
+            }
+        } else {
+            const int ci = 3 - (base - p);
+            if (ci >= 0 && ci < 3) {
+                vals[dst] = cvals[ci];
+            }
+        }
+    }
+#pragma unroll
+    for (int dst = 0; dst < 3; ++dst) {
+        const long long off =
+            (((long long)(n - 1) * S + seq) * 3 + dst) * D + d;
+        carry_cand[off] = __float2half(vals[dst]);
+    }
+    if (d == 0) {
+        carry_len_cand[(long long)(n - 1) * S + seq] = out_len;
     }
 }

@@ -184,6 +184,8 @@ pub struct ForwardCtx<'a> {
     /// **本层 QSA cache**（`Qwen4Model::layer_ctx` 从 `qsa_kvs` 按 full 层序
     /// 派生；与 `kv` 同层）。`None` = 本层不是 QSA 或 engine 未注入。
     pub qsa_cache: Option<&'a crate::layers::qwen4::qsa::QsaLayerCache>,
+    /// 投机 verify：QSA 改为写 carry 候选、不原地更新主 carry（见 qsa.rs）。
+    pub qsa_spec_cand: bool,
     /// 位置编码层(全局一份;表经 eval_load 已是设备块。
     /// 注:类型住在 layers,此处反向引用 —— ctx 是 runner 词汇,
     /// runner 持全局 rope,与旧世界 rotary_emb 注入同一形态)
@@ -371,6 +373,7 @@ impl<'a> ForwardCtx<'a> {
             qsa_kvs: None,
             qsa_tables: None,
             qsa_cache: None,
+            qsa_spec_cand: false,
             ts_buf: None,
             trace_gate: false,
             attn_v2: None,
@@ -407,6 +410,7 @@ impl<'a> ForwardCtx<'a> {
             qsa_kvs: self.qsa_kvs,
             qsa_tables: self.qsa_tables,
             qsa_cache: self.qsa_cache,
+            qsa_spec_cand: self.qsa_spec_cand,
             rope: self.rope,
             rope_alt: self.rope_alt.clone(),
             gdn: self.gdn,
@@ -469,6 +473,7 @@ impl<'a> ForwardCtx<'a> {
             qsa_kvs: None,
             qsa_tables: None,
             qsa_cache: None,
+            qsa_spec_cand: false,
             ts_buf: None,
             trace_gate: false,
             attn_v2: None,
@@ -514,6 +519,7 @@ impl<'a> ForwardCtx<'a> {
             qsa_kvs: None,
             qsa_tables: None,
             qsa_cache: None,
+            qsa_spec_cand: false,
             ts_buf: None,
             trace_gate: false,
             attn_v2: None,
@@ -563,6 +569,7 @@ impl<'a> ForwardCtx<'a> {
             qsa_kvs: None,
             qsa_tables: None,
             qsa_cache: None,
+            qsa_spec_cand: false,
             ts_buf: None,
             trace_gate: false,
             attn_v2: None,
@@ -615,6 +622,7 @@ impl<'a> ForwardCtx<'a> {
             qsa_kvs: None,
             qsa_tables: None,
             qsa_cache: None,
+            qsa_spec_cand: false,
             ts_buf: None,
             trace_gate: false,
             attn_v2: None,
@@ -667,6 +675,7 @@ impl<'a> ForwardCtx<'a> {
             qsa_kvs: None,
             qsa_tables: None,
             qsa_cache: None,
+            qsa_spec_cand: false,
             ts_buf: None,
             trace_gate: false,
             attn_v2: None,
@@ -727,6 +736,7 @@ impl<'a> ForwardCtx<'a> {
             qsa_kvs: None,
             qsa_tables: None,
             qsa_cache: None,
+            qsa_spec_cand: false,
             ts_buf: None,
             trace_gate: false,
             attn_v2: None,
@@ -1542,6 +1552,11 @@ pub enum Layout {
     /// （无伴生件）⇒ 不量化就是 2 B/参数、每步多读 ~110 MB。
     /// **只改草稿权重 ⇒ 只影响 AL，不影响输出正确性**。
     W4G32FromF16 { rows: usize, cols: usize },
+    /// **block-FP8 稠密量化**（2026-12-19）：源 = BF16/F16 全精度 `[rows, cols]`，
+    /// 装载期 host 按 128×128 块量化为 `w`（F8E4M3 `[rows, cols]`）+ 附加槽
+    /// `fp8_scale`（F32 `[ceil(rows/128), cols/128]`）。见
+    /// [`crate::formats::transform::Fp8BlockPack`]。
+    Fp8BlockFromF16 { rows: usize, cols: usize },
     /// **NVFP4 权重打包**(2026-10-28 装载管线 P2):源 = f16/bf16 全精度权重
     /// (`[rows, cols]` 行主序),装载期在 **host** 量化为
     /// `q`(`[rows, cols/2]` 的 e2m1 对)+ `sf`(`rows*cols/16` 字节的
@@ -1863,6 +1878,13 @@ pub enum QuantPlan {
     /// 同一组 forward 核。**只服务草稿面**（`[spec] mtp_dense_quant = "w4g32"`）——
     /// 改的是草稿权重 ⇒ 只影响 AL，不影响输出正确性。
     W4G32Derive,
+    /// **block-FP8 稠密权重**（E4M3 + 128×128 `scale_inv`；2026-12-19）：
+    /// 源 = BF16/F16 全精度 `[rows, cols]`，装载期按 128×128 块现量化成
+    /// `w`（F8E4M3 `[rows, cols]`）+ `fp8_scale`（F32 `[ceil(rows/128), cols/128]`），
+    /// forward 走既有 `GemmF8wA16TcMt{F16,Bf16}` / `GemvF8wF16` 核族。
+    /// 解决 Qwen4 AWQ 稠密主干再 RTN 成 W4A16 导致长上下文质量退化
+    /// （见 `packages/owl-worktrees/roadmap.local/2026-12-19-Qwen4-100K上下文-Pi-agent-实测.md`）。
+    Fp8Block,
 }
 
 /// **逐张量量化计划表**(混型源的计划来源;2026-10-19 GGUF 轮)。
@@ -2571,6 +2593,53 @@ impl Weight {
                     sink: Sink(z.cell.clone()),
                 },
             ],
+            scalar: None,
+            sink: Sink(self.cell.clone()),
+        })
+    }
+
+    /// **block-FP8 稠密装载布局**（2026-12-19）：源 = BF16/F16 `[rows, cols]`；
+    /// 本槽 = F8E4M3 `[rows, cols]`，附加槽 `fp8_scale` = F32
+    /// `[ceil(rows/128), cols/128]`（128×128 块的反量化乘子）。
+    ///
+    /// 形状/槽名与 `Fp8BlockPack::slots` 对账；不一致在装载期响亮拒。
+    pub(crate) fn layout_as_fp8_block(
+        &self,
+        key: impl Into<String>,
+        rows: usize,
+        cols: usize,
+        s: &Weight,
+        _ctx: &LoaderCtx,
+    ) -> LoaderOps {
+        assert_eq!(
+            self.shape,
+            vec![rows, cols],
+            "block-FP8 主槽形状 {:?} 与源 {rows}x{cols} 不符（需 [rows, cols]）",
+            self.shape
+        );
+        assert_eq!(
+            s.shape,
+            vec![rows.div_ceil(128), cols / 128],
+            "block-FP8 scale 槽形状 {:?} 与源 {rows}x{cols} 不符（需 [ceil(rows/128), cols/128]）",
+            s.shape
+        );
+        self.dtype
+            .store(dtype_code(Dtype::F8E4M3), std::sync::atomic::Ordering::Relaxed);
+        s.dtype
+            .store(dtype_code(Dtype::F32), std::sync::atomic::Ordering::Relaxed);
+        LoaderOps::want(Want {
+            key: key.into(),
+            dtype: Dtype::F8E4M3,
+            shape: self.shape.clone(),
+            layout: Layout::Fp8BlockFromF16 { rows, cols },
+            segments: None,
+            rule: None,
+            extra: vec![SlotWant {
+                name: "fp8_scale",
+                dtype: Dtype::F32,
+                shape: s.shape.clone(),
+                sink: Sink(s.cell.clone()),
+            }],
             scalar: None,
             sink: Sink(self.cell.clone()),
         })

@@ -1,5 +1,7 @@
 // owl native INT8 paged prefill (K int8 + V token-major int8 + P uint8), no V shadow.
-// 8-warp / Bc=32 / Br=128 / D=256. KV split + reduce for large prefill chunks.
+// 4-warp / Bc=32 / Br=64 / D=256 (255 regs + 43KB smem ⇒ 2 CTA/SM = 8 warps).
+// KV split + reduce for large prefill chunks. 2026-12-19:消除 shared
+// bank conflict(ld 281.8M→0, st 98.2M→≈0) + 2 CTA 相位独立;输出逐字节一致。
 //
 // 2026-11-03 质量复测:此前 P8/P24 的 32k 失败根因是 norm_rope 归约/K scale/
 // V scale 的旧 bug,不是 P 精度。修复后 P8 在 27B 32k/64k/100k needle 全过,
@@ -15,10 +17,10 @@ using namespace owl_int8_attn;
 
 namespace {
 constexpr int D = 256;
-constexpr int Br = 128;
+constexpr int Br = 64;
 constexpr int Bc = 32;
 constexpr int DB16 = D / 2;
-constexpr int Threads = 256;
+constexpr int Threads = 128;
 // 标准 attention logits = q·k / sqrt(D);D=256 ⇒ 1/16。
 constexpr float AttnScale = 1.0f / 16.0f;
 constexpr int QBytes = Br * D;
@@ -34,8 +36,16 @@ constexpr int VTBytes = Bc * D;
 constexpr int SmemBytes = QBytes + KVBytes + PBytes + ScaleBytes + VSBytes + VTBytes;
 
 __device__ __forceinline__ int swz(int row, int col) { return (((col >> 3) ^ (row & 7)) << 3) | (col & 7); }
-__device__ __forceinline__ int swz_p(int row, int col) { return (((col >> 3) ^ (row & 1)) << 3) | (col & 7); }
-__device__ __forceinline__ int swz_v(int row, int col) { return (((col >> 3) ^ (row & 1)) << 3) | (col & 7); }
+// P/V 的行宽只有 32B(16×u16)=8 banks;8 行 ldmatrix 覆盖 256B=2 个
+// bank 周期,row 与 row+4 基址相同。必须用 row bit2 异或 16B chunk,
+// 否则每个 LDSM.16.M88.2/x4 phase 都是 2-way 冲突(row0/4 撞)。
+__device__ __forceinline__ int swz_p(int row, int col) { return (((col >> 3) ^ ((row >> 2) & 1)) << 3) | (col & 7); }
+__device__ __forceinline__ int swz_v(int row, int col) { return (((col >> 3) ^ ((row >> 2) & 1)) << 3) | (col & 7); }
+// V 转置写:一个 warp 固定 dd,写 d = dq*4+dd 的 8 行。行步长 32B=8 banks
+// ⇒ 原行号 d 的低 2 位不随 dq 变,8 行全落在同一组 8 bank(8 wavefront vs
+// 理想 2,实测 73.76M 冲突)。把行号低 2 位与 (d>>2)&3 异或后,4 个 dq 组
+// 分散到 4 组 bank × 4 个 kq 槽 = 32 bank 全覆盖,回到理想 2 wavefront。
+__device__ __forceinline__ int v_row(int d) { return d ^ ((d >> 2) & 3); }
 __device__ __forceinline__ uint32_t p_code8(float p, float inv) {
     uint32_t r;
     asm("cvt.rni.sat.u8.f32 %0, %1;" : "=r"(r) : "f"(p * inv));
@@ -189,6 +199,17 @@ extern "C" __global__ void owl_int8_prefill_paged_split(const int8_t* __restrict
     const int b_rin = lane & 7;
     const int b_koff = ((lane >> 3) & 1) << 3;
     const int row_base = warp * 16;
+    // PV V 的 ldmatrix 地址按 n 奇偶拆成两条等差基址(n+=2 步进 16 行 =
+    // 512B),避免 32 次展开里重复算 v_row/swz_v(静态多 ~250 条整数指令)。
+    const int v_rlo = b_rin & 3;
+    const int v_h = b_rin >> 2;
+    const int v_col = (((lane >> 3) & 1) ^ v_h) << 3;
+    const int v_low_even = (v_h << 2) + (v_rlo ^ v_h);
+    const int v_low_odd = (v_h << 2) + (v_rlo ^ (v_h ^ 2));
+    const uint32_t v_base_even =
+        smem_addr(&v_b16[v_low_even * (Bc / 2) + v_col]);
+    const uint32_t v_base_odd =
+        smem_addr(&v_b16[(8 + v_low_odd) * (Bc / 2) + v_col]);
     const float scale_l2 = 1.4426950408889634f;
 
 
@@ -228,6 +249,12 @@ extern "C" __global__ void owl_int8_prefill_paged_split(const int8_t* __restrict
         // token-major 源:[key, Hkv, D],每个 key 的 D 字节连续 ⇒ 与 K 同款
         // **块不变量 + 常数步长**(线程 t 的相邻 chunk 只差 key += Threads/16):
         // 每块省掉 4 次 `chunk/16` 与 4 套 64 位地址重算。
+        //
+        // s_vt 按 16B chunk swizzle(低 3 位按 key>>3 的 bit1-2 异或):
+        //   chunk' = chunk ^ (((key >> 3) & 3) << 1)
+        // 转置阶段每线程的 8 个 key 同属一组(kq = key>>3),若不 swizzle,
+        // 不同 kq 但相同 dq 的 4 个线程命中同一 bank(4-way);swizzle 后同一
+        // warp 的 32 个 LDS.32 覆盖 0..31 全部 bank(零冲突)。
         {
             const int v_page = static_cast<int>(block_table[kb]);  // page==Bc ⇒ 块号即页号
             constexpr int VIters = (Bc * (D / 16)) / Threads;
@@ -236,10 +263,11 @@ extern "C" __global__ void owl_int8_prefill_paged_split(const int8_t* __restrict
             const int off = (tid % (D / 16)) * 16;
             const int8_t* vsrc =
                 v + ((size_t)v_page * page + key0) * Hkv * D + (size_t)kv_head * D + off;
-            int8_t* vdst = s_vt + key0 * D + off;
 #pragma unroll
             for (int j = 0; j < VIters; ++j) {
-                cp_async<16, Cache::cg>(vdst + j * (VStep * D),
+                const int key = key0 + j * VStep;
+                const int chunk = (off >> 4) ^ (((key >> 3) & 3) << 1);
+                cp_async<16, Cache::cg>(s_vt + key * D + chunk * 16,
                                         vsrc + j * (VStep * Hkv * D));
             }
         }
@@ -313,8 +341,14 @@ extern "C" __global__ void owl_int8_prefill_paged_split(const int8_t* __restrict
         const float nm0 = fmaxf(run_m0, bm0);
         const float nm1 = fmaxf(run_m1, bm1);
         // run_m 起跑 -1e30 ⇒ 首块(ex2(-huge))与全掩码块都自然得 0,无需分支。
-        const float alpha0 = ex2f_fast(__fmaf_rn(run_m0, scale_l2, -nm0 * scale_l2));
-        const float alpha1 = ex2f_fast(__fmaf_rn(run_m1, scale_l2, -nm1 * scale_l2));
+        // ⚠️ 2026-12-19 正确性修：不能写成 fma(run_m, scale, -(nm*scale))。
+        // 分片核的某个 part 首块可能对整个 q tile 全掩码（尤其 nparts 切点落在
+        // 因果前沿之后）；此时 run_m = nm = -1e30，但 `nm*scale` 先按 f32 舍入，
+        // fma 与它相减会放大为 ~1e23 的指数 ⇒ ex2(±huge)=0/∞，导致
+        // run_l=0*∞=NaN，归并核 `lsum > 0` 为假 ⇒ 整行输出全 0。先算
+        // `(run_m - nm)` 在同值时精确为 0（alpha=1），全掩码块不再毒化。
+        const float alpha0 = ex2f_fast((run_m0 - nm0) * scale_l2);
+        const float alpha1 = ex2f_fast((run_m1 - nm1) * scale_l2);
         float pmaxv0 = 0.0f, pmaxv1 = 0.0f;
         float inv0 = 0.0f, inv1 = 0.0f;
         float ps0 = (1.0f / 255.0f), ps1 = (1.0f / 255.0f);
@@ -423,7 +457,7 @@ extern "C" __global__ void owl_int8_prefill_paged_split(const int8_t* __restrict
         // 16 条 LDS + 48 条 PRMT,零临时数组。
         {
             constexpr int Units = (Bc / 8) * (D / 4);   // 4 组 key-pair × 64 组 dim
-            constexpr int Per = Units / Threads;        // 2
+            constexpr int Per = Units / Threads;        // 1
             static_assert(Units % Threads == 0);
 #pragma unroll
             for (int u0 = 0; u0 < Per; ++u0) {
@@ -432,10 +466,19 @@ extern "C" __global__ void owl_int8_prefill_paged_split(const int8_t* __restrict
                 const int dq = u >> 2;                  // 4 个 dim 一组
                 const int k0 = kq * 8;
                 const int d0 = dq * 4;
+                // 与 V 预取同一 swizzle:key = kq*8+j ⇒ (key>>3)&3 == kq。
+                const int vt_chunk = (d0 >> 4) ^ (kq << 1);
+                const int vt_off = (vt_chunk << 4) | ((dq & 3) << 2);
+                // v_b16 写地址 = (dq*4 + (dd^(dq&3)))*16 + swz_v(d,kq*4)。
+                // 预计算常量部分,dd 只改低 4 位行偏移。
+                const int v_swz_col =
+                    (((kq >> 1) ^ (dq & 1)) << 3) | ((kq & 1) << 2);
+                const int v_store_base = (dq << 6) + v_swz_col;
+                const int v_store_mask = dq & 3;
                 uint32_t b[8];
 #pragma unroll
                 for (int j = 0; j < 8; ++j)
-                    b[j] = *reinterpret_cast<const uint32_t*>(&s_vt[(k0 + j) * D + d0]);
+                    b[j] = *reinterpret_cast<const uint32_t*>(&s_vt[(k0 + j) * D + vt_off]);
 #pragma unroll
                 for (int dd = 0; dd < 4; ++dd) {
                     // sel:byte0 = x[dd], byte1 = y[dd](高两字节不用)
@@ -448,9 +491,8 @@ extern "C" __global__ void owl_int8_prefill_paged_split(const int8_t* __restrict
                     // lo = 4 字节 = pair(k0,k0+1) + pair(k0+2,k0+3)
                     const uint32_t lo = __byte_perm(w0, w1, 0x5410);
                     const uint32_t hi = __byte_perm(w2, w3, 0x5410);
-                    const int d = d0 + dd;
                     uint32_t* dst = reinterpret_cast<uint32_t*>(
-                        &v_b16[d * (Bc / 2) + swz_v(d, kq * 4)]);
+                        &v_b16[v_store_base + ((dd ^ v_store_mask) << 4)]);
                     dst[0] = lo;
                     dst[1] = hi;
                 }
@@ -465,9 +507,9 @@ extern "C" __global__ void owl_int8_prefill_paged_split(const int8_t* __restrict
 #pragma unroll
         for (int n = 0; n < 32; ++n) {
             uint32_t b[2];
-            const int brow = n * 8 + b_rin;
-            ldmatrix_x2(b[0], b[1],
-                        smem_addr(&v_b16[brow * (Bc / 2) + swz_v(brow, b_koff)]));
+            const uint32_t v_addr = ((n & 1) ? v_base_odd : v_base_even) +
+                                    static_cast<uint32_t>((n >> 1) * 512);
+            ldmatrix_x2(b[0], b[1], v_addr);
             int c0 = 0, c1 = 0, c2 = 0, c3 = 0;
             mma_u8s8(c0, c1, c2, c3, a[0], a[1], a[2], a[3], b[0], b[1]);
             acc[n][0] = __fmaf_rn(static_cast<float>(c0), ps0, acc[n][0]);

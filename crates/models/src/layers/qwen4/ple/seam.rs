@@ -32,6 +32,9 @@ pub struct PleRun {
     pub emb: TensorOps,
     pub state: TensorOps,
     pub slots: TensorOps,
+    /// 投机 verify：Some ⇒ 不原地推进 `state`，写 conv 状态候选
+    /// `[PLE_SPEC_STATE_ROWS, C, (K-1)·D]`；收 m 后由引擎拷回 `state`。
+    pub state_cand: Option<TensorOps>,
 }
 
 /// 把 PLE 注入 4 条残差流；返回**新的** 4 条流。
@@ -86,9 +89,29 @@ pub fn inject(
 
     let refs: Vec<&TensorOps> = streams.iter().collect();
     let packed = concat_cols(&refs, tokens, hidden); // [T, C]
-    let out = match kind {
-        StepKind::Prefill => layer.forward(&run.emb, &packed, &run.state, &run.slots, tokens),
-        StepKind::Decode => layer.forward_step(&run.emb, &packed, &run.state, &run.slots, tokens),
+    let out = match (kind, run.state_cand.as_ref()) {
+        (StepKind::Prefill, Some(cand)) => layer.forward_spec(
+            &run.emb,
+            &packed,
+            &run.state,
+            &run.slots,
+            cand,
+            tokens,
+        ),
+        (StepKind::Prefill, None) => layer.forward(
+            &run.emb,
+            &packed,
+            &run.state,
+            &run.slots,
+            tokens,
+        ),
+        (StepKind::Decode, _) => layer.forward_step(
+            &run.emb,
+            &packed,
+            &run.state,
+            &run.slots,
+            tokens,
+        ),
     };
     if out.is_poisoned() {
         return poison(format!(
@@ -115,6 +138,7 @@ mod tests {
             emb: TensorOps::zeros(Dtype::F16, vec![tokens, e]),
             state: TensorOps::zeros(Dtype::F32, vec![1, 1, 1]),
             slots: TensorOps::zeros(Dtype::F32, vec![1]),
+            state_cand: None,
         }
     }
 

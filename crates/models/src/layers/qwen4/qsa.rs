@@ -30,6 +30,9 @@
 //! indexer 的 top-k 首版是单线程 O(k·G)，`gmax` 受 48KB smem 约束
 //! （≤ ~5500 group ≈ 22k token）；更长上下文需 radix/bitonic。
 
+/// 投机 verify carry 候选槽行数（= `SPEC_VERIFY_ROWS_MAX`；depth≤15 ⇒ rows≤16）。
+pub const QSA_SPEC_CARRY_ROWS: usize = 16;
+
 pub mod gpu;
 pub mod paged;
 pub mod reference;
@@ -147,6 +150,12 @@ pub struct QsaLayerCache {
     pub carry: TensorOps,
     /// carry 有效行数 `[S]` U32。
     pub carry_len: TensorOps,
+    /// **投机 verify carry 候选** `[QSA_SPEC_CARRY_ROWS, S, 3, idx_dim]` F16：
+    /// verify 图一次写入「接受前 n 行」的全部候选；主 carry 在 verify 中不动，
+    /// 收 m 后由引擎 copy_batch 把第 n-1 份拷回 carry。
+    pub spec_carry_cand: TensorOps,
+    /// `[QSA_SPEC_CARRY_ROWS, S]` U32。
+    pub spec_carry_len_cand: TensorOps,
 }
 
 /// **QSA 每 chunk / 每 decode 步的 metadata**（engine 生成，纯设备小表）。
@@ -955,16 +964,32 @@ impl Qwen4Qsa {
         };
 
         // ---- ③ carry 原地更新（必须在压缩之后：压缩读旧 tail）----
-        let carry_dep = qsa_gpu::carry_update_inplace(
-            &k_idx,
-            tb.query_start,
-            tb.seq_base,
-            &cache.carry,
-            &cache.carry_len,
-            &dep,
-            tokens,
-            ix.dim,
-        );
+        // 投机 verify：不原地推进主 carry（只接受 m 行，但图跑了 T 行）；
+        // 把「接受前 n 行」的全部候选写进 scratch，收 m 后由引擎精确选回。
+        let carry_dep = if ctx.qsa_spec_cand {
+            qsa_gpu::spec_carry_candidates(
+                &k_idx,
+                &cache.carry,
+                &cache.carry_len,
+                tb.seq_base,
+                &dep,
+                &cache.spec_carry_cand,
+                &cache.spec_carry_len_cand,
+                tokens,
+                ix.dim,
+            )
+        } else {
+            qsa_gpu::carry_update_inplace(
+                &k_idx,
+                tb.query_start,
+                tb.seq_base,
+                &cache.carry,
+                &cache.carry_len,
+                &dep,
+                tokens,
+                ix.dim,
+            )
+        };
         if carry_dep.is_poisoned() {
             return fail("Qwen4Qsa::forward_paged: carry_update 声明毒化".into());
         }

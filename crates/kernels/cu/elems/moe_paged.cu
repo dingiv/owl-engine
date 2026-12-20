@@ -774,8 +774,10 @@ __device__ __forceinline__ void owl_paged_slot_ids_body(
             out_ids[i] = (float)s;
             out_w[i] = slot_ok ? weights[i] : 0.0f;
             // 计进 `cnt[0]`（含 skip 条目）⇒ `off[k] == n` 与 dispatch 的桶区间
-            // 严格一致（本 commit 前这里只数 `slot_ok`，那段 FIXME 说的就是它）。
+            // 严格一致；`cpu_bridge` 的 masked 条目（id=-1,w=0）也必须计入槽 0 桶，
+            // 否则 `off[k]` 少于 n 会把 dispatch 写越界（2026-12-20 定位）。
             if (slot_ok) atomicAdd(&cnt[s], 1u);
+            else atomicAdd(&cnt[0], 1u);
         }
         __syncthreads();
         if (tid == 0) {

@@ -58,3 +58,96 @@ extern "C" __global__ __launch_bounds__(256) void owl_gemv_f16(
         y[(size_t)row * (size_t)n + n_idx] = __float2half(acc);
     }
 }
+
+// ============================================================================
+// **F16 GEMV-multi（小 m：2..=8）**：4 warp/CTA 各管 1 行（grid=n/4），权重只读
+// 一遍，x 按 K=512 分块进 shared（16 half + 2 pad/组，32 组/块）。
+// 背景：F16 稠密件（GDN 投影 F16）在 verify m=5 走 cuBLAS CUTLASS GEMM，
+// 30 层 ×3 矩阵 = 3.07ms/轮（64MB/层）；本核按行铺开、字节只读一遍。
+// 契约：k % 16 == 0；2 <= m <= 8；x [m,k] / w [n,k] / y [m,n] F16。
+// ============================================================================
+#define OWL_F16M_KCHUNK 512
+#define OWL_F16M_TOKMAX 8
+#define OWL_F16M_XSTRIDE 576
+
+extern "C" __global__ __launch_bounds__(128) void owl_gemv_f16_multi(
+    const __half* __restrict__ x,   // [m, k]
+    const __half* __restrict__ w,   // [n, k]
+    __half* __restrict__ y,         // [m, n]
+    const int m, const int k, const int n) {
+    extern __shared__ unsigned char xs_raw[];
+    __half* xs = reinterpret_cast<__half*>(xs_raw);
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    constexpr int R = 4;
+    const int row0 = (int)blockIdx.x * (4 * R) + warp * R;
+    const int nt = m > OWL_F16M_TOKMAX ? OWL_F16M_TOKMAX : m;
+
+    float acc[R][OWL_F16M_TOKMAX];
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int t = 0; t < OWL_F16M_TOKMAX; ++t) acc[r][t] = 0.0f;
+
+    for (int k0 = 0; k0 < k; k0 += OWL_F16M_KCHUNK) {
+        int klen = k - k0;
+        if (klen > OWL_F16M_KCHUNK) klen = OWL_F16M_KCHUNK;
+        for (int t = 0; t < nt; ++t) {
+            const __half* xr = x + (size_t)t * k + k0;
+            __half* dst = xs + t * OWL_F16M_XSTRIDE;
+            for (int j = tid; j < klen; j += 128) {
+                dst[(j >> 4) * 18 + (j & 15)] = xr[j];
+            }
+        }
+        __syncthreads();
+        const int col_local = lane * 16;
+        if (col_local < klen) {
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const int row = row0 + r;
+                if (row >= n) continue;
+                const __half* wp = w + (size_t)row * k + k0 + col_local;
+                const uint4 u0 = *reinterpret_cast<const uint4*>(wp);
+                const uint4 u1 = *reinterpret_cast<const uint4*>(wp + 8);
+                const __half2* h0 = reinterpret_cast<const __half2*>(&u0);
+                const __half2* h1 = reinterpret_cast<const __half2*>(&u1);
+                float wv[16];
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const float2 f = __half22float2(h0[e]);
+                    wv[2 * e] = f.x;
+                    wv[2 * e + 1] = f.y;
+                }
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const float2 f = __half22float2(h1[e]);
+                    wv[8 + 2 * e] = f.x;
+                    wv[8 + 2 * e + 1] = f.y;
+                }
+                for (int t = 0; t < nt; ++t) {
+                    const __half* xp = xs + t * OWL_F16M_XSTRIDE + lane * 18;
+                    float part = 0.0f;
+#pragma unroll
+                    for (int i = 0; i < 16; ++i) {
+                        part = __fmaf_rn(wv[i], __half2float(xp[i]), part);
+                    }
+                    acc[r][t] += part;
+                }
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int row = row0 + r;
+        if (row >= n) continue;
+        for (int t = 0; t < nt; ++t) {
+            float v = acc[r][t];
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1)
+                v += __shfl_down_sync(0xffffffffu, v, off);
+            if (lane == 0) y[(size_t)t * n + row] = __float2half(v);
+        }
+    }
+}

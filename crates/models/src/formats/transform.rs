@@ -221,6 +221,266 @@ impl Transform for W4G32Pack {
 }
 
 // ============================================================================
+// §0.6 **block-FP8 稠密装载期量化**（host；全精度源 → e4m3 + block scale）
+// ============================================================================
+
+/// **全精度源 → block-FP8 两件套**（Qwen4 稠密主干；2026-12-19）。
+///
+/// 语义与 Qwen4 官方 block-FP8 路由专家同一口径：`w` 为 E4M3 `[rows, cols]`，
+/// `fp8_scale` 为 F32 dequant multiplier `[ceil(rows/128), cols/128]`；
+/// `value[r,c] = e4m3(w[r,c]) * scale[r/128, c/128]`。
+///
+/// 为什么在装载期做：Qwen4 AWQ 检查点的稠密件是 BF16 裸权重（没有打包
+/// 伴生件）。此前把它们再 RTN 成 W4A16，64K 自然文本 A/B 输出错；block-FP8
+/// 保留 8-bit 尾数，代价约 +1 GiB（相对 W4），是 24G 单卡可承受的修复。
+///
+/// 只接受 F16/BF16/F32 源（拒绝静默按 f16 读 fp8 源）；形状门与
+/// `fp8_block_eligible` 同源（`cols % 128 == 0`）。
+pub struct Fp8BlockPack {
+    pub rows: usize,
+    pub cols: usize,
+}
+
+impl Transform for Fp8BlockPack {
+    fn id(&self) -> &'static str {
+        "fp8.block128_from_fp"
+    }
+
+    fn slots(&self) -> Result<Vec<SlotDecl>, ModelError> {
+        let (n, k) = (self.rows, self.cols);
+        if !crate::formats::util::fp8_block_eligible(n, k) {
+            return Err(ModelError::Msg(format!(
+                "block-FP8 量化: 形状 {n}x{k} 不合规（需 rows>0 且 cols>0 且 cols%128==0）"
+            )));
+        }
+        Ok(vec![
+            SlotDecl {
+                name: "q",
+                dtype: Dtype::F8E4M3,
+                shape: vec![n, k],
+            },
+            SlotDecl {
+                name: "fp8_scale",
+                dtype: Dtype::F32,
+                shape: vec![n.div_ceil(128), k / 128],
+            },
+        ])
+    }
+
+    fn place(&self) -> Place {
+        Place::Host
+    }
+
+    fn run(&self, cx: &mut TransformCtx<'_>) -> Result<(), ModelError> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (n, k) = (self.rows, self.cols);
+        let slots = self.slots()?;
+        if cx.outs.len() != slots.len() {
+            return Err(ModelError::Msg(format!(
+                "block-FP8 量化: 产物槽 {} != 声明 {}",
+                cx.outs.len(),
+                slots.len()
+            )));
+        }
+        let elems = n * k;
+        let dt = cx.src_dt;
+        if cx.src_bytes.len() != elems * dt.size_bytes() {
+            return Err(ModelError::Msg(format!(
+                "block-FP8 量化: 源字节 {} != {n}x{k}×{}B",
+                cx.src_bytes.len(),
+                dt.size_bytes()
+            )));
+        }
+        let nbc = k / 128;
+        let nbr = n.div_ceil(128);
+        let mut scales = vec![0f32; nbr * nbc];
+        let bad = AtomicBool::new(false);
+
+        // 源字节 → f32 的读取按 dtype 单态化（不让 per-element match 进热点）。
+        trait Read {
+            fn get(&self, i: usize) -> f32;
+        }
+        struct Bf16<'a>(&'a [u8]);
+        impl Read for Bf16<'_> {
+            #[inline(always)]
+            fn get(&self, i: usize) -> f32 {
+                let o = i * 2;
+                f32::from_bits((u16::from_le_bytes([self.0[o], self.0[o + 1]]) as u32) << 16)
+            }
+        }
+        struct F16<'a>(&'a [u8]);
+        impl Read for F16<'_> {
+            #[inline(always)]
+            fn get(&self, i: usize) -> f32 {
+                let o = i * 2;
+                half::f16::from_le_bytes([self.0[o], self.0[o + 1]]).to_f32()
+            }
+        }
+        struct F32S<'a>(&'a [u8]);
+        impl Read for F32S<'_> {
+            #[inline(always)]
+            fn get(&self, i: usize) -> f32 {
+                let o = i * 4;
+                f32::from_le_bytes([self.0[o], self.0[o + 1], self.0[o + 2], self.0[o + 3]])
+            }
+        }
+
+        fn run_read<R: Read + Sync>(
+            xs: &R,
+            n: usize,
+            k: usize,
+            nbc: usize,
+            nbr: usize,
+            scales: &mut [f32],
+            outs: &mut [Vec<u8>],
+            bad: &AtomicBool,
+        ) {
+            use rayon::prelude::*;
+            scales.par_iter_mut().enumerate().for_each(|(bi, out_s)| {
+                let br = bi / nbc;
+                let bc = bi % nbc;
+                let r0 = br * 128;
+                let r1 = (r0 + 128).min(n);
+                let c0 = bc * 128;
+                let c1 = c0 + 128;
+                let mut amax = 0f32;
+                for r in r0..r1 {
+                    let base = r * k;
+                    for c in c0..c1 {
+                        let v = xs.get(base + c);
+                        if !v.is_finite() {
+                            bad.store(true, Ordering::Relaxed);
+                        }
+                        let a = v.abs();
+                        if a > amax {
+                            amax = a;
+                        }
+                    }
+                }
+                *out_s = if amax == 0.0 { 0.0 } else { amax / 448.0 };
+            });
+
+            let sb = &mut outs[1];
+            for (i, s) in scales.iter().enumerate() {
+                sb[i * 4..i * 4 + 4].copy_from_slice(&s.to_le_bytes());
+            }
+
+            let wb = &mut outs[0];
+            wb.par_chunks_mut(k).enumerate().for_each(|(r, row)| {
+                let sbase = (r / 128) * nbc;
+                let base = r * k;
+                for bc in 0..nbc {
+                    let scale = scales[sbase + bc];
+                    let c0 = bc * 128;
+                    for j in 0..128 {
+                        let v = xs.get(base + c0 + j) / scale;
+                        row[c0 + j] = encode_fp8_linear(v);
+                    }
+                }
+            });
+            let _ = nbr;
+        }
+
+        match dt {
+            crate::formats::source::SrcDtype::BF16 => run_read(
+                &Bf16(cx.src_bytes),
+                n,
+                k,
+                nbc,
+                nbr,
+                &mut scales,
+                cx.outs,
+                &bad,
+            ),
+            crate::formats::source::SrcDtype::F16 => run_read(
+                &F16(cx.src_bytes),
+                n,
+                k,
+                nbc,
+                nbr,
+                &mut scales,
+                cx.outs,
+                &bad,
+            ),
+            crate::formats::source::SrcDtype::F32 => run_read(
+                &F32S(cx.src_bytes),
+                n,
+                k,
+                nbc,
+                nbr,
+                &mut scales,
+                cx.outs,
+                &bad,
+            ),
+            other => {
+                return Err(ModelError::Msg(format!(
+                    "block-FP8 量化: 源精度 {} 不接（只接 BF16/F16/F32；fp8 源不应再走装载期量化）",
+                    other.name()
+                )));
+            }
+        }
+        if bad.load(Ordering::Relaxed) {
+            return Err(ModelError::Msg(
+                "block-FP8 量化: 源含非有限值（NaN/Inf）—— 拒绝静默产出坏稠密权重".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// **线性正规 E4M3 形状编码**（block-FP8 稠密权重专用；2026-12-20）
+///
+/// 语义（与 `gemm_f8w_a16_tc.cu::owl_f8sm_pair_fast` 逐位同源）：
+///   code = sign<<7 | e<<3 | m
+///   value = sign * (1 + m/8) * 2^(e-7)
+/// e 取 0..15 **全部按正规数解释**（没有 subnormal/NaN；0x7F = 480，
+/// 打包器把 amax 归一到 448 所以实际最大码 = 0x7E = 448）。
+///
+/// 为什么偏离标准 E4M3FN：稠密主干的 W8A16 核要在 m≤8 把每个权重字节
+/// 转 half 喂 mma。标准编码需要 256 项 SIMD LUT（共享内存随机查表
+/// 1.9-way bank conflict + 4 次 LDS/warp-step），线性编码可以只用
+/// `prmt + 移位 + 加` 一次处理两个字节且无分支；0.1% 级近零元素的
+/// 绝对误差仍是 2^-8·scale（相对 amax 1.7e-5），全零块由 scale=0 精确归零。
+#[inline]
+fn encode_fp8_linear(v: f32) -> u8 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 24) & 0x80) as u8;
+    let abs = f32::from_bits(bits & 0x7fff_ffff);
+    if abs == 0.0 || abs.is_nan() || abs < 0.0078125 {
+        return sign;
+    }
+    if abs >= 448.0 {
+        return sign | 0x7e;
+    }
+    let abits = abs.to_bits();
+    let exp = ((abits >> 23) & 0xff) as i32 - 127;
+    let mant = abits & 0x7f_ffff;
+    let mut m3 = (mant + 0x7ffff + ((mant >> 20) & 1)) >> 20;
+    let mut ef = exp + 7;
+    if m3 >= 8 {
+        m3 = 0;
+        ef += 1;
+    }
+    if ef < 0 {
+        return sign;
+    }
+    if ef > 15 {
+        return sign | 0x7e;
+    }
+    sign | ((ef as u8) << 3) | (m3 as u8)
+}
+
+/// 线性正规编码 → f32（测试/文档用；与核反量化同式）。
+#[cfg(test)]
+fn decode_fp8_linear(b: u8) -> f32 {
+    let sign = if b & 0x80 != 0 { -1.0 } else { 1.0 };
+    let e = ((b >> 3) & 0xF) as i32;
+    let m = (b & 0x7) as f32;
+    sign * (1.0 + m / 8.0) * 2f32.powi(e - 7)
+}
+
+// ============================================================================
 // §1 NVFP4 权重打包(host;`q` + `sf` 两槽 + `gb` 标量)
 // ============================================================================
 
@@ -454,5 +714,129 @@ mod w4g32_tests {
             cols: 2048,
         };
         assert!(xf.slots().is_ok(), "k/v 形状应放行");
+    }
+}
+
+
+#[cfg(test)]
+mod fp8_block_pack_tests {
+    use super::*;
+    use crate::formats::source::SrcDtype;
+
+    #[test]
+    fn fast_fp8_linear_encoder_roundtrip() {
+        let mut seeds: Vec<f32> = vec![
+            0.0,
+            -0.0,
+            0.0078125,
+            -0.0078125,
+            0.015625,
+            0.001953125,
+            -0.001953125,
+            1.0,
+            -1.0,
+            448.0,
+            -448.0,
+            449.0,
+        ];
+        let mut st = 0x1234_5678u32;
+        for _ in 0..20_000 {
+            st = st.wrapping_mul(1664525).wrapping_add(1013904223);
+            let f = (st as f32 / 4294967296.0) * 900.0 - 450.0;
+            seeds.push(f);
+        }
+        for v in seeds {
+            let code = encode_fp8_linear(v);
+            assert_ne!(code & 0x7f, 0x7f, "编码器不应产 NaN 码: {v}");
+            let deq = decode_fp8_linear(code);
+            let tol = (v.abs() * 0.08).max(0.008);
+            assert!((deq - v).abs() <= tol, "v={v} code={code:#x} deq={deq} tol={tol}");
+        }
+    }
+
+    #[test]
+    fn fp8_block_pack_slots_and_roundtrip() {
+        let (n, k) = (130usize, 256usize);
+        // 行 1 全零，测试 scale=0 边界；其余确定性值
+        let w: Vec<f32> = (0..n * k)
+            .map(|i| {
+                let (r, c) = (i / k, i % k);
+                if r >= 128 && c >= 128 {
+                    0.0
+                } else {
+                    ((c as f32) * 0.37 + (r as f32) * 0.11).sin() * 2.0
+                }
+            })
+            .collect();
+        let src: Vec<u8> = w
+            .iter()
+            .flat_map(|v| half::bf16::from_f32(*v).to_le_bytes())
+            .collect();
+        let xf = Fp8BlockPack { rows: n, cols: k };
+        let slots = xf.slots().unwrap();
+        assert_eq!(slots[0].shape, vec![n, k]);
+        assert_eq!(slots[0].dtype, Dtype::F8E4M3);
+        assert_eq!(slots[1].shape, vec![2, 2]);
+        assert_eq!(slots[1].dtype, Dtype::F32);
+        let mut outs: Vec<Vec<u8>> = slots.iter().map(|s| vec![0u8; s.bytes()]).collect();
+        xf.run(&mut TransformCtx {
+            src_bytes: &src,
+            src_dt: SrcDtype::BF16,
+            rows: n,
+            cols: k,
+            outs: &mut outs,
+            scalars: &mut [],
+        })
+        .unwrap();
+        let scales: Vec<f32> = outs[1]
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        assert_eq!(scales[3], 0.0, "全零块 scale 必须为 0.0");
+        for r in 0..n {
+            for c in 0..k {
+                let scale = scales[(r / 128) * 2 + c / 128];
+                let deq = decode_fp8_linear(outs[0][r * k + c]) * scale;
+                let v = half::bf16::from_f32(w[r * k + c]).to_f32();
+                let err = (deq - v).abs();
+                let tol = (v.abs() * 0.07).max(scale * 0.064);
+                assert!(err <= tol, "r={r} c={c} v={v} deq={deq} err={err} tol={tol}");
+            }
+        }
+    }
+
+    #[test]
+    fn fp8_block_pack_rejects_bad_shape_and_nonfinite() {
+        assert!(Fp8BlockPack { rows: 8, cols: 192 }.slots().is_err());
+        let xf = Fp8BlockPack {
+            rows: 1,
+            cols: 128,
+        };
+        let src: Vec<u8> = vec![0u8; 128 * 2];
+        let outs = || vec![vec![0u8; 128], vec![0u8; 4]];
+        let mut o = outs();
+        xf.run(&mut TransformCtx {
+            src_bytes: &src,
+            src_dt: SrcDtype::F16,
+            rows: 1,
+            cols: 128,
+            outs: &mut o,
+            scalars: &mut [],
+        })
+        .unwrap();
+        // NaN source
+        let mut src_nan = src.clone();
+        src_nan[0..2].copy_from_slice(&0x7fc0u16.to_le_bytes());
+        let mut o2 = outs();
+        assert!(xf
+            .run(&mut TransformCtx {
+                src_bytes: &src_nan,
+                src_dt: SrcDtype::F16,
+                rows: 1,
+                cols: 128,
+                outs: &mut o2,
+                scalars: &mut [],
+            })
+            .is_err());
     }
 }

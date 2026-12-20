@@ -137,7 +137,8 @@ impl KernelSelectionEnv {
             QuantPlan::W4G32Derive => {
                 tags.push(KernelTag::QUANT_W4A16);
             }
-            QuantPlan::F16 | QuantPlan::I8W | QuantPlan::I8W8 => {}
+            // block-FP8 dense 用通用 elems 核（无 quant.* tag；不走 marlin/cublas 专属门）
+            QuantPlan::Fp8Block | QuantPlan::F16 | QuantPlan::I8W | QuantPlan::I8W8 => {}
         }
         // 头是独立 plan:主干 W4A8/GGUF 时,int4 头仍要放行 W4A16 核
         // (`marlin_gemm_w4a16_awq`);主干 W4A16 时重复 push 无副作用。

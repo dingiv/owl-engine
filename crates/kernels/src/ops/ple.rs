@@ -24,6 +24,7 @@ pub static PLE_LOOKUP_FP8: KernelMeta = meta_of::<PleLookupFp8>();
 pub static PLE_GATE_F16: KernelMeta = meta_of::<PleGateF16>();
 pub static PLE_CONV_PREFILL_F16: KernelMeta = meta_of::<PleConvPrefillF16>();
 pub static PLE_CONV_STEP_F16: KernelMeta = meta_of::<PleConvStepF16>();
+pub static PLE_CONV_PREFILL_SPEC_F16: KernelMeta = meta_of::<PleConvPrefillSpecF16>();
 
 /// `owl_ple_lookup_fp8` —— PLE 行查表 + FP8→f16 反量化(单核)。
 ///
@@ -107,6 +108,32 @@ impl KernelSpec for PleConvPrefillF16 {
 }
 
 /// `owl_ple_conv_step_f16` —— decode 单步(B 条序列 × 1 token,`slots[b]` 槽号)。
+/// `owl_ple_conv_prefill_spec_f16` —— 投机 verify：写 conv 输出 + 全前缀状态候选，
+/// 主 state 只读（不原地推进）。
+pub struct PleConvPrefillSpecF16;
+
+#[kernel_tags("dom.elem", "role.elem")]
+impl KernelSpec for PleConvPrefillSpecF16 {
+    const ENTRY: &'static str = "owl_ple_conv_prefill_spec_f16";
+    const SRC: &'static str = "cu/ple/conv_f16.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("x", Dtype::F16, 2),
+        Param::t_in("w", Dtype::F16, 2),
+        Param::t_in("state", Dtype::F32, 3),
+        Param::t_in("slots", Dtype::F32, 1),
+        Param::sz("T"),
+        Param::sz("C"),
+        Param::sz("K"),
+        Param::sz("D"),
+        Param::sz("state_len"),
+        Param::t_inout("state_cand", Dtype::F32, 3),
+        Param::t_out("out", Dtype::F16, 2),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
 pub struct PleConvStepF16;
 
 #[kernel_tags("dom.elem", "role.elem", "phase.decode")]

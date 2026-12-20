@@ -124,3 +124,98 @@ fn gemv_f16_matches_host() {
         assert!(worst < 2e-2, "m={m}: 与 host 金标偏差过大 {worst}");
     }
 }
+
+#[test]
+fn gemv_f16_multi_matches_host() {
+    let Some(ord) = owl_shared::env_reader::parse("OWL_TEST_DEVICE") else {
+        owl_shared::testkit::report::skip("OWL_TEST_DEVICE 未设");
+        return;
+    };
+    let ctx = CudaContext::new(ord).expect("ctx");
+    ctx.bind_to_thread().expect("bind");
+    let stream = ctx.default_stream();
+    let src = include_str!("../cu/elems/gemv_f16.cu");
+    let ptx = cudarc::nvrtc::compile_ptx_with_opts(
+        src,
+        cudarc::nvrtc::CompileOptions {
+            arch: Some("compute_86"),
+            include_paths: vec!["/usr/local/cuda/include".into()],
+            ..Default::default()
+        },
+    )
+    .expect("nvrtc");
+    let f = ctx
+        .load_module(ptx)
+        .expect("mod")
+        .load_function("owl_gemv_f16_multi")
+        .expect("fn");
+    const K: usize = 2048;
+    const N: usize = 2048;
+    let m = 5usize;
+    let mk = |len: usize, seed: usize| -> Vec<u16> {
+        (0..len)
+            .map(|i| {
+                let v = (((i * 37 + seed * 11) % 101) as f32 / 101.0 - 0.5) * 0.1;
+                half::f16::from_f32(v).to_bits()
+            })
+            .collect()
+    };
+    let x = mk(m * K, 1);
+    let w = mk(N * K, 2);
+    let mut want = vec![0f32; m * N];
+    for r in 0..m {
+        for o in 0..N {
+            let mut acc = 0f32;
+            for c in 0..K {
+                acc += half::f16::from_bits(x[r * K + c]).to_f32()
+                    * half::f16::from_bits(w[o * K + c]).to_f32();
+            }
+            want[r * N + o] = acc;
+        }
+    }
+    let dx = stream.clone_htod(&x).unwrap();
+    let dw = stream.clone_htod(&w).unwrap();
+    let dy = stream.clone_htod(&vec![0u16; m * N]).unwrap();
+    let (xp, _) = dx.device_ptr(&stream);
+    let (wp, _) = dw.device_ptr(&stream);
+    let (yp, _) = dy.device_ptr(&stream);
+    let (mi, ki, ni) = (m as i32, K as i32, N as i32);
+    let run = || unsafe {
+        stream
+            .launch_builder(&f)
+            .arg(&xp)
+            .arg(&wp)
+            .arg(&yp)
+            .arg(&mi)
+            .arg(&ki)
+            .arg(&ni)
+            .launch(LaunchConfig {
+                grid_dim: ((N as u32).div_ceil(16), 1, 1),
+                block_dim: (128, 1, 1),
+                shared_mem_bytes: (m * 576 * 2) as u32,
+            })
+            .expect("launch");
+    };
+    for _ in 0..2000 {
+        run();
+    }
+    stream.synchronize().unwrap();
+    let mut best = f64::MAX;
+    for _ in 0..100 {
+        let t0 = std::time::Instant::now();
+        run();
+        stream.synchronize().unwrap();
+        best = best.min(t0.elapsed().as_secs_f64());
+    }
+    eprintln!("[gemv-f16-multi] n={N} k={K} m={m} -> {:.1} us weight_eff={:.0} GB/s", best*1e6, (N*K*2) as f64/best/1e9);
+    let mut got = vec![0u16; m * N];
+    stream.memcpy_dtoh(&dy, &mut got).unwrap();
+    let mut worst = 0f32;
+    for i in 0..m * N {
+        let g = half::f16::from_bits(got[i]).to_f32();
+        let rel = (g - want[i]).abs() / want[i].abs().max(1e-3);
+        worst = worst.max(rel);
+    }
+    eprintln!("[gemv-f16-multi] m={m} k={K} n={N} max rel Δ={worst:.2e}");
+    assert!(worst < 2e-2, "与 host 金标偏差过大 {worst}");
+}

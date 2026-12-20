@@ -137,3 +137,60 @@ extern "C" __global__ void owl_ple_conv_step_f16(
         st[state_len - 1] = xt;
     }
 }
+
+// ============================================================================
+// 投机 verify 专用：conv 输出照旧（读旧 state），但**不原地改 state**；
+// 把「接受前 n 行（n=1..T）」的 conv 状态候选写到 state_cand[T,C,S]。
+// host 收 m 后按 n=m+1 拷回主 state（与 QSA carry candidates 同律）。
+// ============================================================================
+extern "C" __global__ void owl_ple_conv_prefill_spec_f16(
+    const __half* __restrict__ x,     // [T, C]
+    const __half* __restrict__ w,     // [C, K]
+    const float* __restrict__ state,  // [slots, C, state_len]（只读）
+    const float* __restrict__ slots,  // [1]
+    size_t T,
+    size_t C,
+    size_t K,
+    size_t D,
+    size_t state_len,
+    float* __restrict__ state_cand,   // [T, C, state_len]（候选；n=1..T）
+    __half* __restrict__ out)         // [T, C]
+{
+    const size_t c = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) {
+        return;
+    }
+    const int slot = (int)slots[0];
+    const float* st = state + (size_t)(slot >= 0 ? slot : 0) * C * state_len +
+                      c * state_len;
+
+    for (size_t t = threadIdx.y; t < T; t += blockDim.y) {
+        float acc = 0.0f;
+        for (size_t k = 0; k < K; ++k) {
+            const size_t h = t + k * D;
+            const float v = (h < state_len) ? st[h]
+                                            : __half2float(x[(h - state_len) * C + c]);
+            acc += __half2float(w[c * K + k]) * v;
+        }
+        out[t * C + c] = __float2half_rn(silu_f(acc));
+    }
+
+    __syncthreads();
+    if (threadIdx.y == 0 && slot >= 0) {
+        for (size_t n = 1; n <= T; ++n) {
+            float* dst = state_cand + ((n - 1) * C + c) * state_len;
+            if (n >= state_len) {
+                for (size_t i = 0; i < state_len; ++i) {
+                    dst[i] = __half2float(x[(n - state_len + i) * C + c]);
+                }
+            } else {
+                for (size_t i = 0; i + n < state_len; ++i) {
+                    dst[i] = st[i + n];
+                }
+                for (size_t i = 0; i < n; ++i) {
+                    dst[state_len - n + i] = __half2float(x[i * C + c]);
+                }
+            }
+        }
+    }
+}

@@ -106,6 +106,7 @@ pub fn dense_plan_of(dq: owl_shared::config::DenseQuant) -> owl_models::module::
     match dq {
         owl_shared::config::DenseQuant::F16 => QuantPlan::F16,
         owl_shared::config::DenseQuant::W4a16 => QuantPlan::W4A16Awq,
+        owl_shared::config::DenseQuant::Fp8 => QuantPlan::Fp8Block,
     }
 }
 

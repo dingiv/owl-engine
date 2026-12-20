@@ -1057,7 +1057,7 @@ where
         candidates.dedup();
         if !candidates.is_empty() {
             ctx.flush_batch().await?;
-            ctx.face.free(&candidates).await?;
+            ctx.face.free_queued(&candidates).await?;
         }
         Ok(out)
     })

@@ -127,7 +127,10 @@ __device__ __forceinline__ void qsa_compress_groups_body(
         }
         __syncthreads();
     }
-    const float inv = rsqrtf(s[0] / (float)D + eps);
+    // 同 qsa_prepare.cu：先取归约结果进寄存器并加屏障，避免写 s[d] 与读 s[0] 竞态。
+    const float s0 = s[0];
+    __syncthreads();
+    const float inv = rsqrtf(s0 / (float)D + eps);
     const float x = mean * inv * (1.0f + qsa_to_float(w[d]));
     s[d] = x;
     __syncthreads();

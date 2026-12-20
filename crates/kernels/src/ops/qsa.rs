@@ -301,6 +301,31 @@ impl KernelSpec for QsaCarryUpdateF16 {
 
 /// `owl_qsa_indexer_select_paged_f32` —— paged select 的 **f32 入口**
 /// （compressed cache / q 都是 f32；探针与 HF fixture 用）。
+/// `owl_qsa_spec_carry_candidates_f16` —— 投机 verify 的 carry 候选：
+/// 对本块前 n 行（n=1..T）各算一份 carry，供部分接受后由 host 选 n=m+1。
+pub struct QsaSpecCarryCandidatesF16;
+
+#[kernel_tags("dom.attn", "role.kv_write", "phase.prefill", "phase.decode")]
+impl KernelSpec for QsaSpecCarryCandidatesF16 {
+    const ENTRY: &'static str = "owl_qsa_spec_carry_candidates_f16";
+    const SRC: &'static str = "cu/attn/qsa_prepare.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("k", Dtype::F16, 2),
+        Param::t_in("carry_in", Dtype::F16, 3),
+        Param::t_in("carry_len_in", Dtype::U32, 1),
+        Param::t_in("seq_base", Dtype::U32, 1),
+        Param::t_in("dep", Dtype::F16, 0),
+        Param::i32("S"),
+        Param::i32("D"),
+        Param::i32("T"),
+        Param::t_in("carry_cand", Dtype::F16, 4),
+        Param::t_out("carry_len_cand", Dtype::U32, 2),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
 pub struct QsaIndexerSelectPagedF32;
 
 #[kernel_tags("dom.attn", "role.attn", "phase.decode", "phase.prefill")]
@@ -443,6 +468,7 @@ pub static QSA_PREPARE_RAW_F16: KernelMeta = meta_of::<QsaPrepareRawF16>();
 pub static QSA_PREPARE_COMPRESS_F16: KernelMeta = meta_of::<QsaPrepareCompressF16>();
 pub static QSA_PREPARE_COMPRESS_F16OUT: KernelMeta = meta_of::<QsaPrepareCompressF16Out>();
 pub static QSA_CARRY_UPDATE_F16: KernelMeta = meta_of::<QsaCarryUpdateF16>();
+pub static QSA_SPEC_CARRY_CANDIDATES_F16: KernelMeta = meta_of::<QsaSpecCarryCandidatesF16>();
 
 /// `owl_qsa_indexer_select_paged_f16` —— compressed cache 走主 block table
 /// 的 paged top-k + expand。

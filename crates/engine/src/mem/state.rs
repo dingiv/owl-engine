@@ -256,6 +256,8 @@ impl PleStatePlan {
 pub(crate) struct PleStateBank {
     plan: PleStatePlan,
     states: Vec<BlockN>,
+    /// 投机 verify conv 状态候选（每层 `[PLE_SPEC_STATE_ROWS, C, state_len]` f32）。
+    spec_states: Vec<BlockN>,
     /// **快照缓冲**（每层一条 `snap_slots × 行宽`；2026-12-13）。
     ///
     /// 为什么必须有：PLE conv 状态是**逐槽常驻**的序列历史（`[slots, C, K-1]`），
@@ -279,6 +281,20 @@ impl PleStateBank {
         for l in 0..plan.layers {
             states.push(zero_block(face, n, &format!("ple.state.{l}")).await?);
         }
+        let cand_elems = owl_models::layers::qwen4::ple::PLE_SPEC_STATE_ROWS
+            * plan.channels
+            * plan.state_len;
+        let mut spec_states = Vec::with_capacity(plan.layers);
+        for l in 0..plan.layers {
+            spec_states.push(
+                zero_block(
+                    face,
+                    cand_elems,
+                    &format!("ple.spec.{l}"),
+                )
+                .await?,
+            );
+        }
         let mut snaps = Vec::with_capacity(plan.layers);
         for l in 0..plan.layers {
             // 空快照池 ⇒ 不分配（0 元素块 = 分配器拒），调用方按 `snap_slots>0` 用
@@ -297,6 +313,7 @@ impl PleStateBank {
             plan,
             states,
             snaps,
+            spec_states,
         })
     }
 
@@ -385,6 +402,22 @@ impl PleStateBank {
             })
             .collect()
     }
+
+    pub(crate) fn leaves_spec(&self) -> Vec<TensorOps> {
+        self.spec_states
+            .iter()
+            .map(|b| {
+                block_leaf(
+                    &b.0,
+                    vec![
+                        owl_models::layers::qwen4::ple::PLE_SPEC_STATE_ROWS,
+                        self.plan.channels,
+                        self.plan.state_len,
+                    ],
+                )
+            })
+            .collect()
+    }
 }
 
 /// QSA indexer cache 的实际块句柄。
@@ -400,6 +433,10 @@ pub(crate) struct QsaBank {
     carry: Vec<BlockN>,
     /// carry 有效行数 `[max_seqs]` U32（每层一块）
     carry_len: Vec<BlockN>,
+    /// 投机 verify carry 候选 `[QSA_SPEC_CARRY_ROWS, max_seqs, 3, idx_dim]`（每层一块）
+    spec_carry: Vec<BlockN>,
+    /// 候选 carry_len `[QSA_SPEC_CARRY_ROWS, max_seqs]` U32（每层一块）
+    spec_carry_len: Vec<BlockN>,
 }
 
 impl QsaBank {
@@ -419,6 +456,13 @@ impl QsaBank {
         let mut ring = Vec::with_capacity(plan.n_layers);
         let mut carry = Vec::with_capacity(plan.n_layers);
         let mut carry_len = Vec::with_capacity(plan.n_layers);
+        let mut spec_carry = Vec::with_capacity(plan.n_layers);
+        let mut spec_carry_len = Vec::with_capacity(plan.n_layers);
+        let cand_elems = owl_models::layers::qwen4::qsa::QSA_SPEC_CARRY_ROWS
+            * plan.max_seqs
+            * 3
+            * plan.idx_dim;
+        let cand_len_elems = owl_models::layers::qwen4::qsa::QSA_SPEC_CARRY_ROWS * plan.max_seqs;
         for l in 0..plan.n_layers {
             compressed.push(zero_block_dt(face, c_elems, plan.dtype, &format!("qsa.c.{l}")).await?);
             ring.push(zero_block_dt(face, r_elems, plan.dtype, &format!("qsa.r.{l}")).await?);
@@ -428,6 +472,12 @@ impl QsaBank {
             // 设备叶按 U32 声明 —— 零块位型两种 dtype 相同（全 0）。
             carry_len
                 .push(zero_block_dt(face, plan.max_seqs, Dtype::F32, &format!("qsa.n.{l}")).await?);
+            spec_carry.push(
+                zero_block_dt(face, cand_elems, plan.dtype, &format!("qsa.sc.{l}")).await?,
+            );
+            spec_carry_len.push(
+                zero_block_dt(face, cand_len_elems, Dtype::F32, &format!("qsa.sn.{l}")).await?,
+            );
         }
         Ok(Self {
             plan,
@@ -435,6 +485,8 @@ impl QsaBank {
             ring,
             carry,
             carry_len,
+            spec_carry,
+            spec_carry_len,
         })
     }
 
@@ -471,8 +523,9 @@ impl QsaBank {
             .iter()
             .zip(&self.carry)
             .zip(&self.carry_len)
+            .zip(self.spec_carry.iter().zip(&self.spec_carry_len))
             .map(
-                |((c, k), n)| owl_models::layers::qwen4::qsa::QsaLayerCache {
+                |(((c, k), n), (sc, sn))| owl_models::layers::qwen4::qsa::QsaLayerCache {
                     compressed: block_leaf_dt(
                         &c.0,
                         vec![nb_kv, p.states_per_block, 1, p.idx_dim],
@@ -480,6 +533,21 @@ impl QsaBank {
                     ),
                     carry: block_leaf_dt(&k.0, vec![p.max_seqs, 3, p.idx_dim], p.dtype),
                     carry_len: block_leaf_dt(&n.0, vec![p.max_seqs], Dtype::U32),
+                    spec_carry_cand: block_leaf_dt(
+                        &sc.0,
+                        vec![
+                            owl_models::layers::qwen4::qsa::QSA_SPEC_CARRY_ROWS,
+                            p.max_seqs,
+                            3,
+                            p.idx_dim,
+                        ],
+                        p.dtype,
+                    ),
+                    spec_carry_len_cand: block_leaf_dt(
+                        &sn.0,
+                        vec![owl_models::layers::qwen4::qsa::QSA_SPEC_CARRY_ROWS, p.max_seqs],
+                        Dtype::U32,
+                    ),
                 },
             )
             .collect()
@@ -498,6 +566,41 @@ impl QsaBank {
     /// 逐层 carry_len 原始块（`[max_seqs]` U32）。
     pub(crate) fn carry_len_bufs(&self) -> &[BlockN] {
         &self.carry_len
+    }
+
+    /// 投机 verify 收 m 后：把候选 carry 的第 n-1 份（n=m+1 接受行数）拷回主
+    /// carry/carry_len。只依赖已验证的候选（verify 图写过）；空/越界响亮拒。
+    pub(crate) async fn commit_spec_carry<D: DeviceClient>(
+        &self,
+        face: &mut D,
+        accepted_rows: usize,
+    ) -> Result<()> {
+        if accepted_rows == 0
+            || accepted_rows > owl_models::layers::qwen4::qsa::QSA_SPEC_CARRY_ROWS
+        {
+            return Err(ModelError::EngineInvariant {
+                what: format!(
+                    "QSA spec carry 提交: accepted_rows={accepted_rows} 越界 (1..={})",
+                    owl_models::layers::qwen4::qsa::QSA_SPEC_CARRY_ROWS
+                ),
+            });
+        }
+        let p = self.plan;
+        let carry_bytes = p.max_seqs * 3 * p.idx_dim * elem_bytes(p.dtype);
+        let len_bytes = p.max_seqs * 4;
+        let k = accepted_rows - 1;
+        let mut copies = Vec::with_capacity(self.carry.len() * 2);
+        for l in 0..self.carry.len() {
+            let src_c = &self.spec_carry[l].0;
+            let dst_c = &self.carry[l].0;
+            copies.push((src_c.clone(), k * carry_bytes, dst_c.clone(), 0, carry_bytes));
+            let src_n = &self.spec_carry_len[l].0;
+            let dst_n = &self.carry_len[l].0;
+            copies.push((src_n.clone(), k * len_bytes, dst_n.clone(), 0, len_bytes));
+        }
+        face.copy_batch(&copies).await.map_err(|e| ModelError::EngineInvariant {
+            what: format!("QSA spec carry 提交 copy_batch 失败: {e}"),
+        })
     }
 
     /// **新序列入场：compressed 整体清零**（2026-12-17 立案的实验/护栏）。
@@ -866,11 +969,73 @@ impl StatePool {
         self.ple.as_ref().map(PleStateBank::leaves)
     }
 
+    /// 投机 verify 的 PLE 状态候选叶（`[PLE_SPEC_STATE_ROWS, C, state_len]` f32）。
+    pub(crate) fn ple_spec_states(&self) -> Option<Vec<TensorOps>> {
+        self.ple.as_ref().map(PleStateBank::leaves_spec)
+    }
+
+    /// 投机 verify 收 m 后把 PLE conv 状态候选的第 `accepted_rows` 份写回
+    /// 主 state 的 `slot` 行（无 PLE 为显式 no-op）。
+    pub(crate) async fn commit_ple_spec_state<D: DeviceClient>(
+        &self,
+        face: &mut D,
+        slot: usize,
+        accepted_rows: usize,
+    ) -> Result<()> {
+        let Some(p) = self.ple.as_ref() else {
+            return Ok(());
+        };
+        if slot >= p.plan.slots {
+            return Err(ModelError::EngineInvariant {
+                what: format!(
+                    "PLE spec state 提交: slot {slot} 越界（slots={}）",
+                    p.plan.slots
+                ),
+            });
+        }
+        if accepted_rows == 0
+            || accepted_rows > owl_models::layers::qwen4::ple::PLE_SPEC_STATE_ROWS
+        {
+            return Err(ModelError::EngineInvariant {
+                what: format!(
+                    "PLE spec state 提交: accepted_rows={accepted_rows} 越界 (1..={})",
+                    owl_models::layers::qwen4::ple::PLE_SPEC_STATE_ROWS
+                ),
+            });
+        }
+        let row = p.plan.channels * p.plan.state_len * 4;
+        let k = accepted_rows - 1;
+        let mut copies = Vec::with_capacity(p.states.len());
+        for l in 0..p.states.len() {
+            let src = &p.spec_states[l].0;
+            let dst = &p.states[l].0;
+            copies.push((src.clone(), k * row, dst.clone(), slot * row, row));
+        }
+        face.copy_batch(&copies).await.map_err(|e| {
+            ModelError::EngineInvariant {
+                what: format!("PLE spec state 提交 copy_batch 失败: {e}"),
+            }
+        })
+    }
+
     /// **QSA 每层持久 cache**（模型 `ForwardCtx.qsa_kvs` 的唯一来源）。
     pub(crate) fn qsa_layer_caches(
         &self,
     ) -> Option<Vec<owl_models::layers::qwen4::qsa::QsaLayerCache>> {
         self.qsa.as_ref().map(|q| q.layer_caches(self.geom.nb_kv))
+    }
+
+    /// 投机 verify 后把 QSA carry 候选的第 `accepted_rows` 份写回主 carry。
+    /// 无 QSA（非 Qwen4）为显式 no-op。
+    pub(crate) async fn commit_qsa_spec_carry<D: DeviceClient>(
+        &self,
+        face: &mut D,
+        accepted_rows: usize,
+    ) -> Result<()> {
+        match self.qsa.as_ref() {
+            Some(q) => q.commit_spec_carry(face, accepted_rows).await,
+            None => Ok(()),
+        }
     }
 
     /// **挂上 Qwen4 MTP 草稿层的 QSA cache（1 层）**（2026-12-13 W20 / W2）。
@@ -2807,7 +2972,7 @@ impl StatePool {
         if let Some(ple) = &self.ple {
             copies.extend(ple.snap_copies(gdn_slot, idx, true));
         }
-        face.copy_batch(copies.as_slice()).await?;
+        face.copy_batch_queued(copies.as_slice()).await?;
         self.snap_place(slot, key);
         Ok(())
     }

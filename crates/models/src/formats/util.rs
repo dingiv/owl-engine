@@ -33,6 +33,13 @@ pub fn marlin_eligible(out_dim: usize, in_dim: usize) -> bool {
     out_dim.is_multiple_of(256) && in_dim.is_multiple_of(128)
 }
 
+/// **block-FP8 稠密臂的形状资格**（与 `Fp8BlockPack::slots` / FP8 GEMM/GEMV
+/// 核族同谓词）：`rows > 0` 且 `in_dim % 128 == 0`（BK=64 不得跨 128×128
+/// scale 块；rows 不要求对齐 128，scale 行数按 ceil(rows/128)）。
+pub fn fp8_block_eligible(out_dim: usize, in_dim: usize) -> bool {
+    out_dim > 0 && in_dim > 0 && in_dim.is_multiple_of(128)
+}
+
 /// 打包 n 档位(暗雷根治后 = **n 直通**):eligibility 已保证 `n%256==0`
 /// (repack tile 约束),历史 pad 路线(n → 512×2^k)系暗雷误诊产物,已废
 /// (pad 实测仍挂;真凶 = use_fp32_reduce/c_tmp,见 [`marlin_eligible`] 文档)。

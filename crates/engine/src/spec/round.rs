@@ -576,6 +576,19 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         // `spec.recent_*`(与本计数无关,不受影响)。
         mcnt("spec.sample.rounds", 1);
         mcnt("spec.sample.accepted", m as u64);
+        // **投机 verify 的 QSA 状态修复（2026-12-19）**：verify 图按全 T 行
+        // （anchor + 全部 draft）推进了 QSA compressed/carry；QSA compressed
+        // 的越界 group 会由下一轮重写，但 carry 必须只保留「接受前 m+1 行」。
+        // 图内写入了 n=1..T 的候选，这里按 n=m+1 把候选拷回主 carry。
+        // 仅在 verify 图路径（非 batch / 图在场）生效；eager fallback 仍走
+        // 旧原地 carry 更新（无候选）。
+        if !batch && m + 1 <= rows_n && self.device.dev.graphs.verify_slot(depth, 0).is_some() {
+            let accepted_rows = m + 1;
+            let dev = &mut self.device.dev;
+            let face = dev.graphs.session.face_mut();
+            dev.pool.commit_qsa_spec_carry(face, accepted_rows).await?;
+            dev.pool.commit_ple_spec_state(face, gdn_slot, accepted_rows).await?;
+        }
         // **边际名次探针**（只在走格消融臂记账；2026-11-03 S0 第二量具）：
         //
         // 目标在第 0 个草稿位选中的 token（`emitted[0]`；m=0 时它就是 bonus =
@@ -893,12 +906,32 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                         if pipeline && fused_fold_spec {
                             return None;
                         }
-                        crate::sched::decode_boundary_in(
+                        let b = crate::sched::decode_boundary_in(
                             pos,
                             pos + m + 1,
                             self.device.page(),
                             crate::engine::DECODE_SNAP_STRIDE,
-                        )
+                        )?;
+                        // **EOS/budget 提前停：边界必须落在实际输出前缀内**（2026-12-19）：
+                        // spec 轮 `toks` 含全部被接受草稿（含 EOS 之后的 token），emit 循环
+                        // 遇到 EOS 会提前 break；若仍按 `pos+m+1` 拍边界/推进链，链游标会
+                        // 越过 prompt+out，随后 `commit_turn_ledger` 报「布局点 > 前缀上限」
+                        // 并把整个引擎打停。有效前缀 = toks 在首个非忽略 EOS / 预算处截断。
+                        let act = self.ingress.active_turn().ok()?;
+                        let out_before = act.out.len();
+                        let mut k = toks.len();
+                        if !act.ignore_eos {
+                            if let Some(j) = toks.iter().position(|&t| self.boot.tok.is_eos(t)) {
+                                k = j;
+                            }
+                        }
+                        k = k.min(act.max_new.saturating_sub(out_before));
+                        let valid_max = act.prompt_ids.len() + out_before + k;
+                        if b > valid_max {
+                            mcnt("spec.bnd.skip_stop", 1);
+                            return None;
+                        }
+                        Some(b)
                     })
                     .flatten();
                 let mut folded_to = pos;

@@ -545,6 +545,7 @@ impl Model {
             qsa_kvs: None,
             qsa_tables: ctx.qsa_tables,
             qsa_cache: ctx.qsa_kvs.and_then(|s| s.get(kvi)),
+            qsa_spec_cand: ctx.qsa_spec_cand,
             ts_buf: ctx.ts_buf.clone(),
             attn_v2: ctx.attn_v2.clone(),
             prefill_split: ctx.prefill_split.clone(),

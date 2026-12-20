@@ -620,36 +620,24 @@ impl<'a, D: DeviceClient> Qwen4Loader<'a, D> {
         plan: Qwen4LoadPlan,
         ctx: &LoaderCtx,
     ) -> Result<(Qwen4Model, LoadManifest), ModelError> {
-        // 稠密 W4 的 packed 键必须走**设备重排**（CPU 物化键不可矩形切）。
+        // **混合精度稠密**（2026-12-19 性能修复）：主干 block-FP8，同时 HC/shared
+        // 子件走 W4A16AWQ ⇒ 源必须同时服务 `.weight`（bank）与 W4 派生键
+        // （AwqSource 的 BF16 RTN 兜底）。恒用 DenseW4 源；`.weight` 路由 `is_dense_w4_key=false`
+        // 仍走 bank，不与 FP8 主干预争。
         let mut local = *ctx;
-        if matches!(plan.dense_plan, QuantPlan::W4A16Awq) {
-            local.device_repack = true;
-            let (m, l, ()) = crate::formats::loader::load_with(
-                &mut Qwen4DirLoader {
-                    face: &mut *self.face,
-                    dir,
-                    dense_w4: true,
-                    prep: None,
-                },
-                plan,
-                &local,
-            )
-            .await?;
-            Ok((m, l))
-        } else {
-            let (m, l, ()) = crate::formats::loader::load_with(
-                &mut Qwen4DirLoader {
-                    face: &mut *self.face,
-                    dir,
-                    dense_w4: false,
-                    prep: None,
-                },
-                plan,
-                &local,
-            )
-            .await?;
-            Ok((m, l))
-        }
+        local.device_repack = true;
+        let (m, l, ()) = crate::formats::loader::load_with(
+            &mut Qwen4DirLoader {
+                face: &mut *self.face,
+                dir,
+                dense_w4: true,
+                prep: None,
+            },
+            plan,
+            &local,
+        )
+        .await?;
+        Ok((m, l))
     }
 
     /// **GGUF** 档（单文件/多片）：源要交回调用方（引擎取专家 bank）。

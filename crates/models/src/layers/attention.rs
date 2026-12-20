@@ -37,6 +37,41 @@ fn xqa_q_scale_bits(hd: usize) -> u64 {
     ((1.0f32 / (hd as f32).sqrt()) * (hd as f32).sqrt()).to_bits() as u64
 }
 
+/// 选 INT8 prefill split-KV 的 nparts:按 2 CTA/SM 槽位估算最忙 SM 的
+/// 波量化工作量 `ceil(qblocks*hq*nparts/(2*sm))/nparts`(qblocks 按 Br=64
+/// 口径),并受 scratch token-parts 容量与 key_blocks 上限约束。平手取小
+/// nparts,避免无谓的 partial 归并开销。
+pub(crate) fn pick_prefill_split_nparts(
+    tokens: usize,
+    hq: usize,
+    sm_count: usize,
+    cap_token_parts: usize,
+    key_blocks: usize,
+) -> usize {
+    if tokens == 0 || hq == 0 {
+        return 1;
+    }
+    let max_parts = (cap_token_parts / tokens)
+        .min(key_blocks.max(1))
+        .max(1);
+    if sm_count == 0 {
+        return 4usize.min(max_parts).max(1);
+    }
+    let slots = sm_count.saturating_mul(2).max(1);
+    let base = tokens.div_ceil(64).max(1).saturating_mul(hq);
+    let mut best_n = 1usize;
+    let mut best_peak = base.div_ceil(slots);
+    let search_max = max_parts.min(slots);
+    for n in 2..=search_max {
+        let peak = base.saturating_mul(n).div_ceil(slots);
+        if (peak as u128) * (best_n as u128) < (best_peak as u128) * (n as u128) {
+            best_n = n;
+            best_peak = peak;
+        }
+    }
+    best_n
+}
+
 use crate::layers::linear::Linear;
 use crate::layers::rmsnorm::RmsNorm;
 use crate::layers::{concat_rows_hier, narrow_strided};
@@ -1894,9 +1929,20 @@ impl Attention {
         let split_scratch = ctx
             .prefill_split
             .as_ref()
-            .filter(|s| tokens <= s.max_t && s.nparts > 1);
+            .filter(|s| tokens <= s.max_t && s.nparts > 0);
         let y = if let Some(ss) = split_scratch {
-            let nparts = ss.nparts;
+            let cap_token_parts = ss.nparts.saturating_mul(ss.max_t).max(1);
+            let nparts = if ctx.env.sm_count > 0 {
+                pick_prefill_split_nparts(
+                    tokens,
+                    self.hq,
+                    ctx.env.sm_count,
+                    cap_token_parts,
+                    attn_len.div_ceil(32).max(1),
+                )
+            } else {
+                ss.nparts
+            };
             let plen = nparts * tokens * self.hq * (self.hd + 2);
             let cap: usize = ss.partial.shape().iter().product();
             if cap < plen {
@@ -2589,6 +2635,80 @@ mod tests {
     use crate::tensor::Dtype;
     use crate::testkit::{f32b, harvest, Src};
     use owl_macros::owl_test;
+
+    #[test]
+    fn pick_prefill_split_nparts_matches_3080_waves() {
+        // 2×3080:68 SM / 2 CTA per SM =136 slots,Hq=12,cap=4×2048 token-parts.
+        assert_eq!(pick_prefill_split_nparts(12, 12, 68, 8192, 5000), 34);
+        assert_eq!(pick_prefill_split_nparts(320, 12, 68, 8192, 5000), 9);
+        assert_eq!(pick_prefill_split_nparts(864, 12, 68, 8192, 5000), 4);
+        assert_eq!(pick_prefill_split_nparts(1024, 12, 68, 8192, 5000), 7);
+        // 容量/上下文长度硬夹:短上下文只有 2 个 key block ⇒ 不超发。
+        assert_eq!(pick_prefill_split_nparts(1024, 12, 68, 8192, 2), 2);
+        assert_eq!(pick_prefill_split_nparts(2048, 12, 68, 8192, 5000), 1);
+    }
+
+    /// **picker 分支/容量性质门**（2026-12-19）:把 0/hq0、sm_count=0 fallback、
+    /// 容量/上下文硬夹与“最小 n 达最优波峰比”逐格钉死;防止只记几个 3080 点位
+    /// 而漏边界（tokens>cap、key_blocks=0、单 token 极大多片等）。
+    #[test]
+    fn pick_prefill_split_nparts_contract_is_total() {
+        // 退化输入
+        assert_eq!(pick_prefill_split_nparts(0, 12, 68, 8192, 5000), 1);
+        assert_eq!(pick_prefill_split_nparts(12, 0, 68, 8192, 5000), 1);
+        assert_eq!(pick_prefill_split_nparts(12, 12, 68, 0, 5000), 1);
+        assert_eq!(pick_prefill_split_nparts(12, 12, 68, 8192, 0), 1);
+        // sm_count=0 旧 fallback:4.min(max_parts),但不低于 1。
+        assert_eq!(pick_prefill_split_nparts(320, 12, 0, 8192, 5000), 4);
+        assert_eq!(pick_prefill_split_nparts(320, 12, 0, 8192, 2), 2);
+        assert_eq!(pick_prefill_split_nparts(320, 12, 0, 128, 5000), 1);
+        // 动态档:容量不足 tokens*n 时不得超发（tokens > cap_token_parts ⇒ 1）。
+        // tokens=2048 / cap=8192:max_parts=4,但 n1..4 波峰比全为 3 ⇒ 平手取 1。
+        assert_eq!(pick_prefill_split_nparts(2048, 12, 68, 8192, 4096), 1);
+        assert_eq!(pick_prefill_split_nparts(2048, 12, 68, 2047, 4096), 1);
+        assert_eq!(pick_prefill_split_nparts(4096, 12, 68, 8192, 9999), 1);
+        // 极窄 key_blocks 夹到 1；奇数块容量下 n2 最优、n3 更差。
+        assert_eq!(pick_prefill_split_nparts(320, 12, 68, 8192, 1), 1);
+        assert_eq!(pick_prefill_split_nparts(320, 12, 68, 8192, 3), 2);
+
+        // 性质:对每个输入,n 必为可行域内使 ceil(base*n/slots)/n 最小的**最小** n。
+        let tokens_cases = [1usize, 2, 7, 12, 31, 32, 33, 63, 64, 65, 128, 320, 512, 864, 1024, 2048];
+        let hq_cases = [1usize, 2, 4, 8, 12, 24];
+        let sm_cases = [68usize, 84, 132];
+        let caps = [1usize, 128, 1024, 4096, 8192, 16384];
+        for &tokens in &tokens_cases {
+            for &hq in &hq_cases {
+                for &sm in &sm_cases {
+                    for &cap in &caps {
+                        for &kb in &[1usize, 2, 5, 40, 8192] {
+                            let got = pick_prefill_split_nparts(tokens, hq, sm, cap, kb);
+                            let max_parts = (cap / tokens).min(kb.max(1)).max(1);
+                            let slots = (sm * 2).max(1);
+                            let search_max = max_parts.min(slots);
+                            let base = tokens.div_ceil(64).max(1) * hq;
+                            assert!((1..=search_max).contains(&got), "越界 got={got} max={search_max}");
+                            // 与独立暴力比较器逐项对拍（严格小于才更新 ⇒ 平手取小）。
+                            let mut want = 1usize;
+                            let mut best = base.div_ceil(slots);
+                            for n in 2..=search_max {
+                                let peak = base.saturating_mul(n).div_ceil(slots);
+                                if (peak as u128) * (want as u128) < (best as u128) * (n as u128) {
+                                    want = n;
+                                    best = peak;
+                                }
+                            }
+                            assert_eq!(
+                                got, want,
+                                "picker 非最优/平手错:tokens={tokens} hq={hq} sm={sm} cap={cap} kb={kb}"
+                            );
+                            assert!(got * tokens <= cap || got == 1);
+                            assert!(got <= kb.max(1));
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     /// **prefill 臂决策矩阵门**(2026-11-04 clean-code):与 decode 门同款 ——
     /// 首选序 + 能力门全部钉在纯函数上,不需要 GPU。

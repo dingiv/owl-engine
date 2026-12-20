@@ -903,6 +903,10 @@ pub struct GdnOptions {
     pub act_silu: bool,
     /// `true` = 强制两条独立输入投影（HF Qwen4 检查点）。
     pub split_proj: bool,
+    /// **选择性高精度**（2026-12-19 性能/精度折中）：dense 主计划为 block-FP8 时，
+    /// 只把 **in_proj_qkv / in_proj_b / in_proj_a 保 F16**（递推状态输入与门控），
+    /// `in_proj_z` 与 `out_proj` 走 FP8（480MiB 权重减半 + 少 2/3 cuBLAS）。
+    pub selective_f16_qkv: bool,
 }
 
 impl Default for GdnOptions {
@@ -910,6 +914,7 @@ impl Default for GdnOptions {
         Self {
             act_silu: true,
             split_proj: false,
+            selective_f16_qkv: false,
         }
     }
 }
@@ -1012,7 +1017,16 @@ impl GatedDeltaNet {
         //
         // 表长与量化核的块数同口径(`in_dim / 32`);若 `hv_dim % 32 != 0`
         // (置换单元与量化块错位)则由源侧 `vhead_q8_blocks*` **响亮拒**(不静默)。
-        let out_plan = p.of("out_proj", hidden, value_dim);
+        let selective = options.selective_f16_qkv && p.uniform_plan() == Some(QuantPlan::Fp8Block);
+        let f16p: PlanSource<'_> = QuantPlan::F16.into();
+        let pick = |src: PlanSource<'_>, key: &str, o: usize, i: usize, f16: bool| {
+            if selective && f16 {
+                f16p.of(key, o, i)
+            } else {
+                src.of(key, o, i)
+            }
+        };
+        let out_plan = pick(p, "out_proj", hidden, value_dim, false);
         let mut out_proj = Linear::new("out_proj", hidden, value_dim, out_plan);
         let atom = match out_plan {
             QuantPlan::Gguf(ty) => Some(ty.block().0),
@@ -1033,13 +1047,13 @@ impl GatedDeltaNet {
                         "in_proj_qkv",
                         conv_dim,
                         hidden,
-                        p.of("in_proj_qkv", conv_dim, hidden),
+                        pick(p, "in_proj_qkv", conv_dim, hidden, true),
                     ),
                     z: Linear::new(
                         "in_proj_z",
                         value_dim,
                         hidden,
-                        p.of("in_proj_z", value_dim, hidden),
+                        pick(p, "in_proj_z", value_dim, hidden, false),
                     ),
                 }
             } else {
@@ -1050,8 +1064,18 @@ impl GatedDeltaNet {
                     p.of("in_proj_qkvz", conv_dim + value_dim, hidden),
                 ))
             },
-            in_proj_b: Linear::new("in_proj_b", nv, hidden, p.of("in_proj_b", nv, hidden)),
-            in_proj_a: Linear::new("in_proj_a", nv, hidden, p.of("in_proj_a", nv, hidden)),
+            in_proj_b: Linear::new(
+                "in_proj_b",
+                nv,
+                hidden,
+                pick(p, "in_proj_b", nv, hidden, true),
+            ),
+            in_proj_a: Linear::new(
+                "in_proj_a",
+                nv,
+                hidden,
+                pick(p, "in_proj_a", nv, hidden, true),
+            ),
             out_proj,
             conv_w: Weight::new("conv1d", vec![conv_dim, 4]),
             a_log: Weight::new("A_log", vec![nv]),

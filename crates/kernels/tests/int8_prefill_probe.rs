@@ -955,7 +955,7 @@ fn split_bench_nparts() {
     const SRC_SPLIT: &str = "cu/attn/int8_prefill_split.cu";
     const ENTRY_RED: &str = "owl_int8_prefill_reduce";
     const SRC_RED: &str = SRC_SPLIT;
-    const SMEM_SPLIT: u32 = 32768 + 8192 + 8192 + 4096 + 1024 + 128 + 8192;
+    const SMEM_SPLIT: u32 = 16384 + 8192 + 8192 + 2048 + 1024 + 128 + 8192;
 
     let mut res = fi_support::TestRes::new(dev);
     let mut exec = Exec::new();
@@ -975,8 +975,14 @@ fn split_bench_nparts() {
     let bt: Vec<f32> = (0..nblocks as u32).map(|x| x as f32).collect();
     let btb: Vec<u8> = bt.iter().flat_map(|x| x.to_le_bytes()).collect();
     let qsb: Vec<u8> = qs.iter().flat_map(|x| x.to_le_bytes()).collect();
-    let ksb: Vec<u8> = ks.iter().flat_map(|x| x.to_le_bytes()).collect();
-    let vsb: Vec<u8> = vs.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let ksb: Vec<u8> = ks
+        .iter()
+        .flat_map(|x| half::f16::from_f32(*x).to_le_bytes())
+        .collect();
+    let vsb: Vec<u8> = vs
+        .iter()
+        .flat_map(|x| half::f16::from_f32(*x).to_le_bytes())
+        .collect();
 
     let dq = r.alloc(q.len(), "split.q").unwrap();
     let dqs = r.alloc(qsb.len(), "split.qs").unwrap();
@@ -1019,15 +1025,15 @@ fn split_bench_nparts() {
             LaunchVal::Ptr(dout.ptr),
             LaunchVal::Ptr(dout.ptr),
         ];
-        let grid = (T.div_ceil(128) as u32, HQ as u32, nparts as u32);
+        let grid = (T.div_ceil(64) as u32, HQ as u32, nparts as u32);
         for _ in 0..2 {
-            r.launch_aot(ENTRY_SPLIT, SRC_SPLIT, grid, (256, 1, 1), SMEM_SPLIT, &vals)
+            r.launch_aot(ENTRY_SPLIT, SRC_SPLIT, grid, (128, 1, 1), SMEM_SPLIT, &vals)
                 .unwrap();
         }
         r.sync().unwrap();
         let t0 = Instant::now();
         for _ in 0..3 {
-            r.launch_aot(ENTRY_SPLIT, SRC_SPLIT, grid, (256, 1, 1), SMEM_SPLIT, &vals)
+            r.launch_aot(ENTRY_SPLIT, SRC_SPLIT, grid, (128, 1, 1), SMEM_SPLIT, &vals)
                 .unwrap();
         }
         r.sync().unwrap();

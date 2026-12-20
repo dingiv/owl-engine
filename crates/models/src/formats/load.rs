@@ -965,6 +965,15 @@ async fn load_group<D: DeviceClient, S: WeightSource + ?Sized>(
             );
             continue;
         }
+        // **block-FP8 稠密量化臂**（2026-12-19）：一源两槽（host 量化）
+        if let Layout::Fp8BlockFromF16 { rows, cols } = w.layout {
+            manifest.extend(
+                load_fp8_block_from_f16(face, w, src, rows, cols, tap, verify)
+                    .await
+                    .map_err(|e| key_context(&w.key, e))?,
+            );
+            continue;
+        }
         let entry = match w.layout {
             Layout::Transposed => load_transposed(face, w, src, n, tap, verify).await?,
             Layout::Direct => load_direct(face, w, src, n, tap, staging, verify).await?,
@@ -975,6 +984,9 @@ async fn load_group<D: DeviceClient, S: WeightSource + ?Sized>(
             Layout::NvFp4Weight { .. } => unreachable!("NVFP4 臂已在上面分流"),
             Layout::I8RowQuant { .. } => unreachable!("I8RowQuant 臂已在上面分流"),
             Layout::W4G32FromF16 { .. } => unreachable!("W4G32FromF16 臂已在上面分流"),
+            Layout::Fp8BlockFromF16 { .. } => {
+                unreachable!("Fp8BlockFromF16 臂已在上面分流")
+            }
         };
         w.sink.deliver(crate::contract::Bytes::new(
             entry.block.id,
@@ -2214,6 +2226,84 @@ async fn load_nvfp4_host<D: DeviceClient>(
         .as_ref()
         .expect("调用点已校: NVFP4 声明必有 scalar 口")
         .store(scalars[0]);
+    Ok(entries)
+}
+
+/// **block-FP8 稠密装载期量化**（2026-12-19；Qwen4 AWQ 稠密主干）。
+///
+/// 一源两槽：主槽 = F8E4M3 `[rows, cols]`，附加槽 = F32
+/// `[ceil(rows/128), cols/128]`。数值口径 = [`crate::formats::transform::Fp8BlockPack`]。
+async fn load_fp8_block_from_f16<D: DeviceClient, S: WeightSource + ?Sized>(
+    face: &mut D,
+    w: &crate::module::Want,
+    src: &S,
+    rows: usize,
+    cols: usize,
+    tap: Option<&Mutex<Box<dyn LoadTap>>>,
+    verify: bool,
+) -> Result<Vec<LoadEntry>, ModelError> {
+    use crate::formats::transform::{Fp8BlockPack, Transform, TransformCtx};
+
+    let n = rows * cols;
+    let mut probe = KeyProbe::start(tap, &w.key, n * 2);
+    let (src_bytes, src_dt) = {
+        let _s = probe.span("fetch");
+        fetch_source_bytes(src, &w.key, n)?
+    };
+    let xf = Fp8BlockPack { rows, cols };
+    let slots = xf.slots()?;
+    verify_slot_agreement(w, &slots)?;
+    let mut outs: Vec<Vec<u8>> = slots.iter().map(|s| vec![0u8; s.bytes()]).collect();
+    {
+        let _s = probe.span("pack");
+        xf.run(&mut TransformCtx {
+            src_bytes: &src_bytes,
+            src_dt,
+            rows,
+            cols,
+            outs: &mut outs,
+            scalars: &mut [],
+        })?;
+    }
+    drop(src_bytes);
+    let mut entries = Vec::with_capacity(slots.len());
+    for (i, (slot, bytes)) in slots.iter().zip(outs.iter()).enumerate() {
+        let _s = probe.span("htod");
+        let nm = if i == 0 {
+            format!("wt.{}", w.key)
+        } else {
+            format!("wt.{}.{}", w.key, slot.name)
+        };
+        let b = face
+            .htod_async(slot.dtype, &slot.shape, bytes, &nm)
+            .await
+            .map_err(|e| key_context(&w.key, e))?;
+        let numel: usize = slot.shape.iter().product();
+        let block = crate::contract::Bytes::new(b.id, numel, slot.dtype, slot.shape.len() as u8);
+        let sink = if i == 0 {
+            &w.sink
+        } else {
+            &w.extra[i - 1].sink
+        };
+        sink.deliver(block.clone());
+        entries.push(LoadEntry {
+            key: if i == 0 {
+                w.key.clone()
+            } else {
+                format!("{}.{}", w.key, slot.name)
+            },
+            dtype: slot.dtype,
+            shape: slot.shape.clone(),
+            layout: w.layout,
+            block,
+            csum: if verify {
+                fnv1a(bytes, 0xcbf29ce484222325)
+            } else {
+                0
+            },
+        });
+    }
+    probe.done();
     Ok(entries)
 }
 

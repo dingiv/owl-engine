@@ -133,6 +133,15 @@ pub fn build_shard_pass(
                 w.key
             )));
         }
+        // block-FP8 的 scale 按源 [rows,cols] 的 128×128 块算，TP 切行/列会
+        // 改变块网格（且侧槽形状无 shard 规则）⇒ 未接线前响亮拒。
+        if matches!(w.layout, Layout::Fp8BlockFromF16 { .. }) {
+            return Err(ModelError::Msg(format!(
+                "build_shard_pass: {} 是 block-FP8 装载期量化权重——\
+                 TP 分片尚未接线（需按分片后行列重算 128×128 scale 网格）",
+                w.key
+            )));
+        }
         // **带段长事实**的规则推导(P2.1-a):同名键在「融合/不融合」两个模型里
         // 语义不同 —— 段长由层声明,缺声明 ⇒ 不按段切(见 `rule_of_want`)。
         // **层声明的规则覆盖优先**(P1.1,2026-10-19):"这个张量切不切"是装配期

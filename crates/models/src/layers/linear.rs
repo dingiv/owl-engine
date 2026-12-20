@@ -741,6 +741,10 @@ pub struct Linear {
     /// （源 = 全精度权重键本身），`layout_arm` 据此选臂。与 `g32_bank` 正交：
     /// 白名单档（源已有 packed）与派生档（源是全精度）都落到同一个 bank 口径。
     g32_derive: bool,
+    /// **block-FP8 稠密臂**（`QuantPlan::Fp8Block`；2026-12-19）：`Some` =
+    /// 主槽 `w` 是 F8E4M3、本槽是 F32 `[ceil(out/128), in/128]` 块缩放。
+    /// 走既有 `GemmF8wA16TcMt*` / `GemvF8wF16` 核族（sm86 核内反量化）。
+    fp8_s: Option<Weight>,
     /// `g32_bank` **本次装载实际生效**（layout 期按 `ctx.shard` 钉；forward 读）
     g32_live: std::sync::atomic::AtomicBool,
     /// **dense W4 decode 分派档**（构造期按键定形；见 [`DenseDecodeArm`]）
@@ -1087,6 +1091,9 @@ impl Linear {
     /// 旧实现只看 `self.w.is_loaded()` ⇒ 量化层（g32 / i8 / marlin）恒报 false
     /// （2026-12-14 评审：接口失真，一旦有人拿它当“层在不在”判据就静默走空）。
     pub fn is_loaded(&self) -> bool {
+        if let Some(s) = &self.fp8_s {
+            return self.w.is_loaded() && s.is_loaded();
+        }
         if let (Some(q), Some(s)) = (&self.i8q, &self.i8s) {
             return q.is_loaded() && s.is_loaded();
         }
@@ -1168,6 +1175,7 @@ impl Linear {
             out_dt: None,
             g32_bank: None,
             g32_derive: false,
+            fp8_s: None,
             g32_live: std::sync::atomic::AtomicBool::new(false),
             dense_decode_arm: dense_decode_arm_of(key),
             marlin_scale_silu: None,
@@ -1197,6 +1205,15 @@ impl Linear {
                     "W4G32Derive 形状 {out_dim}x{in_dim} 不满足 g32 bank 门（out%32、in%256、(in/32)%8）⇒ 保持 f16"
                 );
             }
+            QuantPlan::Fp8Block if crate::formats::util::fp8_block_eligible(out_dim, in_dim) => {
+                lin.quantize_fp8_block()
+            }
+            QuantPlan::Fp8Block => {
+                owl_shared::log_warn!(
+                    "load",
+                    "Fp8Block 形状 {out_dim}x{in_dim} 不满足 block-FP8 门（rows>0 且 cols%128==0）⇒ 保持 f16"
+                );
+            }
             _ => {}
         }
         lin
@@ -1217,6 +1234,8 @@ impl Linear {
             // 装载期 W4 g32 臂同理：`w` 槽不装载（g32 bank 才是真源）。
             // 少了这一条 ⇒ forward 的 f16 旁路读未装载的 `w` 槽（毒值落地）。
             && !self.g32_derive
+            // block-FP8 的 `w` 是 F8E4M3（不是 f16 位型），也不能走 f16 旁路。
+            && self.fp8_s.is_none()
     }
 
     /// 输出行数(= 本 rank 的 logits 宽度;词表切档 = `vocab / world`)
@@ -1503,6 +1522,25 @@ impl Linear {
         }
     }
 
+    /// **block-FP8 稠密定形**（2026-12-19；构造期私有）：主槽 `w` 仍按
+    /// `[out_dim, in_dim]`（layout 期钉成 F8E4M3），另加 `fp8_s` F32 块缩放
+    /// `[ceil(out/128), in/128]`。`w` 的 dtype 在 **layout 期**才写入（本函数
+    /// 只挂槽；`Weight::layout_as_fp8_block` 统一写 dtype/slot 名）。
+    fn quantize_fp8_block(&mut self) {
+        assert!(
+            crate::formats::util::fp8_block_eligible(self.out_dim, self.in_dim),
+            "block-FP8: 形状不满足门(out {}, in {}),构造点漏了 eligible 门",
+            self.out_dim,
+            self.in_dim
+        );
+        let key: &'static str = self.w.key();
+        self.fp8_s = Some(Weight::new_typed(
+            key,
+            vec![self.out_dim.div_ceil(128), self.in_dim / 128],
+            Dtype::F32,
+        ));
+    }
+
     /// **W4A8 × AWQ 定形**(S2;构造期私有):与 `quantize_awq32` **同尺寸**
     /// (B/scales/zp 都在同一套 tile 尺寸下换布局 —— 字节数不变),另加
     /// `a8_factor` f32[1]。
@@ -1618,6 +1656,93 @@ impl Linear {
         arms: &crate::env::GgufEnv,
         act_ctx: Option<&crate::module::ForwardCtx<'_>>,
     ) -> TensorOps {
+        // ---- **block-FP8 稠密臂**（2026-12-19；Qwen4 AWQ 长上下文修复）----
+        //
+        // 权重 = dense 线性正规 FP8 码（Fp8BlockPack）+ 128×128 `scale_inv`；
+        // dense 专用线性核族：m==1 走 gemv_f8w_lin_f16，m2..8 走 smallm
+        //（按形状分档），m>8/prefill 走 gemm_f8w_lin_a16_tc_mt_*。
+        if let Some(s) = &self.fp8_s {
+            let sh = xs.shape();
+            let out_dt = xs.dtype;
+            let bad = |detail: String| {
+                TensorOps::poisoned(out_dt, vec![sh.first().copied().unwrap_or(0), self.out_dim], detail)
+            };
+            if sh.len() != 2 || sh[1] != self.in_dim {
+                return bad(format!(
+                    "block-FP8 Linear: 激活 {:?} ≠ [m,{}]",
+                    sh, self.in_dim
+                ));
+            }
+            let m = sh[0];
+            if m == 0 {
+                return bad("block-FP8 Linear: m 必须 >= 1".into());
+            }
+            if !matches!(out_dt, Dtype::F16 | Dtype::BF16) {
+                return bad(format!(
+                    "block-FP8 Linear: 激活只接 F16/BF16，得到 {out_dt:?}"
+                ));
+            }
+            let nkb = self.in_dim / 128;
+            let w = self.w.decl();
+            let scale = s.decl();
+            if m == 1 && out_dt == Dtype::F16 {
+                let qsplit = owl_kernels::driver::elems::gemv_f8w_qsplit(self.in_dim);
+                return TensorOps::call(SemanticKernel::GemvF8wLinF16)
+                    .arg(&w)
+                    .arg(&scale)
+                    .arg(xs)
+                    .arg_i32(self.out_dim as i32)
+                    .arg_i32(self.in_dim as i32)
+                    .arg_i32(m as i32)
+                    .arg_i32(nkb as i32)
+                    .arg_i32(qsplit as i32)
+                    .aux(&[self.out_dim, self.in_dim, m])
+                    .with_shape(out_dt, vec![m, self.out_dim]);
+            }
+            // **小 m（2..=8）改走按行铺开的 GEMV-multi**（2026-12-19 性能修复）：
+            // MT GEMM 在该档 grid=(rows/128, 1)（[256,8192] 仅 2 CTA）→ 16 行/CTA
+            // 利用率 ~5%，330 个稠密矩阵 ~40ms/轮；GEMV-multi grid=rows/4 且权重只读
+            // 一遍。m>8（prefill）仍走 MT GEMM（tile 利用率足够）。
+            if (2..=8).contains(&m) && out_dt == Dtype::F16 && self.in_dim % 256 == 0 {
+                return TensorOps::call(SemanticKernel::GemmF8wA16TcSmallmF16)
+                    .arg(&w)
+                    .arg(&scale)
+                    .arg(xs)
+                    .arg_i32(self.out_dim as i32)
+                    .arg_i32(self.in_dim as i32)
+                    .arg_i32(m as i32)
+                    .arg_i32(nkb as i32)
+                    .aux(&[self.out_dim, self.in_dim, m])
+                    .with_shape(out_dt, vec![m, self.out_dim]);
+            }
+            if (2..=8).contains(&m) && out_dt == Dtype::F16 {
+                return TensorOps::call(SemanticKernel::GemvF8wF16Multi)
+                    .arg(&w)
+                    .arg(&scale)
+                    .arg(xs)
+                    .arg_i32(self.out_dim as i32)
+                    .arg_i32(self.in_dim as i32)
+                    .arg_i32(m as i32)
+                    .arg_i32(nkb as i32)
+                    .aux(&[self.out_dim, self.in_dim, m])
+                    .with_shape(out_dt, vec![m, self.out_dim]);
+            }
+            let kern = match out_dt {
+                Dtype::F16 => SemanticKernel::GemmF8wLinA16TcMtF16,
+                Dtype::BF16 => SemanticKernel::GemmF8wLinA16TcMtBf16,
+                other => unreachable!("block-FP8 激活 dtype 已校验，得 {other:?}"),
+            };
+            return TensorOps::call(kern)
+                .arg(&w)
+                .arg(&scale)
+                .arg(xs)
+                .arg_i32(self.out_dim as i32)
+                .arg_i32(self.in_dim as i32)
+                .arg_i32(m as i32)
+                .arg_i32(nkb as i32)
+                .aux(&[self.out_dim, self.in_dim, m])
+                .with_shape(out_dt, vec![m, self.out_dim]);
+        }
         // ---- **dense g32 bank 臂**（2026-12-08；与 v2 专家核同 tile body）----
         //
         // 形状律：A 必须是 2 维 `[m, in]`（HC 低秩件的调用形状）。m 任意
@@ -1976,6 +2101,28 @@ impl Linear {
             }
             return narrow_strided(&marlin, m, n_pack, 0, self.out_dim, vec![m, self.out_dim]);
         }
+        // ---- F16 小 m（1..=8）张量核快路（2026-12-20）----
+        // vLLM Qwen4Exp 对 GDN in_proj_qkv（BF16/F16 skinny GEMM）的思路：
+        // 避开 cuBLAS 通用 GEMM 在大 N、极小 M 上的低效。仅收 2D F16 激活、
+        // k%256==0、主要大矩阵（GDN qkv 等）；其余仍走 cuBLAS。
+        let f16_sh = xs.shape();
+        if xs.dtype == Dtype::F16
+            && f16_sh.len() == 2
+            && self.out_dim >= 1024
+            && self.in_dim >= 1024
+            && self.in_dim % 256 == 0
+            && (1..=8).contains(&f16_sh[0])
+        {
+            let m = f16_sh[0];
+            return TensorOps::call(SemanticKernel::GemmF16SmallmF16)
+                .arg(xs)
+                .arg(&self.w.decl())
+                .arg_i32(m as i32)
+                .arg_i32(self.in_dim as i32)
+                .arg_i32(self.out_dim as i32)
+                .aux(&[m, self.out_dim, self.in_dim])
+                .with_shape(Dtype::F16, vec![m, self.out_dim]);
+        }
         xs.matmul_nt(&self.w.decl())
     }
 }
@@ -2003,6 +2150,16 @@ impl Loadable for Linear {
 impl Linear {
     /// **装载分支臂**(f16 / W4A16 / W4A8 三族;`layout` 的唯一产出点)
     fn layout_arm(&self, ctx: &LoaderCtx) -> LoaderOps {
+        // ---- **block-FP8 稠密臂**（2026-12-19）：源 = 全精度权重键本身 ----
+        if let Some(s) = &self.fp8_s {
+            return self.w.layout_as_fp8_block(
+                self.w.key(),
+                self.out_dim,
+                self.in_dim,
+                s,
+                ctx,
+            );
+        }
         // ---- **装载期 W4 g32 臂**（2026-12-14）：源 = 全精度权重键本身 ----
         //
         // 与下面 g32 白名单档的区别：那一档的源是 packed（`{base}.packed_raw` 等

@@ -487,17 +487,26 @@ pub enum HeadQuant {
 /// **稠密主干量化方案**（内部派生，**不是配置键**）。
 ///
 /// 唯一真源 = `[model] quant`：Qwen4 + `w4a16`/`w4a8` ⇒ 稠密主干
-/// `W4a16`；其余 ⇒ `F16`。不再提供 `[model] dense_quant` 覆盖键 ——
-/// 该键曾让 `quant=w4a16` 的档实际跑 F16/I8。
+/// **block-FP8**（`Fp8`）；其余 ⇒ `F16`。不再提供 `[model] dense_quant`
+/// 覆盖键 —— 该键曾让 `quant=w4a16` 的档实际跑 F16/I8。
+///
+/// 为什么 Qwen4 AWQ 默认不再是 W4A16：2026-12-19 的 64K 自然文本 A/B
+/// 已证伪「W4A16 dense 长上下文可用」——W4A16 输出丢 marker，F16 正确；
+/// W4A16 相对 F16 省 2332 MiB，而 block-FP8 约只多 ~1 GiB 且保留 8-bit
+/// 尾数，24G 单卡生产档仍可装下（详见 roadmap.local
+/// `2026-12-19-Qwen4-100K上下文-Pi-agent-实测.md` §7）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum DenseQuant {
     #[default]
     F16,
-    /// **W4A16（AWQ g32-sym，装载期 RTN）**：稠密主干（BF16 裸权重）在装载期
-    /// 现算 nibble + g32 scale，走既有 marlin kU4 核族；显存/每 token 读取
-    /// 约为 I8 的 1/2、F16 的 1/4。
+    /// **W4A16（AWQ g32-sym，装载期 RTN）**：保留为旧档/对照（显式构造
+    /// `EngineKnobs` 用；`[model] quant` 不再派生到它）。
     W4a16,
+    /// **block-FP8（E4M3 + 128×128 `scale_inv`）**：稠密主干（BF16 裸权重）
+    /// 装载期按 128×128 块现量化，走既有 `GemmF8wA16TcMt*` / `GemvF8wF16`
+    /// 核族（sm86 无 FP8 MMA，核内块反量化后走 f16/bf16 Tensor Core）。
+    Fp8,
 }
 
 /// **embedding 表量化方案**(model.embed_quant;P8 2026-10-22)。
@@ -518,7 +527,7 @@ pub enum EmbedQuant {
 /// 稠密主干计划由 `[model] quant` 派生（唯一真源；不再有 `dense_quant` 配置键）。
 pub fn dense_quant_of(quant: QuantScheme, format: ModelFormat) -> DenseQuant {
     if format == ModelFormat::Qwen4 && matches!(quant, QuantScheme::W4a16 | QuantScheme::W4a8) {
-        DenseQuant::W4a16
+        DenseQuant::Fp8
     } else {
         DenseQuant::F16
     }

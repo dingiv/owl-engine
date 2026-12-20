@@ -562,6 +562,7 @@ mod tests {
             GdnOptions {
                 act_silu: cfg.text.gdn.output_gate_type == "silu",
                 split_proj: true,
+                selective_f16_qkv: false,
             },
             // MTP 的路由专家走**同一条 paged 装载面**（K=E 全驻留；GGUF 块字节
             // 由引擎 bank 直发，模型侧不声明专家键）—— 与主干完全同路。

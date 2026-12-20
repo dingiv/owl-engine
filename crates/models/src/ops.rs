@@ -118,6 +118,7 @@ pub enum SemanticKernel {
     PleGate,
     /// PLE dilated depthwise conv + SiLU(prefill 单序列 chunk;state f32 原地)
     PleConvPrefill,
+    PleConvPrefillSpec,
     /// 同上 decode 单步(B 序列 × 1 token)
     PleConvStep,
 
@@ -161,9 +162,19 @@ pub enum SemanticKernel {
     /// **FP8(e4m3) 块缩放 W8A16**(Qwen4 expert:权重 e4m3 + 128×128
     /// `weight_scale_inv`;sm86 无 fp8 MMA ⇒ 块内反量化后走 f16 Tensor Core)
     GemmF8wA16TcMtF16,
+    GemmF8wLinA16TcMtF16,
     GemmF8wA16TcMtBf16,
+    GemmF8wLinA16TcMtBf16,
+    /// **FP8 小 m 张量核**（tokens 1..=8，BN32/Ksplit4；2026-12-20）
+    GemmF8wA16TcSmallmF16,
     /// **FP8 GEMV**（decode 形态；与 MT GEMM 同算术，带宽形态不同）
     GemvF8wF16,
+    GemvF8wLinF16,
+    /// **FP8 GEMV-multi**（小 m=2..8：4 warp/CTA 各一行，权重读一遍，x 分块共享）
+    GemvF8wF16Multi,
+    /// **F16 GEMV-multi**（小 m=2..8；同形态，补 GDN F16 cuBLAS 低占用）
+    GemvF16Multi,
+    GemmF16SmallmF16,
     /// **MoE grouped expert GEMM**（prefill；grid.y = expert，token 段由 off[] 在设备上取）
     MoeExpertGemmF8wF16,
     /// **MoE expert GEMV**（decode；block.y = dispatch 行，expert 由 off[] 二分）
@@ -520,6 +531,7 @@ pub enum SemanticKernel {
     QsaPrepareCompressF16Out,
     /// Qwen4 QSA paged-KV：下一 chunk 的 carry tail
     QsaCarryUpdate,
+    QsaSpecCarryCandidates,
     /// Qwen4 QSA paged-KV：paged top-k + expand
     QsaIndexerSelectPaged,
     /// 同上，**8k–16k ctx 的 W 维 split 档**（T≤8）
@@ -702,6 +714,7 @@ impl SemanticKernel {
             SemanticKernel::EmbedI8 => "elems.embed_i8",
             SemanticKernel::PleGate => "ple.gate",
             SemanticKernel::PleConvPrefill => "ple.conv_prefill",
+            SemanticKernel::PleConvPrefillSpec => "ple.conv_prefill_spec",
             SemanticKernel::PleConvStep => "ple.conv_step",
             SemanticKernel::CastF16F32 => "elems.cast_f16_f32",
             SemanticKernel::CastF32F16 => "elems.cast_f32_f16",
@@ -724,8 +737,15 @@ impl SemanticKernel {
             SemanticKernel::GemmI8wA16TcMtF16 => "elems.gemm_i8w_a16_tc_mt_f16",
             SemanticKernel::GemmI8wA16TcMtBf16 => "elems.gemm_i8w_a16_tc_mt_bf16",
             SemanticKernel::GemmF8wA16TcMtF16 => "elems.gemm_f8w_a16_tc_mt_f16",
+            SemanticKernel::GemmF8wLinA16TcMtF16 => "elems.gemm_f8w_lin_a16_tc_mt_f16",
+            SemanticKernel::GemmF8wLinA16TcMtBf16 => "elems.gemm_f8w_lin_a16_tc_mt_bf16",
             SemanticKernel::GemmF8wA16TcMtBf16 => "elems.gemm_f8w_a16_tc_mt_bf16",
+            SemanticKernel::GemmF8wA16TcSmallmF16 => "elems.gemm_f8w_a16_tc_smallm_f16",
             SemanticKernel::GemvF8wF16 => "elems.gemv_f8w_f16",
+            SemanticKernel::GemvF8wLinF16 => "elems.gemv_f8w_lin_f16",
+            SemanticKernel::GemvF8wF16Multi => "elems.gemv_f8w_f16_multi",
+            SemanticKernel::GemvF16Multi => "elems.gemv_f16_multi",
+            SemanticKernel::GemmF16SmallmF16 => "elems.gemm_f16_smallm_f16",
             SemanticKernel::MoeExpertGemmF8wF16 => "elems.moe_expert_gemm_f8w_f16",
             SemanticKernel::MoeExpertGemvF8wF16 => "elems.moe_expert_gemv_f8w_f16",
             SemanticKernel::MoeExpertGemmW4a16F16 => "elems.moe_expert_gemm_w4a16_f16",
@@ -921,6 +941,7 @@ impl SemanticKernel {
             SemanticKernel::QsaPrepareCompress => "qsa.prepare_compress",
             SemanticKernel::QsaPrepareCompressF16Out => "qsa.prepare_compress_f16out",
             SemanticKernel::QsaCarryUpdate => "qsa.carry_update",
+            SemanticKernel::QsaSpecCarryCandidates => "qsa.spec_carry_candidates",
             SemanticKernel::QsaIndexerSelectPaged => "qsa.indexer_select_paged",
             SemanticKernel::QsaIndexerSelectPagedSplit => "qsa.indexer_select_paged_split",
             SemanticKernel::QsaIndexerSelectPagedBig => "qsa.indexer_select_paged_big",

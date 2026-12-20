@@ -330,6 +330,7 @@ pub fn resolve(req: OpReq) -> KernelPick {
         // PLE(n-gram embedding 侧通道;host FP8 表 UVA 查表 + gate/conv)
         "ple.gate" => ple::gate(dt, ax(0), ax(1)),          // aux = [T, hc]
         "ple.conv_prefill" => ple::conv_prefill(dt, ax(0)), // aux = [C]
+        "ple.conv_prefill_spec" => ple::conv_prefill_spec(dt, ax(0)),
         "ple.conv_step" => ple::conv_step(dt, ax(0), ax(1)), // aux = [C, B]
         "spec.accept_greedy" => spec::accept_greedy(),
         // NVFP4 块缩放 GEMM(foreign:家族 runtime 直发 FFI;FOREIGN 哨兵)
@@ -530,7 +531,20 @@ pub fn resolve(req: OpReq) -> KernelPick {
         "elems.gemm_f8w_a16_tc_mt_f16" => {
             elems::gemm_f8w_a16_tc_mt_f16(ax(0), ax(1), ax(2))
         }
+        "elems.gemm_f8w_lin_a16_tc_mt_f16" => {
+            elems::gemm_f8w_lin_a16_tc_mt_f16(ax(0), ax(1), ax(2))
+        }
+        "elems.gemm_f8w_lin_a16_tc_mt_bf16" => {
+            elems::gemm_f8w_lin_a16_tc_mt_bf16(ax(0), ax(1), ax(2))
+        }
+        "elems.gemm_f8w_a16_tc_smallm_f16" => {
+            elems::gemm_f8w_a16_tc_smallm_f16(ax(0), ax(1), ax(2))
+        }
         "elems.gemv_f8w_f16" => elems::gemv_f8w_f16(ax(0), ax(1), ax(2)),
+        "elems.gemv_f8w_lin_f16" => elems::gemv_f8w_lin_f16(ax(0), ax(1), ax(2)),
+        "elems.gemv_f8w_f16_multi" => {
+            elems::gemv_f8w_f16_multi(ax(0), ax(1), ax(2))
+        }
         "elems.moe_expert_gemm_f8w_f16" => elems::moe_expert_gemm_f8w_f16(ax(0), ax(1), ax(2), ax(3)),
         "elems.moe_expert_gemm_w4a16_f16" => {
             elems::moe_expert_gemm_w4a16_f16(ax(0), ax(1), ax(2), ax(3), ax(4))
@@ -640,6 +654,8 @@ pub fn resolve(req: OpReq) -> KernelPick {
         "elems.moe_router_rank_f32" => elems::moe_router_rank(req.aux),
         // 小 m F16 matvec（2026-12-14 刀 A1）：aux = [m, n, k]
         "elems.gemv_f16" => elems::gemv_f16(req.aux),
+        "elems.gemv_f16_multi" => elems::gemv_f16_multi(req.aux),
+        "elems.gemm_f16_smallm_f16" => elems::gemm_f16_smallm_f16(req.aux),
         // 4 流 rmsnorm 直写拼接(Qwen4 HC;网格 = (rows, 4)、block/smem 与 rmsnorm 同源)
         // aux = [e, k]；**只接 t == 1**（decode 前奏三合一，2026-12-13 W16）
         "elems.moe_front_f32" => elems::moe_front_f32(ax(0), ax(1)),
@@ -763,6 +779,7 @@ pub fn resolve(req: OpReq) -> KernelPick {
         "qsa.prepare_compress" => qsa::prepare_compress(req.scalars),
         "qsa.prepare_compress_f16out" => qsa::prepare_compress_f16out(req.scalars),
         "qsa.carry_update" => qsa::carry_update(req.scalars),
+        "qsa.spec_carry_candidates" => qsa::spec_carry_candidates(req.scalars),
         "qsa.indexer_select_paged" => qsa::indexer_select_paged(req.scalars),
         "qsa.indexer_select_paged_split" => qsa::indexer_select_paged_split(req.scalars),
         "qsa.indexer_select_paged_big" => qsa::indexer_select_paged_big(req.scalars),
@@ -1050,6 +1067,16 @@ pub mod ple {
     pub fn conv_prefill(dt: DType, c: usize) -> KernelPick {
         assert_f16(dt, "ple.conv_prefill");
         KernelPick::of::<crate::ops::ple::PleConvPrefillF16>(Shape {
+            grid: (c.div_ceil(32) as u32, 1, 1),
+            block: (32, 8, 1),
+            smem: 0,
+        })
+    }
+
+    /// conv prefill spec（投机 verify；写候选 state）:`aux = [C]`
+    pub fn conv_prefill_spec(dt: DType, c: usize) -> KernelPick {
+        assert_f16(dt, "ple.conv_prefill_spec");
+        KernelPick::of::<crate::ops::ple::PleConvPrefillSpecF16>(Shape {
             grid: (c.div_ceil(32) as u32, 1, 1),
             block: (32, 8, 1),
             smem: 0,
@@ -2547,6 +2574,24 @@ pub mod qsa {
         }
     }
 
+    /// 投机 verify carry 候选：grid=(T,S)，block=D。
+    pub fn spec_carry_candidates(scalars: &[i64]) -> KernelPick {
+        let (s, d, t) = (
+            scalars.first().copied().unwrap_or(0).max(0) as u32,
+            scalars.get(1).copied().unwrap_or(0).max(0) as u32,
+            scalars.get(2).copied().unwrap_or(0).max(0) as u32,
+        );
+        assert!(
+            s > 0 && d > 0 && d <= 256 && t > 0,
+            "qsa.spec_carry_candidates: S/D/T 非法"
+        );
+        KernelPick::of::<crate::ops::qsa::QsaSpecCarryCandidatesF16>(Shape {
+            grid: (t, s, 1),
+            block: (d, 1, 1),
+            smem: 0,
+        })
+    }
+
     /// carry 更新：grid=S，block=D。
     pub fn carry_update(scalars: &[i64]) -> KernelPick {
         let (s, d, t) = (
@@ -3945,11 +3990,13 @@ pub mod attn {
     }
 
     /// int8 prefill split-KV:每个 q tile × head × KV 分片一个 CTA。
+    /// Br=64 / 4 warp / smem 43.1KB + 255 regs ⇒ 2 CTA/SM(8 warps);两 CTA
+    /// 相位独立可互相遮 barrier/stall,且 T=320 的波尾从 3 波降为 2 波。
     pub fn int8_prefill_split(tokens: usize, hq: usize, nparts: usize) -> KernelPick {
         KernelPick::of::<crate::ops::attn::Int8PrefillSplit>(Shape {
-            grid: (tokens.div_ceil(128) as u32, hq as u32, nparts as u32),
-            block: (256, 1, 1),
-            smem: (32768 + 8192 + 8192 + 4096 + 1024 + 128 + 8192) as u32,
+            grid: (tokens.div_ceil(64) as u32, hq as u32, nparts as u32),
+            block: (128, 1, 1),
+            smem: (16384 + 8192 + 8192 + 2048 + 1024 + 128 + 8192) as u32,
         })
     }
 
@@ -4842,6 +4889,24 @@ pub mod elems {
         })
     }
 
+    /// **FP8 小 m 多 token**：4 warp/CTA 各管 1 行（grid=rows/4），权重只读一次，
+    /// x 按 K=512 分块进 shared；2<=tokens<=8（m=1 仍用 gemv 单 token 专用形状）。
+    pub fn gemv_f8w_f16_multi(rows: usize, cols: usize, tokens: usize) -> KernelPick {
+        assert!(
+            cols.is_multiple_of(F8W_SCALE_BLOCK),
+            "FP8 GEMV-multi 要求 cols % {F8W_SCALE_BLOCK} == 0（得 {cols}）"
+        );
+        assert!(
+            rows > 0 && (2..=8).contains(&tokens),
+            "FP8 GEMV-multi 要求 rows>0, tokens∈2..=8（得 rows={rows}, tokens={tokens}）"
+        );
+        KernelPick::of::<crate::ops::elems::GemvF8wF16Multi>(Shape {
+            grid: (rows.div_ceil(4) as u32, 1, 1),
+            block: (128, 1, 1),
+            smem: (tokens * 576 * 2) as u32,
+        })
+    }
+
     /// **decode 形态**：一 warp 一行、`rows/8` 个 CTA、x 行落 shared。
     /// 与 MT GEMM 同算术同约束（`cols % 128 == 0`），动态 shared = `cols×2 B`。
     pub fn gemv_f8w_f16(rows: usize, cols: usize, tokens: usize) -> KernelPick {
@@ -4856,6 +4921,22 @@ pub mod elems {
             grid: (rows.div_ceil(rows_per_cta) as u32, tokens as u32, 1),
             block: ((OWL_F8G_WARPS * 32) as u32, 1, 1),
             // pad 2/32（half2 成对读需要 4 B 对齐）
+            smem: ((cols + 2 * (cols / 32) + 2) * 2) as u32,
+        })
+    }
+
+    /// 同 `gemv_f8w_f16`，但 dense block-FP8 线性正规编码（dense Linear m=1 用）。
+    pub fn gemv_f8w_lin_f16(rows: usize, cols: usize, tokens: usize) -> KernelPick {
+        assert!(
+            cols.is_multiple_of(F8W_SCALE_BLOCK),
+            "FP8 GEMV 要求 cols % {F8W_SCALE_BLOCK} == 0（得 {cols}）"
+        );
+        assert!(rows > 0 && tokens >= 1, "FP8 GEMV 要求 rows>0, tokens>=1");
+        let qsplit = gemv_f8w_qsplit(cols);
+        let rows_per_cta = OWL_F8G_WARPS / qsplit;
+        KernelPick::of::<crate::ops::elems::GemvF8wLinF16>(Shape {
+            grid: (rows.div_ceil(rows_per_cta) as u32, tokens as u32, 1),
+            block: ((OWL_F8G_WARPS * 32) as u32, 1, 1),
             smem: ((cols + 2 * (cols / 32) + 2) * 2) as u32,
         })
     }
@@ -5916,12 +5997,55 @@ pub mod elems {
         f8w_mt_pick::<crate::ops::elems::GemmF8wA16TcMtF16>(rows, cols, tokens, "FP8 W8A16 MT(f16)")
     }
 
+    pub fn gemm_f8w_lin_a16_tc_mt_f16(rows: usize, cols: usize, tokens: usize) -> KernelPick {
+        f8w_mt_pick::<crate::ops::elems::GemmF8wLinA16TcMtF16>(
+            rows, cols, tokens, "FP8 linear W8A16 MT(f16)")
+    }
+
+    /// **FP8 小 m 张量核**：tokens 1..=8、cols%256==0；dense block-FP8 线性编码。
+    /// 几何按形状分档：小 rows 用 BN=8（128 线程），中 rows 用 BN=32/K8（1024
+    /// 线程，动态 smem），大 rows 用 BN=32/K4（512 线程）。
+    pub fn gemm_f8w_a16_tc_smallm_f16(rows: usize, cols: usize, tokens: usize) -> KernelPick {
+        assert!(
+            rows > 0 && cols % 256 == 0 && (1..=8).contains(&tokens),
+            "FP8 smallm GEMM 要求 rows>0, cols%256==0, tokens∈1..=8（得 rows={rows}, cols={cols}, tokens={tokens}）"
+        );
+        if rows <= 1024 && cols >= 1024 {
+            KernelPick::of::<crate::ops::elems::GemmF8wA16TcSmallmF16B8>(Shape {
+                grid: (rows.div_ceil(8) as u32, 1, 1),
+                block: (128, 1, 1),
+                smem: 0,
+            })
+        } else if rows <= 2048 && cols >= 1024 && cols.is_multiple_of(512) {
+            KernelPick::of::<crate::ops::elems::GemmF8wA16TcSmallmF16G8>(Shape {
+                grid: (rows.div_ceil(32) as u32, 1, 1),
+                block: (1024, 1, 1),
+                smem: 67584,
+            })
+        } else {
+            KernelPick::of::<crate::ops::elems::GemmF8wA16TcSmallmF16>(Shape {
+                grid: (rows.div_ceil(32) as u32, 1, 1),
+                block: (512, 1, 1),
+                smem: 0,
+            })
+        }
+    }
+
     pub fn gemm_f8w_a16_tc_mt_bf16(rows: usize, cols: usize, tokens: usize) -> KernelPick {
         f8w_mt_pick::<crate::ops::elems::GemmF8wA16TcMtBf16>(
             rows,
             cols,
             tokens,
             "FP8 W8A16 MT(bf16)",
+        )
+    }
+
+    pub fn gemm_f8w_lin_a16_tc_mt_bf16(rows: usize, cols: usize, tokens: usize) -> KernelPick {
+        f8w_mt_pick::<crate::ops::elems::GemmF8wLinA16TcMtBf16>(
+            rows,
+            cols,
+            tokens,
+            "FP8 linear W8A16 MT(bf16)",
         )
     }
 
@@ -6326,6 +6450,38 @@ pub mod elems {
             grid: (tokens as u32, 1, 1),
             block: (256, 1, 1),
             smem: 0,
+        })
+    }
+
+    /// F16 小 m 张量核 GEMM：`aux = [m, n, k]`（n=输出行，k=内维）。
+    /// 约束：1<=m<=8、n>=1、k%256==0。
+    pub fn gemm_f16_smallm_f16(aux: &[usize]) -> KernelPick {
+        let m = aux.first().copied().unwrap_or(0);
+        let n = aux.get(1).copied().unwrap_or(0);
+        let k = aux.get(2).copied().unwrap_or(0);
+        assert!(
+            (1..=8).contains(&m) && n >= 1 && k >= 256 && k.is_multiple_of(256),
+            "gemm_f16_smallm_f16 几何非法：m={m} n={n} k={k}（要求 1<=m<=8、k%256==0）"
+        );
+        KernelPick::of::<crate::ops::elems::GemmF16SmallmF16>(Shape {
+            grid: (n.div_ceil(32) as u32, 1, 1),
+            block: (512, 1, 1),
+            smem: 0,
+        })
+    }
+
+    pub fn gemv_f16_multi(aux: &[usize]) -> KernelPick {
+        let m = aux.first().copied().unwrap_or(0);
+        let n = aux.get(1).copied().unwrap_or(0);
+        let k = aux.get(2).copied().unwrap_or(0);
+        assert!(
+            (2..=8).contains(&m) && n >= 1 && k >= 16 && k.is_multiple_of(16),
+            "gemv_f16_multi 几何非法：m={m} n={n} k={k}（要求 2..=8、k%16==0）"
+        );
+        KernelPick::of::<crate::ops::elems::GemvF16Multi>(Shape {
+            grid: (n.div_ceil(16) as u32, 1, 1),
+            block: (128, 1, 1),
+            smem: (m * 576 * 2) as u32,
         })
     }
 
