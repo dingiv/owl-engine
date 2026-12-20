@@ -26,7 +26,7 @@ impl<D: DeviceClient> Engine<D> {
         protect_sessions: &[u64],
     ) -> Result<CheckpointStats> {
         let mut out = CheckpointStats::default();
-        if quota_bytes == 0 || !self.store.disk_enabled() {
+        if quota_bytes == 0 || !self.store.store_facts()?.disk_enabled {
             return Ok(out);
         }
         // **索引与内容成对**（幂等补写；空转拍内容写盘时索引可能还没落）。
@@ -63,17 +63,13 @@ impl<D: DeviceClient> Engine<D> {
         }
         // ⑤ 设备块：批量只读 D2H → 交给 disk_runtime 逐槽写盘 → 归还缓冲
         if !plan.dev.is_empty() {
-            let owl_store::ReadPlan {
-                chains,
-                pieces,
-                table,
-                ..
-            } = self.store.begin_read_blocks(&plan.dev)?;
+            let read = self.store.begin_read_blocks(&plan.dev)?;
+            let (chains, pieces, table) = (read.chains, read.pieces, read.table);
             if !chains.is_empty() {
                 let t = self
                     .device
                     .swap_all_ranks(
-                        self.store.world().max(1),
+                        self.store.store_facts()?.world.max(1),
                         owl_iface::contract::SwapDir::Out,
                         &pieces,
                         table,
@@ -138,7 +134,7 @@ impl<D: DeviceClient> Engine<D> {
     ) -> Result<()> {
         let policy = self.boot.cfg.knobs.checkpoint_policy;
         // 策略是内部维护：没有配置开关；磁盘层没接线或测试显式关路径才跳过。
-        if policy.step_bytes == 0 || !self.store.disk_enabled() {
+        if policy.step_bytes == 0 || !self.store.store_facts()?.disk_enabled {
             return Ok(());
         }
         if !policy.min_gap.is_zero() && !self.telemetry.hk.kv_checkpoint_due(policy.min_gap) {
@@ -203,8 +199,8 @@ impl<D: DeviceClient> Engine<D> {
         }
         let protect_sessions: std::collections::HashSet<u64> =
             protect_sessions.iter().copied().collect();
-        let kv_block = self.store.kv_disk_block_bytes().unwrap_or(0);
-        let snap_block = self.store.snap_disk_block_bytes().unwrap_or(0);
+        let kv_block = self.store.store_facts()?.kv_disk_block_bytes.unwrap_or(0);
+        let snap_block = self.store.store_facts()?.snap_disk_block_bytes.unwrap_or(0);
 
         // KV 先走：盘上 KV 是跨重启恢复的主内容，但**未入选**的旧会话
         // 只是历史；腾位命中集必须排除 active/已入选/当前链。
@@ -249,11 +245,7 @@ impl<D: DeviceClient> Engine<D> {
                 if freed >= need_bytes {
                     break;
                 }
-                let sid = self
-                    .store
-                    .snap_session(key)
-                    .map(|(session, _)| session)
-                    .unwrap_or(0);
+                let sid = self.store.snapshot_view(key).session;
                 if protect_sessions.contains(&sid) || protect_snaps.contains(&key) {
                     continue;
                 }
@@ -280,19 +272,19 @@ impl<D: DeviceClient> Engine<D> {
     ///
     /// `checkpoint_session_kv` 先写 KV、后写快照；若只按 KV 字节预占，
     /// 快照最后一刻仍会撞盘满，留下“有 KV 无 GDN”的不可复用前缀。
-    fn shutdown_snap_bytes_needed(&self, prefix: &[owl_store::ChainHash]) -> usize {
-        if !self.store.snap_disk_enabled() {
-            return 0;
+    fn shutdown_snap_bytes_needed(&self, prefix: &[owl_store::ChainHash]) -> Result<usize> {
+        if !self.store.store_facts()?.snap_disk_enabled {
+            return Ok(0);
         }
         let n = prefix
             .iter()
             .filter(|h| {
                 let key = owl_store::SnapKey::at_boundary(**h);
-                self.store.snap_durability(key) == Some(owl_store::SnapDurability::Durable)
-                    && self.store.snap_locate(key) != Some(owl_store::Tier::Disk)
+                self.store.snapshot_view(key).durability == Some(owl_store::SnapDurability::Durable)
+                    && self.store.snapshot_view(key).tier != Some(owl_store::Tier::Disk)
             })
             .count();
-        n.saturating_mul(self.store.snap_file_bytes())
+        Ok(n.saturating_mul(self.store.store_facts()?.snap_file_bytes))
     }
 
     /// 关停刷盘的整链身份（仅 `plan_checkpoint_kv` 返回 `None` 时用：
@@ -329,7 +321,7 @@ impl<D: DeviceClient> Engine<D> {
     /// 放不下才整段跳过（它的 GPU/宿主内容随进程退出）。这样盘上是可复用
     /// 的 KV+GDN 对，而不是“旧盘 KV 不动、新会话一块写不进”。
     pub(crate) async fn flush_kv_on_shutdown(&mut self) -> Result<()> {
-        if !self.store.disk_enabled() {
+        if !self.store.store_facts()?.disk_enabled {
             return Ok(());
         }
         let ledger0 = self.store.kv_ledger_brief();
@@ -337,8 +329,8 @@ impl<D: DeviceClient> Engine<D> {
             "kv-move",
             "shutdown-flush begin sessions={} disk_kv={} disk_snap={} | {}",
             self.store.session_count(),
-            self.store.disk_used_bytes(),
-            self.store.snap_disk_used_bytes(),
+            self.store.store_facts()?.disk_used_bytes,
+            self.store.store_facts()?.snap_disk_used_bytes,
             ledger0
         );
         let page = self.device.dev.pool.geom.page.max(1);
@@ -381,43 +373,42 @@ impl<D: DeviceClient> Engine<D> {
             if active_ids.contains(&sid) {
                 continue;
             }
-            let Ok(tokens) = self.store.session_tokens(sid) else {
+            let Ok(view) = self.store.session_view(sid) else {
                 continue;
             };
+            let tokens = view.tokens;
             if tokens.is_empty() {
                 continue;
             }
             // 每个会话用自己的最后一个持久快照，而不是“最新会话”的。
             let limit = if snap_gate {
-                let snaps = self.store.session_msg_snaps(sid).unwrap_or(&[]);
-                let keys = self.store.session_msg_snap_keys(sid).unwrap_or(&[]);
-                snaps
+                view.msg_snaps
                     .iter()
-                    .zip(keys.iter())
+                    .zip(view.msg_snap_keys.iter())
                     .rev()
                     .find_map(|(at, key)| key.map(|_| *at))
-                    .or(self.store.session_tail_at(sid).ok().flatten())
+                    .or(view.tail_at)
                     .unwrap_or(0)
             } else {
                 tokens.len()
             };
             let limit = limit.min(tokens.len());
-            let spans = self.store.session_img_spans(sid).unwrap_or(&[]);
-            let positions = self.store.session_positions(sid).unwrap_or(&[]);
+            let spans = view.img_spans;
+            let positions = view.positions;
             let tags = owl_store::ImgSpan::block_tags_pos(
                 limit,
                 page,
                 spans,
                 &positions[..limit.min(positions.len())],
             );
-            let last_use = self.store.session_last_use(sid).unwrap_or(0);
+            let last_use = view.last_use;
             items.push((sid, tokens[..limit].to_vec(), tags, last_use));
         }
         items.sort_by_key(|it| std::cmp::Reverse(it.3));
         let disk_budget = self
             .store
-            .kv_disk_budget_bytes()
-            .max(self.store.snap_disk_budget_bytes())
+            .store_facts()?.kv_disk_budget_bytes
+            .max(self.store.store_facts()?.snap_disk_budget_bytes)
             .max(1);
         let mut protect_sessions = self.ingress.active_session_ids();
         // **已成功刷盘的整链**：盘层 KV 的 `session_of` 在 adopt/spill 后可能
@@ -431,7 +422,7 @@ impl<D: DeviceClient> Engine<D> {
         for (sid, tokens, tags, _) in items {
             // 设备有 GDN 快照但快照盘层没接线：KV 单独落盘不可复用
             // （`reuse_face` 要求尾边界有状态快照），不制造假持久化。
-            if snap_gate && !self.store.snap_disk_enabled() {
+            if snap_gate && !self.store.store_facts()?.snap_disk_enabled {
                 owl_shared::log_warn!(
                     "store",
                     "优雅关停跳过 session={sid:#x}: 设备有 GDN 快照但快照盘层未接线（KV 不能单独持久化）"
@@ -476,7 +467,7 @@ impl<D: DeviceClient> Engine<D> {
             let mut snap_bytes;
             loop {
                 let end = (plan.already_on_disk + take).min(plan.chain.len());
-                snap_bytes = self.shutdown_snap_bytes_needed(&plan.chain[..end]);
+                snap_bytes = self.shutdown_snap_bytes_needed(&plan.chain[..end])?;
                 kv_bytes = take.saturating_mul(plan.block_bytes);
                 if kv_bytes.saturating_add(snap_bytes) <= disk_budget || take == 0 {
                     break;
@@ -496,7 +487,7 @@ impl<D: DeviceClient> Engine<D> {
             // 复用面从尾边界往回找锚点；只写前半截 KV、没有锚点 = 不可复用。
             // 盘池只够更短前缀时，宁可整段跳过（GPU/宿主随进程退出），
             // 也不留下“有 KV 无 GDN”的假持久化。
-            if self.store.snap_disk_enabled() {
+            if self.store.store_facts()?.snap_disk_enabled {
                 let last_durable = plan
                     .chain
                     .iter()
@@ -504,7 +495,8 @@ impl<D: DeviceClient> Engine<D> {
                     .rev()
                     .find(|(_, h)| {
                         self.store
-                            .snap_durability(owl_store::SnapKey::at_boundary(**h))
+                            .snapshot_view(owl_store::SnapKey::at_boundary(**h))
+                            .durability
                             == Some(owl_store::SnapDurability::Durable)
                     })
                     .map(|(i, _)| i + 1)
@@ -545,8 +537,9 @@ impl<D: DeviceClient> Engine<D> {
             );
             let used = self
                 .store
-                .disk_used_bytes()
-                .saturating_add(self.store.snap_disk_used_bytes());
+                .store_facts()?
+                .disk_used_bytes
+                .saturating_add(self.store.store_facts()?.snap_disk_used_bytes);
             let free = disk_budget.saturating_sub(used);
             if free < need {
                 match self
@@ -612,8 +605,8 @@ impl<D: DeviceClient> Engine<D> {
                             st.blocks(),
                             st.dev_blocks,
                             st.host_blocks,
-                            self.store.disk_used_bytes(),
-                            self.store.snap_disk_used_bytes()
+                            self.store.store_facts()?.disk_used_bytes,
+                            self.store.store_facts()?.snap_disk_used_bytes
                         );
                     }
                 }
@@ -644,8 +637,8 @@ impl<D: DeviceClient> Engine<D> {
             n,
             total_blocks,
             total_bytes,
-            self.store.disk_used_bytes(),
-            self.store.snap_disk_used_bytes(),
+            self.store.store_facts()?.disk_used_bytes,
+            self.store.store_facts()?.snap_disk_used_bytes,
             ledger0,
             self.store.kv_ledger_brief()
         );
@@ -671,16 +664,16 @@ impl<D: DeviceClient> Engine<D> {
     ) -> Result<bool> {
         use owl_store::SnapDurability;
         use owl_store::Tier;
-        if !self.store.snap_disk_enabled() {
+        if !self.store.store_facts()?.snap_disk_enabled {
             return Ok(false);
         }
         let mut any = false;
         for h in prefix.iter().rev() {
             let key = owl_store::SnapKey::at_boundary(*h);
-            if self.store.snap_durability(key) != Some(SnapDurability::Durable) {
+            if self.store.snapshot_view(key).durability != Some(SnapDurability::Durable) {
                 continue;
             }
-            let moved = match self.store.snap_locate(key) {
+            let moved = match self.store.snapshot_view(key).tier {
                 Some(Tier::Disk) => true, // 已在盘(=可当复用点)
                 Some(Tier::Host) => {
                     let bank = &mut self.store;

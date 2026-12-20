@@ -113,8 +113,8 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         let n_blocks = ctx_tokens / page;
         let bt: Vec<u32> = self
             .store
-            .session_block_table(sid)
-            .map(|t| t.to_vec())
+            .session_view(sid)
+            .map(|s| s.block_table.to_vec())
             .unwrap_or_default();
         if bt.len() < n_blocks {
             return Err(ModelError::Msg(format!(
@@ -466,8 +466,8 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         // 用**调和后**的会话表(回灌已把新槽写回;先装配再回灌 = 页表带占位符 ⇒ 非法地址)
         let bt_after: Vec<u32> = self
             .store
-            .session_block_table(sid)
-            .map(|t| t.to_vec())
+            .session_view(sid)
+            .map(|s| s.block_table.to_vec())
             .unwrap_or_default();
         let t_view = std::time::Instant::now();
         let mut view_pages: Vec<u32> = set

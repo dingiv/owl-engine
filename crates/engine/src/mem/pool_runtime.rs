@@ -77,58 +77,53 @@ impl<'a, D: DeviceClient> PoolRuntime<'a, D> {
                 snap_capacity,
             )?,
         };
-        let mut verdict = self.engine.store.plan_need(need, &protect)?;
-        // **快照空间不足 ⇒ store 出会话级回收计划，engine 只执行**：
-        // 选 victim/成对下沉优先/drop 后账全部由 store 决定；每次落账后重 plan。
-        if verdict.deny.is_some() && (need.snap_bytes() > 0 || need.host_snap_slots() > 0) {
-            let mut tried: Vec<u64> = Vec::new();
-            while verdict.deny.is_some() {
-                let Some(plan) =
-                    self.engine
-                        .store
-                        .plan_snap_reclaim_step(&protect, page, &tried)
-                else {
-                    break;
-                };
-                tried.push(plan.session);
-                match self.engine.execute_cold_reclaim_plan(&plan, page).await {
-                    Ok(true) => {
-                        self.engine.sync_pool_account()?;
+        let mut snap_tried: Vec<u64> = Vec::new();
+        let mut cold_done = false;
+        let verdict = loop {
+            match self.engine.store.plan_housekeeping_recovery(
+                need,
+                &protect,
+                page,
+                &snap_tried,
+                cold_done,
+            )? {
+                owl_store::HousekeepingStep::Apply(verdict) => break verdict,
+                owl_store::HousekeepingStep::SnapReclaim(plan) => {
+                    snap_tried.push(plan.session);
+                    match self.engine.execute_cold_reclaim_plan(&plan, page).await {
+                        Ok(true) => {
+                            self.engine.sync_pool_account()?;
+                        }
+                        Ok(false) => {}
+                        Err(e) => owl_shared::log_warn!(
+                            "store",
+                            "快照压力回收会话 {:#x} 失败（继续）：{e}",
+                            plan.session
+                        ),
                     }
-                    Ok(false) => {}
-                    Err(e) => owl_shared::log_warn!(
-                        "store",
-                        "快照压力回收会话 {:#x} 失败（继续）：{e}",
-                        plan.session
-                    ),
                 }
-                verdict = self.engine.store.plan_need(need, &protect)?;
+                owl_store::HousekeepingStep::ColdEvict {
+                    want_free,
+                    protect_session,
+                } => {
+                    let free_before = self.engine.store.store_facts()?.slots_free;
+                    let (n, freed) = self
+                        .engine
+                        .evict_cold_sessions(want_free, protect_session)
+                        .await?;
+                    cold_done = true;
+                    if n > 0 {
+                        owl_shared::log_warn!(
+                            "store",
+                            "钩子:KV 不足 ⇒ 淘汰 {n} 个 idle 会话 / 腾 {freed} 页\
+                             （free {free_before}→{}，目标 {} 槽）",
+                            self.engine.store.store_facts()?.slots_free,
+                            want_free
+                        );
+                    }
+                }
             }
-        }
-        // **KV 设备槽不足 ⇒ 先回收 idle 会话前缀**（2026-12-02 单请求现场）：
-        //
-        // `plan_need` 只能搬 refs==1 的缓存面；idle 会话的历史块 refs>1
-        // （会话账 + 缓存树双持）⇒ 明明有 7305 块在设备上，可搬面只有 6 槽。
-        // 准入路径的冷会话淘汰只在 `plan_admission` 之后跑，而 pump 的
-        // `step_need` / `ensure_start_chain` 会先撞这条 deny；这里补同一只
-        // 手：按 LRU 把**非 active/queued** 的 idle 会话成对下沉/回收，再重 plan。
-        //
-        // 只动 idle 会话：active/queued 的块是在飞工作集，绝不在这里抢；
-        // 当前排队 turn 自己的会话也在 `busy` 里（由 admission 的最后兜底处理）。
-        if verdict.deny.is_some() && need.slots() > 0 {
-            let free_before = self.engine.store.slots_free();
-            let (n, freed) = self.engine.evict_cold_sessions(need.slots(), 0).await;
-            if n > 0 {
-                owl_shared::log_warn!(
-                    "store",
-                    "钩子:KV 不足 ⇒ 淘汰 {n} 个 idle 会话 / 腾 {freed} 页\
-                     （free {free_before}→{}，目标 {} 槽）",
-                    self.engine.store.slots_free(),
-                    need.slots()
-                );
-                verdict = self.engine.store.plan_need(need, &protect)?;
-            }
-        }
+        };
         if verdict.is_noop() {
             return Ok(owl_store::Applied::default());
         }

@@ -230,7 +230,8 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
     /// 0..nb ⇒ 读到别家 KV(§7.6 定谳:多请求"答上一题")。
     pub(crate) fn xqa_pt_of(&self, sid: u64) -> Vec<f32> {
         let empty: &[u32] = &[];
-        let table = self.store.session_block_table(sid).unwrap_or(empty);
+        let view = self.store.session_view(sid).ok();
+        let table = view.as_ref().map(|s| s.block_table).unwrap_or(empty);
         // 槽容量 = 池页数。overcommit 档的会话链会大于池(select_partial),
         // XQA 此时已禁用;仍按槽容量截断,避免 verify 输入装填越界。
         let nb = self.device.pool_nb().max(1);
@@ -258,7 +259,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         nb: usize,
     ) -> Result<Option<VerifyViewTables>> {
         let page = page.max(1);
-        let chain = self.store.session_block_table(sid)?.to_vec();
+        let chain = self.store.session_view(sid)?.block_table.to_vec();
         let need_pages = pos.saturating_add(rows).div_ceil(page);
         if chain.len() < need_pages {
             return Err(ModelError::Msg(format!(
@@ -461,7 +462,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             let t_pre0 = std::time::Instant::now();
             let vg = self.device.dev.graphs.verify_mut(depth)?;
             let ts = std::time::Instant::now();
-            let bt_chain = self.store.session_block_table(sid)?.to_vec();
+            let bt_chain = self.store.session_view(sid)?.block_table.to_vec();
             let ids_f: Vec<f32> = block.iter().map(|&v| v as f32).collect();
             let rope_base = usize::try_from(pos as i64 + vlm_delta).map_err(|_| {
                 ModelError::Msg(format!(
@@ -1419,10 +1420,11 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         let bt_chain = {
             let act = self.ingress.active_turn()?;
             self.store
-                .session_block_table(act.session_id)
+                .session_view(act.session_id)
                 .map_err(|_| ModelError::EngineInvariant {
                     what: format!("verify_forward: 会话 {:#x} 不在账", act.session_id),
                 })?
+                .block_table
                 .to_vec()
         };
         // P1.1 词表切:切档 ⇒ 两 rank 都读半表行(rank0 host 拼接);

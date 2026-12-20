@@ -5,8 +5,9 @@
 //! 这是手工门（`--ignored` 运行）：会真实分配约 4 GiB 宿主缓冲，**不进常规套件**。
 //! 不碰真实显存/磁盘；只验证 store 的级联判决。
 
+use crate::tier::disk::DiskTier;
 use crate::{
-    BlockClass, CachePolicy, ChainHash, DiskTier, HostBlock, KvBlockConfig, KvBlockStore, Need,
+    BlockClass, CachePolicy, ChainHash, HostBlock, KvBlockConfig, KvBlockStore, Need,
     NeedWhy, Room, Sink, StateStore,
 };
 

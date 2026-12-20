@@ -32,6 +32,11 @@ pub struct DiskResident<K> {
     pub stamp: u64,
 }
 
+/// 构造一条盘上驻留描述（公开入口；engine 只报 key + mtime 戳）。
+pub fn disk_resident<K>(key: K, stamp: u64) -> DiskResident<K> {
+    DiskResident { key, stamp }
+}
+
 /// boot 缩容所需的盘层几何与预算（由 store 的盘层给出）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BootDiskGeometry {

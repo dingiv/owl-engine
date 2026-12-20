@@ -26,6 +26,29 @@ use crate::utils::id::SnapKey;
 use crate::policy::{EvictCandidate, ResourceDomain};
 use crate::tier::{Owner, Tier};
 
+/// **快照只读视图**（一次取齐 tier/durability/holder/层在场，减少 engine 逐项查询）。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SnapshotView {
+    /// 当前层账（None = 不在账）。
+    pub tier: Option<Tier>,
+    /// 耐久档（None = 不在账）。
+    pub durability: Option<SnapDurability>,
+    /// holder 数（不在账 = 0）。
+    pub holder_count: usize,
+    /// 是否有任意 turn holder。
+    pub has_any_turn_holder: bool,
+    /// 宿主层是否有内容。
+    pub host_present: bool,
+    /// 盘层是否有文件。
+    pub disk_present: bool,
+    /// 归属会话（0 = 无）。
+    pub session: u64,
+    /// 边界深度（块号；0 = 未知）。
+    pub depth: usize,
+    /// 快照字节（不在账 = 0）。
+    pub bytes: usize,
+}
+
 /// 快照的**生命周期 holder**（2026-12-02 A0）。
 ///
 /// `SnapKey` 是内容身份，可跨会话/跨 turn 共享；因此“谁还需要这份内容”

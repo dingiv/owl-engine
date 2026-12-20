@@ -33,7 +33,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         // ── ① 页表:每行 = 会话真链(整表重写;T×nb×4B 极小)──
         let mut tables: Vec<Vec<u32>> = Vec::with_capacity(t_rows);
         for r in &rows {
-            tables.push(self.store.session_block_table(r.session_id)?.to_vec());
+            tables.push(self.store.session_view(r.session_id)?.block_table.to_vec());
         }
         {
             let face = self.device.dev.graphs.session.face_mut();

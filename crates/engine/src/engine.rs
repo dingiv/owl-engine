@@ -522,102 +522,6 @@ impl EngineKnobs {
         owl_store::TurnFloor::Pages(0)
     }
 
-    /// **MiB 事实 → 页数地板**(唯一换算;页宽已知时用)。
-    ///
-    /// 向上取整到整页(少一页 = “承诺了又给不够”);`0 MiB` ⇒ `0 页`
-    /// (= 允许全量下沉)。
-    pub fn dense_floor_with_mib(mib: u64, page_bytes: usize) -> owl_store::TurnFloor {
-        let page_bytes = page_bytes.max(1);
-        let bytes = (mib as usize).saturating_mul(1 << 20);
-        owl_store::TurnFloor::Pages(bytes.div_ceil(page_bytes))
-    }
-
-    /// **索引采集节奏（chunk 数）**：索引 D2H 批不能跟 `recall_every` 一样大 ——
-    /// 暂存块在调和时受保护，r16 会把 256 块钉在池里（90K 实测池耗尽）。
-    /// 上限 4 个 chunk（27B：64 页 = 2 MiB 索引输出），既散开同步点，
-    /// 又保证 `workspace + 64 页` 装得进 2676 页池。
-    pub(crate) fn index_cadence(&self) -> usize {
-        const INDEX_BATCH_CHUNKS_MAX: usize = 4;
-        self.recall_every.clamp(1, INDEX_BATCH_CHUNKS_MAX)
-    }
-
-    /// **每 turn 工作集的派生(唯一产地)** —— 对外一个 token 数,内部三件:
-    /// 工作集页数 / 召回预算(块)/ 准入地板(**页数**,A7 起)。
-    ///
-    /// 为什么必须单点(2026-10-19):这三件在旧实现里**各算一次**
-    /// (池下限算式算一遍页数、准入地板又算一遍、召回预算再写死一个块数)
-    /// —— 迟早对不上;更糟的是**对外口径**只能靠人脑在"块/字节/token"之间换算。
-    /// 现在配置只给 `workspace_per_req`(token),三件都从它派生,
-    /// 且 boot 打 `[turn-ws]` 自证行(含池下限算式)。
-    ///
-    /// 语义:工作集 = **常驻块数**(含保底)= `sink + recent + 按分 top-k`。
-    /// `top_k = 0`("只留保底")合法;`工作集 < 保底` = 配置不自洽 ⇒ **响亮拒**。
-    /// ⚠️ `select_blocks` 是**总选中数**(`owl_store::select` 的预算就是总数,保底从
-    /// 里面优先占),所以它 = `ws_pages`,**不是** `ws_pages − keep`(2026-10-19 踩过)。
-    pub(crate) fn derive_turn_ws(
-        workspace_tokens: usize,
-        page_tokens: usize,
-        page_bytes: usize,
-        knobs: &mut EngineKnobs,
-    ) -> Result<(usize, usize)> {
-        let page = page_tokens.max(1);
-        let ws_pages = workspace_tokens.div_ceil(page).max(1);
-        if knobs.verify_view_tokens > workspace_tokens {
-            return Err(owl_iface::contract::ModelError::Msg(format!(
-                "boot: verify_view_tokens={} > workspace_per_req={} —— verify 只能裁剪、不能放大 decode 视图",
-                knobs.verify_view_tokens, workspace_tokens
-            )));
-        }
-        // **token 口径的保底**(参照实现 `resolve_kvmem_keep_allocation`):boot 期
-        // 按页宽换成块数 —— 之后全仓只认块口径(单源)。`<= 0` 的 token 数 = 用块数。
-        if knobs.select_sink_tokens > 0 {
-            knobs.select_sink = knobs.select_sink_tokens.div_ceil(page);
-        }
-        if knobs.select_recent_tokens > 0 {
-            knobs.select_recent = knobs.select_recent_tokens.div_ceil(page);
-        }
-        // 保底 = sink + recent + **分层抽样**(三者同级先占预算;分层为 0 时逐位回退)
-        let keep = knobs.select_sink + knobs.select_recent + knobs.select_stratified;
-        if ws_pages < keep {
-            return Err(owl_iface::contract::ModelError::Msg(format!(
-                "boot: 每 turn 工作集不自洽 —— workspace_per_req={} tok = {} 页 < 保底                  (sink {} + recent {} + 分层 {} = {} 页);要么调大工作集,要么调小保底",
-                workspace_tokens,
-                ws_pages,
-                knobs.select_sink,
-                knobs.select_recent,
-                knobs.select_stratified,
-                keep
-            )));
-        }
-        // `select_blocks` = **总选中数(含保底)** —— 工作集页数就是它;保底是
-        // 其中被优先占用的那部分(top-k = ws_pages − keep)。
-        knobs.select_blocks = ws_pages;
-        let ws_bytes = ws_pages * page_bytes.max(1);
-        // 地板**只在虚拟化档**落:非虚拟化档的唯一诚实地板是 `Strict`
-        // (boot 会拦非 Strict),别在这里越权改。
-        //
-        // A7(2026-10-19):地板是**页口径** —— 显式 MiB 按池页宽向上取整成页数;
-        // 未给数则“地板 = 工作集页数”(与池下限/召回预算**同一套页数**,
-        // 不再各处各算一遍字节)。
-        if knobs.kvmem_virtualization {
-            knobs.dense_floor = match knobs.dense_floor_mib {
-                Some(mib) => Self::dense_floor_with_mib(mib, page_bytes),
-                None => owl_store::TurnFloor::Pages(ws_pages),
-            };
-        }
-        // **地板 ≤ 工作集 = 启动期约束**（2026-12-01 用户裁决）：
-        // 容忍档地板超过工作集，视图永远保不住 ⇒ 配置自相矛盾。
-        // 必须在 boot 响亮拒，不能拖到每个请求边界再 429。
-        if let owl_store::TurnFloor::Pages(n) = knobs.dense_floor {
-            if n > ws_pages {
-                return Err(owl_iface::contract::ModelError::Msg(format!(
-                    "boot: dense_floor={n} 页 > 工作集 {ws_pages} 页 ——                      地板/工作集配置自相矛盾；调大 [kvmem].workspace_per_req                      或调小 [kvmem].dense_floor_mib"
-                )));
-            }
-        }
-        Ok((ws_pages, ws_bytes))
-    }
-
     /// 准入满员姿态的等待上限(毫秒;`Reject` ⇒ 0 = 不等)。
     /// **一次运行的条件摘要**(单行;boot 与探针都打)。
     ///
@@ -1081,10 +985,7 @@ fn build_memory_plan(
 /// 纪律:能测的必须测;无设备账档(CPU mock)由**固定池档**放宽规则接管
 /// (`kv_face_bytes > 0` ⇒ 准入走池墙,卡级三项可为 0 —— 但由
 /// `VramBudget::card_measured()` 标出,不装成"测过了")。
-fn assemble_budget(
-    cfg: &EngineConfig,
-    plan: &owl_store::MemoryPlan,
-) -> Result<owl_store::BudgetInputs> {
+fn assemble_budget(cfg: &EngineConfig, plan: &owl_store::MemoryPlan) -> Result<()> {
     // 非 Strict 地板需要虚拟化两扇门 —— 已前移到 `boot_knobs_check`（F-07）
     check_dense_floor_gate(cfg)?;
     let inputs = plan.to_budget_inputs()?;
@@ -1121,7 +1022,7 @@ fn assemble_budget(
         mb(inputs.host_bytes),
         inputs.weights_bytes > 0 && inputs.runtime_floor_bytes > 0,
     );
-    Ok(inputs)
+    Ok(())
 }
 
 /// boot 序号(metrics 打点命名空间;进程内自增,b1/b2…)
@@ -1575,7 +1476,7 @@ pub(crate) async fn into_running<D: DeviceClient>(
         "[moe-audit] 编译=yes · 运行期开关 probes.moe_audit={}",
         cfg.knobs.probes.moe_audit
     );
-    let budget_inputs = assemble_budget(&cfg, &memory_plan)?;
+    assemble_budget(&cfg, &memory_plan)?;
     let host_bytes = cfg.knobs.ram_pool_size << 20;
     // **S2:状态快照域三层化**(§25.2)—— 注册快照池布局(快照 = 「槽 × 片」),
     // 并把 store 的状态快照域宿主层挂上(KV 块账房宿主分片之外的部分)。
@@ -1637,12 +1538,23 @@ pub(crate) async fn into_running<D: DeviceClient>(
                 stages,
                 stage_block_bytes,
             },
-            budget_inputs,
+            memory_plan.to_budget_inputs()?,
             cfg.knobs.gdn_slots.max(1),
             cfg.knobs.admission_on_full,
             dev.pool.pool_layout(0),
             spec_side.pool.mtp_pool_layout(0),
             ledger,
+        )?;
+        // **准入几何**（配置事实交给 store；floor/ctx/reserved/alloc 由 store 推导）。
+        b.configure_admission_geometry(
+            cfg.knobs.max_batch.max(1),
+            cfg.knobs.workspace_per_req.max(1),
+            cfg.prefill_chunk.max(1),
+            cfg.knobs.kvmem_virtualization,
+            cfg.knobs.dense_floor,
+            cfg.knobs.select_partial,
+            cfg.knobs.select_sink,
+            cfg.knobs.select_recent,
         )?;
         // **MoE 专家账**（2026-12-11）：bank 是 loader 建的（只有它有源与槽），
         // 但"多少在显存 / 多少在 host / 下一步换谁"属于账房 —— 和 KV 池、快照池
@@ -1701,14 +1613,14 @@ pub(crate) async fn into_running<D: DeviceClient>(
         // `SnapPlanCfg::default()`（tail_keep=12 / device_slots=0），profile 的
         // `snap_tail_keep=2` 全被静默忽略：尾部常驻 12 个密集锚点，每个新图轮
         // 反复拍/沉 8+ 张 Durable 快照，TTFT 2~3s（红线 1.5s）。
-        b.set_snap_plan_cfg(owl_store::SnapPlanCfg {
-            density_pages: cfg.knobs.snap_density_pages,
-            device_slots: cfg.knobs.snap_device_slots,
-            tail_keep: cfg.knobs.snap_tail_keep,
-            session_cap: cfg.knobs.snap_session_cap,
-            session_device_cap: cfg.knobs.snap_session_device_cap,
-            pin_fork: cfg.knobs.snap_pin_fork,
-        });
+        b.configure_snap_plan(
+            cfg.knobs.snap_density_pages,
+            cfg.knobs.snap_device_slots,
+            cfg.knobs.snap_tail_keep,
+            cfg.knobs.snap_session_cap,
+            cfg.knobs.snap_session_device_cap,
+            cfg.knobs.snap_pin_fork,
+        );
         owl_shared::log_info!(
             "store",
             "快照规划: density_pages={} device_slots={} tail_keep={} session_cap={} pin_fork={}",
@@ -1794,7 +1706,7 @@ pub(crate) async fn into_running<D: DeviceClient>(
             // `snap_bytes × world`,TP2 就是两倍。总池装不下一条 = 快照永远
             // 落不了盘(仍可落宿主/设备)，必须响亮告知。
             if dev.pool.geom.paged && dev.pool.snap_capacity() > 0 {
-                let per_file = dev.pool.snap_bytes().saturating_mul(b.world());
+                let per_file = dev.pool.snap_bytes().saturating_mul(b.store_facts()?.world);
                 let cap = dev.pool.snap_capacity();
                 let fit = per_file.max(1);
                 let n_fit = disk_total / fit;
@@ -1806,7 +1718,7 @@ pub(crate) async fn into_running<D: DeviceClient>(
                         cfg.knobs.disk_pool_size,
                         per_file,
                         dev.pool.snap_bytes(),
-                        b.world(),
+                        b.store_facts()?.world,
                         need_mb.max(1)
                     );
                 } else if n_fit < cap {
@@ -1818,7 +1730,7 @@ pub(crate) async fn into_running<D: DeviceClient>(
                         cap,
                         per_file >> 20,
                         dev.pool.snap_bytes(),
-                        b.world(),
+                        b.store_facts()?.world,
                         need_mb.max(1)
                     );
                 } else {
@@ -1830,7 +1742,7 @@ pub(crate) async fn into_running<D: DeviceClient>(
                         cap,
                         per_file >> 20,
                         dev.pool.snap_bytes(),
-                        b.world()
+                        b.store_facts()?.world
                     );
                 }
             }
@@ -1852,9 +1764,8 @@ pub(crate) async fn into_running<D: DeviceClient>(
             // ③`adopt_disk_chains` 逐链重算块身份 + 按"内容文件在场"截断到连续前缀
             // ④重建条目为**非设备层**(`slot = None`)⑤盘上没被任何重建链引用的
             // 内容 = 孤儿(占配额且永远用不上)⇒ 清掉(索引文件保留:只增不删)。
-            let mut snap_entries =
-                crate::mem::scan_dir_sync::<owl_store::SnapKey>(&attach.snap_root);
-            let mut kv_entries = crate::mem::scan_dir_sync::<owl_store::ChainHash>(&attach.kv_root);
+            let mut snap_entries = crate::mem::scan_snap_dir_sync(&attach.snap_root);
+            let mut kv_entries = crate::mem::scan_kv_dir_sync(&attach.kv_root);
             // **盘配置缩小：先按淘汰序裁到当前预算，再 adopt**（2026-12-03）。
             //
             // 旧行为是“全量 adopt、超预算只告警”，缩盘后 used 会一直大于
@@ -1865,7 +1776,7 @@ pub(crate) async fn into_running<D: DeviceClient>(
             // **禁止整链删除**：树形前缀的根/分叉节点仍被新链引用，删掉会把
             // 新链一起截断。KV 删到分叉点仍不够时，启动响亮失败，
             // 不静默留一个永远写不进的盘池。
-            let idx_files = crate::mem::scan_index_sync::<owl_store::ChainHash>(&attach.kv_root);
+            let idx_files = crate::mem::scan_index_sync(&attach.kv_root);
             // mtime 只作为 store 冷热排序的输入（越小越老）；engine 不解读。
             let stamp = |p: &std::path::Path| -> u64 {
                 std::fs::metadata(p)
@@ -1881,7 +1792,7 @@ pub(crate) async fn into_running<D: DeviceClient>(
                 let decoded = std::fs::read(p)
                     .map_err(|e| format!("{e}"))
                     .and_then(|bytes| {
-                        owl_store::ChainIndex::decode(&bytes).map_err(|e| format!("{e}"))
+                        owl_store::decode_chain_index(&bytes).map_err(|e| format!("{e}"))
                     });
                 match decoded {
                     Ok(i) => {
@@ -1893,19 +1804,13 @@ pub(crate) async fn into_running<D: DeviceClient>(
                     }
                 }
             }
-            let kv_residents: Vec<owl_store::DiskResident<owl_store::ChainHash>> = kv_entries
+            let kv_residents: Vec<_> = kv_entries
                 .iter()
-                .map(|(k, p, _)| owl_store::DiskResident {
-                    key: *k,
-                    stamp: stamp(p),
-                })
+                .map(|(k, p, _)| owl_store::disk_resident(*k, stamp(p)))
                 .collect();
-            let snap_residents: Vec<owl_store::DiskResident<owl_store::SnapKey>> = snap_entries
+            let snap_residents: Vec<_> = snap_entries
                 .iter()
-                .map(|(k, p, _)| owl_store::DiskResident {
-                    key: *k,
-                    stamp: stamp(p),
-                })
+                .map(|(k, p, _)| owl_store::disk_resident(*k, stamp(p)))
                 .collect();
 
             // **策略全在 store**：孤儿 → 叶链尾部分删（遇到分叉停手）
@@ -1979,8 +1884,8 @@ pub(crate) async fn into_running<D: DeviceClient>(
             owl_shared::log_debug!(
                 "kv-move",
                 "boot-adopt disk_kv={} disk_snap={} tree={} kv_adopted={}/{} snap_adopted={}/{} skipped={}+{}",
-                b.disk_used_bytes(),
-                b.snap_disk_used_bytes(),
+                b.store_facts()?.disk_used_bytes,
+                b.store_facts()?.snap_disk_used_bytes,
                 b.tree_len(),
                 ra.adopted,
                 n_kv,
@@ -2037,7 +1942,7 @@ pub(crate) async fn into_running<D: DeviceClient>(
                 rep.skipped.len(),
                 rep.truncated.len(),
                 b.tree_len(),
-                b.disk_used_bytes()
+                b.store_facts()?.disk_used_bytes
             );
             // **树容量对账**(2026-11-01 P1 收尾):adopt 之后树里到底留了几条、上限多少。
             // 少了 = `cache_cap` 把链根裁掉(树只能从根连续匹配 ⇒ 复用面归零),
@@ -2047,7 +1952,7 @@ pub(crate) async fn into_running<D: DeviceClient>(
                 "树对账:adopt 后 entries={} cap={}(设备池 {} 槽 × 份额 + 宿主槽)",
                 b.tree_len(),
                 b.tree_cap(),
-                b.slots_total(),
+                b.store_facts()?.slots_total,
             );
             owl_shared::log_info!(
                 "store",
@@ -2081,10 +1986,10 @@ pub(crate) async fn into_running<D: DeviceClient>(
                  快照 物理 {:.0} MiB / 账上 {:.0} MiB / 共享总池 {} MiB \
                  (超配额不在此删;下次写盘腾位时按 LRU + 未入账先清)",
                 kv_p as f64 / 1048576.0,
-                b.disk_used_bytes() as f64 / 1048576.0,
+                b.store_facts()?.disk_used_bytes as f64 / 1048576.0,
                 (cfg.knobs.disk_pool_size << 20) >> 20,
                 snap_p as f64 / 1048576.0,
-                b.snap_disk_used_bytes() as f64 / 1048576.0,
+                b.store_facts()?.snap_disk_used_bytes as f64 / 1048576.0,
                 cfg.knobs.disk_pool_size,
             );
         }
@@ -2553,180 +2458,6 @@ fn boot_knobs_check(cfg: &EngineConfig, _tp: Option<&owl_models::module::TpCtx>)
             cfg.knobs.draft.depth,
             owl_models::kernel::CONCAT_ROWS_SLOTS
         )));
-    }
-    Ok(())
-}
-
-/// **每 turn 工作集派生 + 池下限校验 + 自证行**(S6a)。
-///
-/// 语义:配置只写 `workspace_per_req`(token),这里派生成三件(页/字节/召回 top-k),
-/// 再按"并发 × (工作集 + chunk) ≤ 池页数"校验(仅虚拟化档)。
-fn boot_pool_floor(
-    cfg: &mut EngineConfig,
-    pool: &StatePool,
-    s: usize,
-    plan_pool_tokens: usize,
-) -> Result<()> {
-    let cfg: &mut EngineConfig = cfg;
-    let page_bytes = pool.block_bytes().max(1);
-    let (ws_pages, ws_bytes) = EngineKnobs::derive_turn_ws(
-        cfg.knobs.workspace_per_req,
-        pool.geom.page,
-        page_bytes,
-        &mut cfg.knobs,
-    )?;
-    // chunk 增量页 / 每 turn 页 / 并发下限(与下面的池校验**同一批数**)
-    let keep_pages = cfg.knobs.select_sink + cfg.knobs.select_recent;
-    let chunk_pages = cfg.prefill_chunk.div_ceil(pool.geom.page.max(1)).max(1);
-    // **驻留尾预算 = max(视图尾, 索引暂存尾)**：
-    // - 生产档（`coverage_probe=false`）视图只在**末边界**装配 ⇒ 视图尾 1 chunk；
-    // - 索引暂存不能跟着 `recall_every` 长大（r16 会把 256 块钉在池里）⇒
-    //   `index_cadence` 上限 4 chunk；这些块在调和 keep 里受保护。
-    let view_tail_pages = if cfg.knobs.coverage_probe {
-        chunk_pages * cfg.knobs.recall_every.max(1)
-    } else {
-        chunk_pages
-    };
-    let index_tail_pages = chunk_pages * cfg.knobs.index_cadence();
-    let resident_tail_pages = view_tail_pages.max(index_tail_pages);
-    let per_turn = ws_pages.max(1) + resident_tail_pages;
-    let n_active = cfg.knobs.gdn_slots.max(1);
-    let need = per_turn * n_active;
-    let vm_on = cfg.knobs.kvmem_virtualization;
-    // **boot 自证行**(装配期无条件打):工作集口径与三件派生一次打全 ——
-    // 配置里只写 token,这一行告诉你它变成了几页/几字节/多少找回预算。
-    // 打印用 `eprintln!`(取证行惯例):`log_*` 宏在无 `log` feature 的
-    // 测试/探针构建里被**编译剔除**(`if false`)—— 自证行必须在探针里可见。
-    //
-    // 地板一列打**装配后的真值**(A7):非虚拟化档 = `Strict`,虚拟化档 =
-    // 工作集页数或显式 MiB 换来的页数 —— 不再拿 `ws_bytes` 冒充地板。
-    let floor_desc = match cfg.knobs.dense_floor {
-        owl_store::TurnFloor::Strict => "Strict(全 ctx 页)".to_string(),
-        owl_store::TurnFloor::Pages(n) => {
-            format!("{n} 页 = {} KiB/turn", (n * page_bytes) >> 10)
-        }
-    };
-    owl_shared::log_info!(
-        "turn-ws",
-        "每 turn 工作集 = {} tok = {} 页 = {} KiB(页 {} tok / {} KiB)⇒ \
-         常驻 {} 块 = 保底 sink {} + recent {} + 分层 {} + 召回 top-k {};准入地板 = {};\
-         池下限 = {} 并发 × (工作集 {} + 驻留尾 {} 页[视图 {} / 索引 {}] = {} 页) = {} 页(池 {} 页){}\
-         (改工作集只动 `[kvmem].workspace_per_req`;`select_blocks` 是派生量)",
-        cfg.knobs.workspace_per_req,
-        ws_pages,
-        ws_bytes >> 10,
-        pool.geom.page,
-        page_bytes >> 10,
-        ws_pages,
-        cfg.knobs.select_sink,
-        cfg.knobs.select_recent,
-        cfg.knobs.select_stratified.min(ws_pages - keep_pages),
-        ws_pages - keep_pages - cfg.knobs.select_stratified.min(ws_pages - keep_pages),
-        floor_desc,
-        n_active,
-        ws_pages,
-        resident_tail_pages,
-        view_tail_pages,
-        index_tail_pages,
-        per_turn,
-        need,
-        pool.geom.nb,
-        if !vm_on {
-            "(非虚拟化档:不做池下限校验)"
-        } else if pool.geom.nb >= need {
-            " ✓"
-        } else {
-            " ✗"
-        }
-    );
-    owl_shared::log_info!(
-        "turn-ws",
-        "verify 视图上限 = {} tok(0 = 跟随 workspace;只裁 verify,decode 不动)",
-        if cfg.knobs.verify_view_tokens == 0 {
-            cfg.knobs.workspace_per_req
-        } else {
-            cfg.knobs.verify_view_tokens
-        }
-    );
-    if cfg.knobs.verify_view_tokens > 0 {
-        owl_shared::log_warn!(
-            "turn-ws",
-            "verify_view_tokens={} 是实验档:只裁 verify 视图,实测会改变草稿接受/输出;\
-             生产保持 0(16k+8k 实测 AL 1.90 但输出退化)",
-            cfg.knobs.verify_view_tokens
-        );
-    }
-    if cfg.knobs.kvmem_virtualization {
-        if pool.geom.nb < need {
-            return Err(owl_iface::contract::ModelError::Msg(format!(
-                "boot: 设备池 {} 页装不下 {n_active} 并发 × {per_turn} 页 = {need} 页\
-                 (每 turn = workspace_per_req {} tok = {} 页 + chunk {chunk_pages} 页;\
-                  其中工作集由 sink {} + recent {} + top-k {} 组成);\
-                 pool_tokens={} page={} —— 调大池 / 减工作集 / 降 gdn_slots\
-                 (响亮拒:跑起来必 Exhausted)",
-                pool.geom.nb,
-                cfg.knobs.workspace_per_req,
-                ws_pages,
-                cfg.knobs.select_sink,
-                cfg.knobs.select_recent,
-                cfg.knobs.select_blocks,
-                plan_pool_tokens,
-                pool.geom.page
-            )));
-        }
-        // **准入地板缺省 = 本 turn 工作集页数**(不是 0 页!)
-        //
-        // 地板语义 = "本 turn 至少多少 KV **页**直接驻留设备"。并发档下若给 0,
-        // N 个 turn 会各自被无条件准入、然后互抢池 ⇒ 抖动;给工作集页数
-        // = "每个进来的 turn 都先留出它自己那套",与上面的池下限算式**同源**
-        // (同一套页数)。显式给了 `[kvmem].dense_floor_mib` 则尊重显式值。
-        // (两件都**已由 `derive_turn_ws` 按池页宽填好** —— 这里不再二次算式。)
-        let _ = ws_bytes;
-        owl_shared::log_warn!(
-            "boot",
-            "KVMem 虚拟化档:**池 = {} tok / {} 页** vs 上下文 {} tok / {} 页 ⇒ 超卖 {:.2}×;\
-             并发上限 {} × 每 turn {} 页(工作集 {} tok=sink{}+recent{}+top-k{} + chunk {}) = {need} 页;\
-             每页 {} KiB;准入地板 = {} / turn;宿主 {} MiB",
-            pool.geom.nb * pool.geom.page,
-            pool.geom.nb,
-            s,
-            s.div_ceil(pool.geom.page.max(1)),
-            s as f64 / (pool.geom.nb * pool.geom.page).max(1) as f64,
-            n_active,
-            per_turn,
-            cfg.knobs.workspace_per_req,
-            cfg.knobs.select_sink,
-            cfg.knobs.select_recent,
-            cfg.knobs.select_blocks,
-            chunk_pages,
-            page_bytes / 1024,
-            floor_desc,
-            cfg.knobs.ram_pool_size,
-        );
-        // ℹ️ **超池上下文 = 稀疏读；机制已修，只剩覆盖率**(2026-10-28 定谳)。
-        //
-        // 旧结论（"可用上下文 = 池容量、64k 起 out=1"）的根因是 **FI 的
-        // `ctx_total` 口径错配**（喂核 `ctx_base+t` 绝对口径 vs 建表
-        // `view_tokens+t`）⇒ 越 `indptr` 读越界页号。已修 + 硬断守卫
-        // （`sched/prefill/chunk.rs`；台账 `26-10-28-KVMem-位置定谳与三修.md` §6）。
-        //
-        // 修后实测：108k prompt 在单卡 3090（池 47.7k）上正确答题；160k 需要
-        // `workspace_per_req ≥ 8192`（可见性门 7 小节：ws4096 3/7 → ws8192 5/7
-        // → ws16384 6/7）。⇒ **本条不再是"限流"提示，而是"调工作集"提示**。
-        let usable = pool.geom.nb * pool.geom.page;
-        if cfg.knobs.select_partial && s > usable {
-            owl_shared::log_info!(
-                "boot",
-                "ℹ️ KVMem 超卖档：池 {} tok × 超卖 {:.2}×（max_context_length={}）—— 超池后走**稀疏读**\
-                 （2026-10-28 修 `ctx_total` 口径错配后**不再退化成 out=1**）。\
-                 长上下文的杠杆 = `[kvmem].workspace_per_req`：可见内容 ≈ 它的大小\
-                 （72k 文档实测 ws=4096 43% / 8192 71% / 12288+ 86% 小节召回）。\
-                 全文通读类任务仍建议非超卖 TP2 档。",
-                usable,
-                s as f64 / usable as f64,
-                s
-            );
-        }
     }
     Ok(())
 }
@@ -3233,9 +2964,6 @@ fn boot_pool_plan(
             .knobs
             .vram_activation_reserve
             .saturating_add(planned_graph_mb),
-        // prefill 瞬态 = 代码派生;旧档显式值仅作兼容覆盖。
-        // prefill 瞬态 = 代码派生(不配置):chunk × 11/32 + 192。
-        prefill_transient_mb: crate::mem::prefill_transient_mb(cfg.prefill_chunk),
         // B-2:选择层视图面(**生产档也要** —— 视图是 decode 的消费方;
         // 与诊断面 `coverage_probe` 解耦)
         select_view: cfg.knobs.coverage_probe || cfg.knobs.select_decode,
@@ -3888,7 +3616,30 @@ pub(crate) async fn boot_rank<D: DeviceClient + 'static>(
     // **每 turn 工作集派生**(唯一产地;对外一个 token 数 ⇒ 内部三件)。
     // 位置 = 装配期(页几何已知)、**与虚拟化档无关** —— 诊断档(只跑选择器
     // 读数)也要同一口径,否则配置写了 token 却被静默忽略。
-    boot_pool_floor(cfg, &pool, s, plan.pool_tokens)?;
+    let ws = owl_store::plan_boot_workspace(owl_store::BootWorkspaceFacts {
+        workspace_tokens: cfg.knobs.workspace_per_req,
+        verify_view_tokens: cfg.knobs.verify_view_tokens,
+        select_sink: cfg.knobs.select_sink,
+        select_recent: cfg.knobs.select_recent,
+        select_sink_tokens: cfg.knobs.select_sink_tokens,
+        select_recent_tokens: cfg.knobs.select_recent_tokens,
+        select_stratified: cfg.knobs.select_stratified,
+        coverage_probe: cfg.knobs.coverage_probe,
+        recall_every: cfg.knobs.recall_every,
+        dense_floor_mib: cfg.knobs.dense_floor_mib,
+        virtualization: cfg.knobs.kvmem_virtualization,
+        gdn_slots: cfg.knobs.gdn_slots,
+        pool_pages: pool.geom.nb,
+        pool_page_tokens: pool.geom.page,
+        page_bytes: pool.block_bytes(),
+        prefill_chunk: cfg.prefill_chunk,
+        pool_tokens: plan.pool_tokens,
+        ram_pool_mib: cfg.knobs.ram_pool_size,
+    })?;
+    cfg.knobs.select_sink = ws.select_sink;
+    cfg.knobs.select_recent = ws.select_recent;
+    cfg.knobs.select_blocks = ws.select_blocks;
+    cfg.knobs.dense_floor = ws.dense_floor;
     {
         // **池的落账行**(2026-10-21):算式上限(`[ctx-max] cap`)与真实可服务
         // 上限之间还差一块**未入账固定开销**(CUDA ctx + FI ws + 图 slab + 碎片,

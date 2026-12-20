@@ -6,17 +6,29 @@
 mod admission;
 pub(crate) mod budget;
 mod gate;
+mod housekeeping;
 mod ops;
+mod prefix_reuse;
 mod pressure;
 mod protect;
 pub(crate) mod reservations;
+mod start_chain;
+mod spec_budget;
+mod turn_admission;
 
 pub use admission::{AdmissionApplied, AdmissionPlan, Protected, TurnRelease};
-pub use budget::{
-    AdmissionVerdict, BudgetInputs, PoolFixedTerms, PoolTokenTerms, TurnFloor, pool_cap,
-    pool_fixed_terms,
+pub(crate) use prefix_reuse::{lazy_pending_keep, prefix_hit_needs_cap};
+pub use prefix_reuse::reclaim_margin;
+pub use spec_budget::{GenerationKind, generation_target_for};
+pub use start_chain::{
+    MtpChainFacts, MtpChainFeedback, MtpChainStep, StartChainFacts, StartChainFeedback,
+    StartChainStep,
 };
+pub(crate) use turn_admission::AdmissionGeometry;
+pub use turn_admission::{AdmissionTurnFacts, StoreCapacity};
+pub use budget::{AdmissionVerdict, BudgetInputs, TurnFloor};
 pub use gate::AdmissionGateVerdict;
+pub use housekeeping::HousekeepingStep;
 pub(crate) use gate::AdmissionStore;
 pub(crate) use pressure::{PressurePolicy, PressureSignals};
 pub(crate) use reservations::Grant;

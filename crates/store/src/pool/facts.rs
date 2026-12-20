@@ -28,6 +28,44 @@ pub struct StoreFacts {
     pub host_used_pages: usize,
     /// 磁盘层空闲页（0 = 无磁盘腿）
     pub disk_free_pages: usize,
+    /// 设备池空闲槽（物理真值；`free_pages` 另扣了准入承诺）。
+    pub slots_free: usize,
+    /// 设备池总槽数。
+    pub slots_total: usize,
+    /// 单 KV 块字节。
+    pub slot_bytes: usize,
+    /// TP world（1 = 单卡）。
+    pub world: usize,
+    /// 是否 paged 池。
+    pub paged: bool,
+    /// KV 盘层是否启用。
+    pub disk_enabled: bool,
+    /// 快照盘层是否启用。
+    pub snap_disk_enabled: bool,
+    /// KV 盘账已用字节。
+    pub disk_used_bytes: usize,
+    /// 快照盘账已用字节。
+    pub snap_disk_used_bytes: usize,
+    /// KV 盘块字节（未接盘 = None）。
+    pub kv_disk_block_bytes: Option<usize>,
+    /// 快照盘块字节（未接盘 = None）。
+    pub snap_disk_block_bytes: Option<usize>,
+    /// KV 盘预算字节。
+    pub kv_disk_budget_bytes: usize,
+    /// 快照盘预算字节。
+    pub snap_disk_budget_bytes: usize,
+    /// KV 盘驻留块数。
+    pub kv_disk_resident_count: usize,
+    /// 快照盘驻留条数。
+    pub snap_disk_resident_count: usize,
+    /// 单条快照字节。
+    pub snap_file_bytes: usize,
+    /// 快照宿主层空闲槽。
+    pub snap_host_free_slots: usize,
+    /// KV 宿主层空闲槽。
+    pub host_free_slots: usize,
+    /// KV 宿主层总槽。
+    pub host_total_slots: usize,
 }
 
 impl StoreFacts {
@@ -84,6 +122,25 @@ impl crate::Store {
                 .checked_div(stats.block_bytes.max(1))
                 .unwrap_or(0),
             disk_free_pages,
+            slots_free: stats.slots_free,
+            slots_total: stats.slots_total,
+            slot_bytes: stats.block_bytes,
+            world: self.world(),
+            paged: self.paged(),
+            disk_enabled: self.disk_enabled(),
+            snap_disk_enabled: self.snap_disk_enabled(),
+            disk_used_bytes: self.disk_used_bytes(),
+            snap_disk_used_bytes: self.snap_disk_used_bytes(),
+            kv_disk_block_bytes: self.kv_disk_block_bytes(),
+            snap_disk_block_bytes: self.snap_disk_block_bytes(),
+            kv_disk_budget_bytes: self.kv_disk_budget_bytes(),
+            snap_disk_budget_bytes: self.snap_disk_budget_bytes(),
+            kv_disk_resident_count: self.kv_disk_resident_count(),
+            snap_disk_resident_count: self.snap_disk_resident_count(),
+            snap_file_bytes: self.snap_file_bytes(),
+            snap_host_free_slots: self.snap_host_free_slots()?,
+            host_free_slots: self.host_free_slots()?,
+            host_total_slots: self.core.kv_blocks.host_total_slots(),
         })
     }
 

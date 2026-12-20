@@ -6,7 +6,7 @@
 use super::*;
 use crate::engine::RankDev;
 use crate::sampling::concat_head_rows;
-use crate::sched::turn::{chain_alloc_tokens, generation_target_for, GenerationKind};
+use owl_store::{GenerationKind, generation_target_for};
 use crate::spec::DraftHead as _;
 use crate::vision::VlmMergedCache;
 use owl_iface::contract::DeviceClient;
@@ -787,7 +787,7 @@ impl<D: DeviceClient> DeviceSet<D> {
     }
 
     /// 本进程的草稿档位（`generation_target_for` 的档位入参真源）。
-    fn generation_kind(&self) -> GenerationKind {
+    pub(crate) fn generation_kind(&self) -> GenerationKind {
         // 族 = 数据(trait 单点);这里只做三态映射,不再模式匹配变体
         match self.dev.spec_rt.drafter.as_ref().map(|d| d.family()) {
             Some(crate::spec::SpecMode::DFlash2) => GenerationKind::DFlash2,
@@ -796,19 +796,6 @@ impl<D: DeviceClient> DeviceSet<D> {
         }
     }
 
-    /// **准入 alloc 面（块表可消费总槽）** —— 单源：
-    /// [`chain_alloc_tokens`] 的 token 上界按页宽折算。
-    /// 超卖档的准入面只是工作集，但块表仍会长到整条链 ⇒ alloc 必须覆盖全程。
-    pub(crate) fn chain_alloc_slots(&self, prompt_tokens: usize, max_new: usize) -> usize {
-        let page = self.dev.pool.geom.page.max(1);
-        let tokens = chain_alloc_tokens(
-            prompt_tokens,
-            max_new,
-            self.dev.spec_rt.depth,
-            self.generation_kind(),
-        );
-        tokens.div_ceil(page).max(1)
-    }
 }
 
 impl<D: DeviceClient> DeviceSet<D> {
@@ -864,7 +851,7 @@ impl<D: DeviceClient> DeviceSet<D> {
         let row_bytes = hkv * hd * esize;
         let blk = {
             let p = (kv_slot as usize) / page;
-            store.session_block_table(sid)?.get(p).copied().unwrap_or(0)
+            store.session_view(sid)?.block_table.get(p).copied().unwrap_or(0)
         };
         let pool_leaf = self.dev.pool.kv_caches()[0].0.clone();
         let pool_id = match pool_leaf.op() {
@@ -934,7 +921,7 @@ async fn probe_layer_fnv<D: DeviceClient>(
     };
     let row_bytes = geom.dims.hkv * geom.dims.hd * esize;
     let page_bytes = row_bytes * page;
-    let chain = store.session_block_table(sid)?.to_vec();
+    let chain = store.session_view(sid)?.block_table.to_vec();
     // 块表落盘 = "读者寻址"的事实源（跨进程对拍先分它）；目录由 `probe_path_in` 负责建。
     match crate::debug::probe_path_in("kdbg", &format!("bt-{side}-{tag}.txt")) {
         Ok(p) => {

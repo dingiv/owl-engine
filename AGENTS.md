@@ -35,8 +35,17 @@ owl = **在消费级硬件上跑本地模型的推理引擎**(立项 2026-09-22)
 1. 上层代码只 import `owl-iface`,禁止直接 include 后端内部类型;
 1a. **`owl-store` 是账本 + 策略状态机，不是 I/O 层**：它只出 `plan_*` 描述
     （搬哪些块/腾多少/丢谁），engine 执行真正的 swap/文件 I/O，成功后 engine 把
-    **实际结果**交回 `commit_*` 改账。store 生产代码禁止 `DeviceClient`、文件 I/O、
+    **实际结果**交回同一生命周期入口，由 store 内部 `commit_*` 改账（engine 不直接
+    调用 `commit_*` 修改 store 状态）。store 生产代码禁止 `DeviceClient`、文件 I/O、
     事务对象（open/commit/abort 三态）与回滚日志；`abort_*` 只是失败后的账回滚函数。
+    **容量/预算/规划所有权（2026-12-22 用户裁决，硬边界）**：所有容量、预算、分配、
+    规划决策（含 boot 池容量、准入 floor/ctx/reserved/alloc、复用面/cap/lazy、快照槽位/
+    布局/victim/淘汰/移动量与目标层、磁盘配额/维护）唯一归 store；engine 只报事实、
+    提生命周期钩子、执行物理 I/O 并回报实际结果，**不得计算容量/预算/上限/victim/重试
+    策略，不得主动修改 store 账本/状态，不得让 engine 自己拼 plan/commit 循环**。
+    不得公开裸容量算式/预算拼装件（如 `auto_pool_tokens`/`pool_cap`/`pool_fixed_terms`）
+    给 engine；store 必须回答“够不够，不够时移什么、去哪、多少、谁走”。
+    完整条款见 `docs/arch/store-收口与统一交互链路-设计.md` §0。
 2. **一切设备分配过 `owl-cuda` Governor 账本**(A5.2),且**每个分配点必须报语义名**
    (零未命名是硬不变式,`debug_assert` 拒空名);池外原语(cuBLAS workspace 等)必须预分配并登记;
 3. FROZEN 快照(`candle-gb`(外部存档)、`attention.rs`、`cudarc-gb`)只读;

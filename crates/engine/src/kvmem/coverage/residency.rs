@@ -10,7 +10,11 @@ fn can_defer_out<D: DeviceClient>(
     device: &crate::engine::DeviceSet<D>,
     rank_groups: usize,
 ) -> bool {
-    store.world().max(1) == 1
+    let single_world = match store.store_facts() {
+        Ok(f) => f.world.max(1) == 1,
+        Err(_) => false,
+    };
+    single_world
         && rank_groups == 1
         && device.dev.graphs.session.face_ref().supports_swap_begin()
 }
@@ -31,8 +35,8 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         // ① 分拣:表项 + 身份 + 归属(设备槽 / 占位)
         let mut table: Vec<u32> = self
             .store
-            .session_block_table(sid)
-            .map(|t| t.to_vec())
+            .session_view(sid)
+            .map(|s| s.block_table.to_vec())
             .unwrap_or_default();
         table.truncate(n_blocks);
         let mut sink: Vec<(usize, ChainHash, u32)> = Vec::new();
@@ -68,13 +72,13 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         // **余量单源**（`sched_policy::reclaim_margin`）：与命中面裁剪同一份算式
         // —— 两处各算一套就是 2026-10-27 立案的 P1-2（同一个"池还剩多少能用"
         // 得到两个答案）。
-        let margin = crate::sched::reclaim_margin(self.boot.cfg.prefill_chunk.div_ceil(page));
-        if !sink.is_empty() && self.store.slots_free() >= margin + need.len() {
+        let margin = owl_store::reclaim_margin(self.boot.cfg.prefill_chunk.div_ceil(page));
+        if !sink.is_empty() && self.store.store_facts()?.slots_free >= margin + need.len() {
             self.telemetry.sel.note_lazy_keep(sink.len());
             owl_shared::log_debug!(
                 "cov-probe",
                 "懒沉:池余 {} 槽 ≥ 余量 {margin} ⇒ 本轮 {} 块保持常驻",
-                self.store.slots_free(),
+                self.store.store_facts()?.slots_free,
                 sink.len()
             );
             sink.clear();
@@ -189,7 +193,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                     let t = match self
                         .device
                         .swap_all_ranks(
-                            self.store.world().max(1),
+                            self.store.store_facts()?.world.max(1),
                             owl_iface::contract::SwapDir::Out,
                             &pieces,
                             tbl,
@@ -253,7 +257,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             let tbl = match self
                 .device
                 .swap_all_ranks(
-                    self.store.world().max(1),
+                    self.store.store_facts()?.world.max(1),
                     owl_iface::contract::SwapDir::In,
                     &pieces,
                     tbl,

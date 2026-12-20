@@ -77,7 +77,7 @@ impl<D: DeviceClient> Engine<D> {
                 summary
             );
             // 记录收缩前的自由页：`slots` 是"缺口到高水位",不是绝对目标。
-            let free_before = self.store.slots_free();
+            let free_before = self.store.store_facts()?.slots_free;
             self.store_hook(StoreHook::pressure_with_snap(slots, snap_bytes))
                 .await?;
             // **第四级：整会话淘汰**（原始算法 §30/§32；2026-11-16）。
@@ -89,12 +89,12 @@ impl<D: DeviceClient> Engine<D> {
                 let want_free = free_before.saturating_add(slots);
                 let (n, pages) = self
                     .evict_cold_sessions(want_free, 0)
-                    .await;
+                    .await?;
                 if n > 0 {
                     owl_shared::log_warn!(
                         "store",
                         "压力缓解:整会话淘汰 {n} 个（LRU 最冷）腾 {pages} 页（目标 {want_free}，现有 {}）",
-                        self.store.slots_free()
+                        self.store.store_facts()?.slots_free
                     );
                 }
             }

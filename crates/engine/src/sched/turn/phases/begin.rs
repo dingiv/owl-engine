@@ -31,8 +31,8 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                     "vlm-dbg",
                     "restore key={:?} tier={:?} owner={:?} reset_gdn={}",
                     k,
-                    self.store.snap_locate(k),
-                    self.store.snap_session(k),
+                    self.store.snapshot_view(k).tier,
+                    self.store.snapshot_view(k).session,
                     b.reset_gdn
                 ),
                 None => owl_shared::log_info!(
@@ -94,7 +94,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         if let Some(seed) = b.lazy_view.clone() {
             let _seeded = self.seed_turn_start_view(b.session_id, seed)?;
         }
-        let table = self.store.session_block_table(b.session_id)?.to_vec();
+        let table = self.store.session_view(b.session_id)?.block_table.to_vec();
         // 设备半(两 rank **并发**推进):GDN 重置/快照恢复 + 持久块表重写
         // (并发理由同 prefill:单边先行 ⇒ 对端 AR 撞 5s 自旋)
         let (reset_gdn, restore_key, gdn_slot) = (b.reset_gdn, b.restore_key, b.gdn_slot);

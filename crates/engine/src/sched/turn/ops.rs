@@ -80,39 +80,6 @@ impl<D: DeviceClient> Engine<D> {
         Ok(Some(self.store.step_grow_need(page, &targets)))
     }
 
-    /// **实得地板回吐**(设计卷 §2.4 的"报告面"):一行说清
-    /// **请求页 / 实得页 / 上下文页**——实得 < 请求 = 有耐受档的合法压缩
-    /// (差额推给三层),但**必须看得见**(不许静默)。
-    // 结构性豁免：参数就是 log_floor_grant 的调用面，拆结构体会在热路径多一层装箱。
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn log_floor_grant(
-        &self,
-        turn_id: u64,
-        floor: owl_store::TurnFloor,
-        ctx_tokens: usize,
-        cached_tokens: usize,
-        page: usize,
-        page_bytes: usize,
-        granted_bytes: usize,
-    ) {
-        let new_ctx = ctx_tokens.saturating_sub(cached_tokens);
-        let req_pages = floor.floor_pages(new_ctx, page);
-        let got_pages = granted_bytes.div_ceil(page_bytes.max(1));
-        let ctx_pages = ctx_tokens.div_ceil(page.max(1));
-        owl_shared::log_info!(
-            "store",
-            "准入：turn {turn_id} 地板请求 {req_pages} 页 / **实得 {got_pages} 页**\
-             (={} KiB)‖ ctx {ctx_tokens} tok（复用 {cached_tokens} / 新增 {new_ctx}）\
-             = {ctx_pages} 页 ‖ 档 {}",
-            granted_bytes >> 10,
-            if floor.is_strict() {
-                "Strict"
-            } else {
-                "耐受"
-            }
-        );
-    }
-
     /// **拒一个待准入 turn**(§23.4):出队 + 临时会话焚毁 + `Failed` 事件入队。
     ///
     /// 不掉 `ensure_for_len` 的 `Exhausted` —— 拒的文案不带 "超预算" 字样:

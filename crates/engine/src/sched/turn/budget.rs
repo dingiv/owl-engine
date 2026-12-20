@@ -1,54 +1,5 @@
 //! 生成长度预算 / 位置压实 / 槽位上界（纯函数）。
 
-/// 生成相位 spec 档位（只用于 `generation_target_for` 的纯算式）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum GenerationKind {
-    None,
-    Mtp,
-    DFlash2,
-}
-
-/// **一个 pump 步内生成相位可能长到的最远 token 位**（纯函数；Phase 2）。
-///
-/// - 裸 decode / Dumb：`pos + d + 1`（verify 行）；
-/// - MTP：`pos + 2d`（verify + 轮末 propose `pos+m+d`，`m ≤ d`）；
-/// - DFlash2：`pos + 2d + 2`（propose `fp+block`，`fp=pos+m+1`、
-///   `block=d+1`、`m ≤ d`）。
-pub(crate) fn generation_target_for(pos: usize, depth: usize, kind: GenerationKind) -> usize {
-    if depth == 0 {
-        return pos.saturating_add(1);
-    }
-    match kind {
-        GenerationKind::DFlash2 => pos
-            .saturating_add(depth.saturating_mul(2))
-            .saturating_add(2),
-        GenerationKind::Mtp => pos.saturating_add(depth.saturating_mul(2)),
-        GenerationKind::None => pos.saturating_add(depth).saturating_add(1),
-    }
-}
-
-/// **准入 alloc 面的 token 上界**(纯函数;与 `step_need`/`generation_target` **同一口径**)。
-///
-/// 为什么不能只算 `prompt + max_new`(2026-10-28 实测 `grant 额度不足` 的根因):
-/// 产出预算约束的是**发射**位置(`pos ≤ prompt + max_new − 1`),但块表在
-/// **最后一个 spec 轮**还要覆盖 verify 行与轮末 propose 链 —— 它们的位号
-/// 翻过产出预算继续长(`pos + 2·depth + 2`,DFlash2)。旧 alloc 面按
-/// `prompt + max_new` 折算页宽,恰好在"块边界对齐"的 prompt 上少算 1 页:
-/// 111340 + 16 tok ⇒ 旧 3480 槽,实需 3481 槽 ⇒ 生成到第 12 个 token 时
-/// 撞 `grant 额度不足` 而**整发 500**(台账 `26-10-28-位置定谳与三修` 同卷日志)。
-///
-/// 因此 alloc 面 = `generation_target_for(最后一个产出位)`，让"预留面"与
-/// "增长面"共用同一个上界函数 —— 两处各算一次就是下一次同类事故。
-pub(crate) fn chain_alloc_tokens(
-    prompt_tokens: usize,
-    max_new: usize,
-    depth: usize,
-    kind: GenerationKind,
-) -> usize {
-    let last_pos = prompt_tokens.saturating_add(max_new).saturating_sub(1);
-    generation_target_for(last_pos, depth, kind)
-}
-
 /// **生成预算的最小保留量**(tok):剩余额度低于它 = 真溢出(连一个像样的
 /// 工具调用/短答都放不下)⇒ 拒绝,让客户端压缩上下文。
 ///
@@ -156,62 +107,5 @@ mod budget_tests {
         assert_eq!(budget_clamp(0, 48, 64), Ok(48));
         // 装不下且 room < 下限 ⇒ 仍拒(round4 真溢出语义不变)
         assert_eq!(budget_clamp(18, 4096, 128), Err((18, 4096)));
-    }
-}
-
-#[cfg(test)]
-mod generation_target_tests {
-    use super::{chain_alloc_tokens, generation_target_for, GenerationKind};
-
-    /// Phase 2 的预留上界必须覆盖“verify + 轮末 propose”两段增长；
-    /// 这些数字与 `draft.rs` 的 `fp/block`、`pos+m+depth` 同源。
-    #[test]
-    fn pins_spec_round_growth_upper_bounds() {
-        let pos = 100usize;
-        let d = 7usize;
-        assert_eq!(
-            generation_target_for(pos, 0, GenerationKind::DFlash2),
-            pos + 1,
-            "depth=0 ⇒ 只有当前 token"
-        );
-        assert_eq!(
-            generation_target_for(pos, d, GenerationKind::None),
-            pos + d + 1,
-            "裸 decode / Dumb = verify 行"
-        );
-        assert_eq!(
-            generation_target_for(pos, d, GenerationKind::Mtp),
-            pos + 2 * d,
-            "MTP = verify + propose pos+m+d"
-        );
-        assert_eq!(
-            generation_target_for(pos, d, GenerationKind::DFlash2),
-            pos + 2 * d + 2,
-            "DFlash2 = fp+block，m≤d"
-        );
-    }
-
-    /// **alloc 面必须覆盖 spec 滑越**（2026-10-28 `grant 额度不足` 回归门）。
-    ///
-    /// 实测失败现场：`prompt=111340 / max_new=16 / depth=7 / DFlash2 /
-    /// page=32`。最后一个产出位 = 111355，最后一个 spec 轮还要滑到
-    /// `111355 + 16 = 111371` ⇒ 实需 `ceil(111371/32) = 3481` 槽；
-    /// 旧式 `ceil((prompt+max_new)/32)` 只给 3480 ⇒ 生成到第 12 个 token 撞墙。
-    #[test]
-    fn alloc_face_covers_spec_round_overflow() {
-        let (prompt, max_new, d, page) = (111_340usize, 16usize, 7usize, 32usize);
-        let naive = prompt.saturating_add(max_new).div_ceil(page);
-        let alloc = chain_alloc_tokens(prompt, max_new, d, GenerationKind::DFlash2).div_ceil(page);
-        assert_eq!(naive, 3480, "旧式（少一页）");
-        assert_eq!(alloc, 3481, "上界必须含 verify+propose 滑越");
-        // 裸 decode（depth = 0）不滑越：与旧式**逐位相等**（不得白涨池占用）。
-        for (p, m) in [(0usize, 1usize), (32, 32), (4096, 512), (111_340, 16)] {
-            let alloc0 = chain_alloc_tokens(p, m, 0, GenerationKind::None).div_ceil(page);
-            assert_eq!(
-                alloc0,
-                p.saturating_add(m).div_ceil(page).max(1),
-                "depth=0 时 alloc 面 = 旧式（{p}+{m}）"
-            );
-        }
     }
 }

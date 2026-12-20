@@ -20,6 +20,13 @@ pub enum AdmissionGateVerdict {
     Hold,
 }
 
+impl AdmissionGateVerdict {
+    /// 是否通过门控（engine 只需这一步，不必匹配内部枚举）。
+    pub fn is_admit(self) -> bool {
+        matches!(self, Self::Admit)
+    }
+}
+
 /// 准入门控状态（engine 只报事实，状态与策略在 store）。
 #[derive(Debug, Default)]
 struct AdmissionGate {

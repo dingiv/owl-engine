@@ -462,119 +462,6 @@ impl Store {
     }
 }
 
-/// 请求准入钩子输入（engine 只报请求/生命周期事实；turn 保护状态在 store 自持）。
-pub struct AdmissionRequest {
-    /// 待准入 turn id。
-    pub turn: u64,
-    /// 本 turn 显存地板。
-    pub floor: crate::TurnFloor,
-    /// 本 turn 上下文 token 数。
-    pub ctx_tokens: usize,
-    /// 准入面预留槽数。
-    pub reserved_slots: usize,
-    /// 分配面可消费槽数。
-    pub alloc_slots: usize,
-    /// 页宽（token/块）。
-    pub page: usize,
-    /// 前缀缓存开关。
-    pub prefix_cache: bool,
-}
-
-/// 请求准入钩子结果：store 算出的计划 + 同一份保护面。
-pub(crate) struct AdmissionDecision {
-    /// 准入 dry-run 计划。
-    pub(crate) plan: crate::AdmissionPlan,
-    /// 本次计划使用的保护面（engine 执行 `EvictThen` 时必须原样复用）。
-    pub(crate) protect: crate::Protected,
-}
-
-/// **一次准入 step 的完整回执**：计划、保护面与下一步恢复阶段同源返回。
-///
-/// engine 只执行 `stage` 描述的动作并回报事实；重新问 store 得到下一步。
-pub struct AdmissionStep {
-    /// 当前账面下的准入 dry-run 计划。
-    pub plan: crate::AdmissionPlan,
-    /// 本次计划使用的保护面（执行 `EvictThen` 时必须原样复用）。
-    pub protect: crate::Protected,
-    /// store 判的下一步：Done / EvictThen / ColdReclaim / ForceRebuild / RejectHardware。
-    pub stage: crate::AdmissionRecoveryStage,
-}
-
-impl Store {
-    /// **请求准入钩子**：保护面与准入 dry-run 同源一次算完；engine 只消费
-    /// 计划与保护面，不再自己拼保护名单或直接调 `core.plan_admission`。
-    pub(crate) fn plan_admission_for_request(
-        &self,
-        req: AdmissionRequest,
-    ) -> std::result::Result<AdmissionDecision, owl_iface::contract::ModelError> {
-        let protect = self.protect_admission(req.page, req.prefix_cache, req.turn)?;
-        let plan = self.core.plan_admission(
-            req.turn,
-            req.floor,
-            req.ctx_tokens,
-            req.reserved_slots,
-            req.alloc_slots,
-            &protect,
-        )?;
-        Ok(AdmissionDecision { plan, protect })
-    }
-
-    /// **准入决策**：由 store 侧构造 `AdmissionRequest` 并一次返回计划、保护面
-    /// 与下一步恢复阶段；engine 只提供 turn/请求事实，不再拼 store 请求对象。
-    #[allow(clippy::too_many_arguments)] // 请求/恢复事实按契约显式展开
-    pub fn plan_admission_decision(
-        &self,
-        turn: u64,
-        floor: crate::TurnFloor,
-        ctx_tokens: usize,
-        reserved_slots: usize,
-        alloc_slots: usize,
-        evict_done: bool,
-        cold_done: bool,
-        rebuild_done: bool,
-        active_empty: bool,
-        page: usize,
-        prefix_cache: bool,
-    ) -> std::result::Result<AdmissionStep, owl_iface::contract::ModelError> {
-        let req = AdmissionRequest {
-            turn,
-            floor,
-            ctx_tokens,
-            reserved_slots,
-            alloc_slots,
-            page,
-            prefix_cache,
-        };
-        self.plan_admission_step(req, evict_done, cold_done, rebuild_done, active_empty)
-    }
-
-    /// **准入单入口**：计划/保护面/下一步恢复阶段一次返回，engine 不再
-    /// 分两次问 store，也不会把旧计划配新事实。
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn plan_admission_step(
-        &self,
-        req: AdmissionRequest,
-        evict_done: bool,
-        cold_done: bool,
-        rebuild_done: bool,
-        active_empty: bool,
-    ) -> std::result::Result<AdmissionStep, owl_iface::contract::ModelError> {
-        let decision = self.plan_admission_for_request(req)?;
-        let stage = self.plan_admission_recovery_stage(
-            &decision.plan,
-            evict_done,
-            cold_done,
-            rebuild_done,
-            active_empty,
-        );
-        Ok(AdmissionStep {
-            plan: decision.plan,
-            protect: decision.protect,
-            stage,
-        })
-    }
-}
-
 /// **turn 起点前缀查询回执**：命中候选 + 复用面裁剪 + 状态域事实同源一次返回。
 pub struct TurnPrefixStartPlan {
     /// 内容树 / session-local 合并后的块命中。
@@ -596,7 +483,7 @@ impl Store {
     /// 调 `turn_prefix_candidate` 与 `reuse_face`。
     #[allow(clippy::too_many_arguments)]
     pub fn match_turn_start_prefix(
-        &mut self,
+        &self,
         session: u64,
         turn_id: u64,
         prompt_ids: &[u32],
@@ -634,7 +521,7 @@ impl Store {
     /// store 自己算 tags/session_tags 并调用 `session_prefix_hit`。
     #[allow(clippy::too_many_arguments)] // 入口把参数事实与页宽显式传给 store
     pub(crate) fn turn_prefix_candidate(
-        &mut self,
+        &self,
         session: u64,
         turn_id: u64,
         prompt_ids: &[u32],
@@ -656,7 +543,7 @@ impl Store {
             } else {
                 Vec::new()
             };
-        self.session_prefix_hit(
+        self.session_prefix_peek(
             session,
             prompt_ids,
             &tags,
@@ -665,7 +552,248 @@ impl Store {
             positions_gap,
             page,
             turn_id,
-            true,
         )
+    }
+}
+
+/// **turn 起点前缀复用计划**（store 唯一产地）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TurnLazySeed {
+    /// 保底 sink 块数（链头，永不进视图洞）。
+    pub sink_blocks: usize,
+    /// 尾部连续留驻的 token 数（页对齐）。
+    pub recent_tokens: usize,
+    /// 复用面 token 数。
+    pub cached_len: usize,
+    /// 视图中驻留段的块身份（sink ++ recent 同序）。
+    pub blocks: Vec<crate::ChainHash>,
+}
+
+/// **turn 起点前缀复用结果**（engine 只执行回灌/落表）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TurnPrefixReusePlan {
+    /// 可复用 token 数（页对齐）。
+    pub cached_len: usize,
+    /// 需要恢复的 GDN 快照键（无状态模型为 None）。
+    pub restore_key: Option<crate::SnapKey>,
+    /// 起点待回灌的宿主/盘块（块表下标 + 内容身份）。
+    pub pending_loads: Vec<(usize, crate::ChainHash)>,
+    /// 懒回灌视图种子（None = 全量回灌）。
+    pub lazy: Option<TurnLazySeed>,
+    /// 计划要求重置旧会话链（无复用/非 paged）；由 engine 执行后回报。
+    pub(crate) reset_session: bool,
+    /// 计划要求写入的新会话前缀（由 engine 回报实际采用后落账）。
+    pub(crate) apply: Option<TurnPrefixApply>,
+}
+
+/// 前缀复用计划的落账数据（临时计划载荷，不是事务句柄）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TurnPrefixApply {
+    pub(crate) m: usize,
+    pub(crate) table: Vec<u32>,
+    pub(crate) hashes: Vec<crate::ChainHash>,
+    pub(crate) tail: crate::ChainHash,
+}
+
+impl Store {
+    /// **turn 起点前缀复用**：命中面裁剪 + 懒回灌保留窗 + 会话前缀落账全部
+    /// 在 store 内完成；engine 只按返回的 pending_loads 做回灌。
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_turn_prefix_reuse(
+        &self,
+        session: u64,
+        turn_id: u64,
+        prompt_ids: &[u32],
+        img_spans: &[ImgSpan],
+        positions: &[Pos3],
+        positions_gap: bool,
+        page: usize,
+    ) -> std::result::Result<TurnPrefixReusePlan, owl_iface::contract::ModelError> {
+        let page = page.max(1);
+        let zero = TurnPrefixReusePlan {
+            cached_len: 0,
+            restore_key: None,
+            pending_loads: Vec::new(),
+            lazy: None,
+            reset_session: false,
+            apply: None,
+        };
+        if !self.paged {
+            return Ok(TurnPrefixReusePlan {
+                reset_session: true,
+                ..zero
+            });
+        }
+        let geom = self
+            .admission_geometry
+            .ok_or_else(|| owl_iface::contract::ModelError::EngineInvariant {
+                what: "plan_turn_prefix_reuse: 准入几何未注入".into(),
+            })?;
+        let plan = self.match_turn_start_prefix(
+            session,
+            turn_id,
+            prompt_ids,
+            img_spans,
+            positions,
+            positions_gap,
+            page,
+        )?;
+        let TurnPrefixStartPlan {
+            hit,
+            recall,
+            positioned,
+            reuse_blocks: m_raw,
+            reuse_dev_blocks: _,
+            state_free,
+        } = plan;
+        let (matched_raw, hashes) = (hit.matched_blocks, hit.hashes.clone());
+        let mut chain: Vec<u32> = Vec::with_capacity(hit.slots.len());
+        let mut pending_loads: Vec<(usize, crate::ChainHash)> = Vec::new();
+        for (i, (slot, h)) in hit.slots.iter().zip(&hashes).enumerate() {
+            match slot {
+                Some(s) => chain.push(*s),
+                None => {
+                    chain.push(crate::HOST_PLACEHOLDER);
+                    pending_loads.push((i, *h));
+                }
+            }
+        }
+        let cap = self.slots_total().max(1);
+        let reserve = crate::reclaim_margin(geom.prefill_chunk.div_ceil(page));
+        let max_hit = cap.saturating_sub(reserve).max(1);
+        let lazy_stage = geom.oversub && geom.select_partial;
+        owl_shared::log_info!(
+            "kvmem",
+            "复用面:matched={matched_raw} m_raw={m_raw} 池cap={cap} 余量={reserve} max_hit={max_hit} lazy_stage={lazy_stage} state_free={state_free} 尾快照层={:?}",
+            recall.snap_tier
+        );
+        let prompt_pages = prompt_ids.len().div_ceil(page);
+        let m = if crate::prefix_hit_needs_cap(
+            lazy_stage,
+            m_raw,
+            max_hit,
+            prompt_pages,
+            cap,
+        ) {
+            let mut m = max_hit;
+            if !state_free {
+                while m > 0 && self.snap_boundary_tier(hashes[m - 1]).is_none() {
+                    m -= 1;
+                }
+            }
+            owl_shared::log_warn!(
+                "kvmem",
+                "前缀命中面 {m_raw} 块 > 池可容 {max_hit}(池 {cap} 槽 − 新写/工作集 {reserve}) ⇒ 裁到 {m} 块({};自 {max_hit} 回退 {}),尾部重算",
+                if state_free { "无状态模型，不需要快照边界" } else { "对齐全场快照" },
+                max_hit.saturating_sub(m)
+            );
+            owl_shared::counter_inc!("kvmem.prefix.hit_capped");
+            m
+        } else {
+            m_raw
+        };
+        if m == 0 {
+            return Ok(TurnPrefixReusePlan {
+                reset_session: true,
+                ..zero
+            });
+        }
+        if positioned {
+            owl_shared::log_info!(
+                "img-evict",
+                "leave-gap 复用:session={session:#x} turn={turn_id} prompt={} matched={matched_raw} m={m} tail_snap={:?}",
+                prompt_ids.len(),
+                recall.snap_tier
+            );
+        }
+        let lazy = if lazy_stage && m * page > 3 * page {
+            let sink_blocks = geom.select_sink.min(m);
+            let recent_tokens = (geom.select_recent * page).max(1024).min(m * page);
+            let recent_lo = (m * page).saturating_sub(recent_tokens) / page;
+            let mut blocks = Vec::with_capacity(sink_blocks + m - recent_lo);
+            blocks.extend_from_slice(&hashes[..sink_blocks]);
+            blocks.extend_from_slice(&hashes[recent_lo..m]);
+            Some(TurnLazySeed {
+                sink_blocks,
+                recent_tokens,
+                cached_len: m * page,
+                blocks,
+            })
+        } else {
+            None
+        };
+        match lazy.as_ref() {
+            Some(seed) => {
+                let recent_lo = seed.cached_len.saturating_sub(seed.recent_tokens) / page;
+                let before = pending_loads.len();
+                pending_loads.retain(|(i, _)| {
+                    crate::lazy_pending_keep(*i, m, seed.sink_blocks, recent_lo)
+                });
+                if let Some((i, _)) = pending_loads.iter().find(|(i, _)| *i >= m) {
+                    return Err(owl_iface::contract::ModelError::EngineInvariant {
+                        what: format!(
+                            "懒回灌:待回灌下标 {i} ≥ 复用面 {m}(表长) —— 命中面清单与复用面口径分叉"
+                        ),
+                    });
+                }
+                let holes = m
+                    - pending_loads.len()
+                    - chain[..m]
+                        .iter()
+                        .filter(|s| **s != crate::HOST_PLACEHOLDER)
+                        .count();
+                owl_shared::log_info!(
+                    "kvmem",
+                    "懒回灌:复用面 {m} 块({} tok)= sink {} + recent {} tok ⇒ 回灌 {} 块(旧口径 {before})· 留洞 {holes} 块 (由视图选择 + reconcile 按需 stage-in)",
+                    seed.cached_len,
+                    seed.sink_blocks,
+                    seed.recent_tokens,
+                    pending_loads.len()
+                );
+                owl_shared::counter_inc!("kvmem.lazy_prefix.used");
+                owl_shared::metrics::with_metrics_store(|m| {
+                    m.counter_add("kvmem.lazy_prefix.holes", holes as u64, file!(), line!())
+                });
+            }
+            None => {
+                pending_loads.retain(|(i, _)| *i < m);
+            }
+        }
+        let tail = hashes[m - 1];
+        let restore_key = if state_free {
+            None
+        } else {
+            Some(crate::SnapKey::at_boundary(tail))
+        };
+        Ok(TurnPrefixReusePlan {
+            cached_len: m * page,
+            restore_key,
+            pending_loads,
+            lazy,
+            reset_session: false,
+            apply: Some(TurnPrefixApply {
+                m,
+                table: chain,
+                hashes,
+                tail,
+            }),
+        })
+    }
+
+    /// **回报前缀复用计划的实际采用结果**：由 engine 在决定采用该计划后
+    /// 调用；store 只在这里改会话账/链引用（纯计划阶段零状态变更）。
+    pub fn apply_turn_prefix_reuse(
+        &mut self,
+        session: u64,
+        plan: &TurnPrefixReusePlan,
+    ) -> std::result::Result<(), owl_iface::contract::ModelError> {
+        if let Some(apply) = &plan.apply {
+            self.commit_session_prefix(session, apply.m, &apply.table, &apply.hashes, apply.tail)?;
+            let used = &apply.hashes[..apply.m];
+            self.core.kv_blocks.touch_chains(used);
+        } else if plan.reset_session {
+            self.reset_session_for_rebuild(session)?;
+        }
+        Ok(())
     }
 }

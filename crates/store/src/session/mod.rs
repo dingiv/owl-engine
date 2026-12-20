@@ -46,7 +46,7 @@ use crate::{BlockClass, KvBlockConfig, KvBlockStore, PoolLayout, StoreCore};
 mod ingress;
 mod sessions;
 pub(crate) mod turn_gate;
-pub use ingress::TurnPrefixStartPlan;
+pub use ingress::{TurnLazySeed, TurnPrefixReusePlan, TurnPrefixStartPlan};
 pub(crate) use sessions::SessionStore;
 
 /// 会话账错误（契约面 `ModelError`；不是存储 I/O 的 `StoreError`）。
@@ -190,6 +190,39 @@ pub(crate) struct SessionPrefixHit {
     pub positioned: bool,
     /// 会话 tokens 与 prompt 的公共前缀（token 数）。
     pub common: usize,
+}
+
+/// **会话只读视图**（一次取齐常用字段；借用 store，零大数组复制）。
+#[derive(Clone, Copy, Debug)]
+pub struct SessionView<'a> {
+    /// 已入 KV 的 token 账（prompt + 生成）。
+    pub tokens: &'a [u32],
+    /// 逐 token 位置账。
+    pub positions: &'a [[i32; 3]],
+    /// 会话当前设备块表（turn 内有效）。
+    pub block_table: &'a [u32],
+    /// 逐块内容身份。
+    pub block_hashes: &'a [crate::ChainHash],
+    /// 图像段账。
+    pub img_spans: &'a [ImgSpan],
+    /// pad 区间账。
+    pub pads: &'a [(usize, usize)],
+    /// 持久快照布局点。
+    pub msg_snaps: &'a [usize],
+    /// 与布局点同序的快照键。
+    pub msg_snap_keys: &'a [Option<crate::SnapKey>],
+    /// 尾锚点快照。
+    pub tail_snap: Option<crate::SnapKey>,
+    /// 尾锚点 offset。
+    pub tail_at: Option<usize>,
+    /// 最大绝对位置。
+    pub max_pos: i32,
+    /// LRU 触达时间。
+    pub last_use: u64,
+    /// 链哈希游标完整块数。
+    pub chain_blocks: usize,
+    /// 链哈希游标尾身份。
+    pub chain_tail: crate::ChainHash,
 }
 
 /// `eval_session_prefix` 的返回值 + `touch=true` 调用方所需日志事实。
@@ -1379,6 +1412,29 @@ impl Store {
         })
     }
 
+    /// **会话只读视图**：一次返回会话账的常用字段，避免 engine 反复调
+    /// `session_tokens` / `session_positions` / `session_block_table` ... 等
+    /// 细粒度 getter。视图借用 store，不复制大数组。
+    pub fn session_view(&self, sid: u64) -> Result<SessionView<'_>> {
+        let s = self.sessions.session(sid)?;
+        Ok(SessionView {
+            tokens: &s.tokens,
+            positions: &s.positions,
+            block_table: &s.block_table,
+            block_hashes: &s.block_hashes,
+            img_spans: &s.img_spans,
+            pads: &s.pads,
+            msg_snaps: &s.msg_snaps,
+            msg_snap_keys: &s.msg_snap_keys,
+            tail_snap: s.tail_snap,
+            tail_at: s.tail_at,
+            max_pos: s.max_pos,
+            last_use: s.last_use,
+            chain_blocks: s.chain.blocks(),
+            chain_tail: s.chain.tail(),
+        })
+    }
+
     /// 会话链当前块游标（快照边界幂等检查）。
     pub fn session_chain_blocks(&self, sid: u64) -> Result<usize> {
         Ok(self.sessions.session(sid)?.chain.blocks())
@@ -1396,42 +1452,42 @@ impl Store {
     }
 
     /// 会话 token 账（只读）。
-    pub fn session_tokens(&self, sid: u64) -> Result<&[u32]> {
+    pub(crate) fn session_tokens(&self, sid: u64) -> Result<&[u32]> {
         Ok(&self.sessions.session(sid)?.tokens)
     }
 
     /// 会话逐 token m-RoPE 位置账（只读；与 token 账同长）。
-    pub fn session_positions(&self, sid: u64) -> Result<&[[i32; 3]]> {
+    pub(crate) fn session_positions(&self, sid: u64) -> Result<&[[i32; 3]]> {
         Ok(&self.sessions.session(sid)?.positions)
     }
 
     /// 会话物理块链（只读；逻辑块序 → 物理块 id）。
-    pub fn session_block_table(&self, sid: u64) -> Result<&[u32]> {
+    pub(crate) fn session_block_table(&self, sid: u64) -> Result<&[u32]> {
         Ok(&self.sessions.session(sid)?.block_table)
     }
 
     /// 会话逐块内容身份（只读；与完整块数对齐）。
-    pub fn session_block_hashes(&self, sid: u64) -> Result<&[crate::ChainHash]> {
+    pub(crate) fn session_block_hashes(&self, sid: u64) -> Result<&[crate::ChainHash]> {
         Ok(&self.sessions.session(sid)?.block_hashes)
     }
 
     /// 会话图像段账（只读）。
-    pub fn session_img_spans(&self, sid: u64) -> Result<&[ImgSpan]> {
+    pub(crate) fn session_img_spans(&self, sid: u64) -> Result<&[ImgSpan]> {
         Ok(&self.sessions.session(sid)?.img_spans)
     }
 
     /// 会话 pad 区间账（只读；升序，padded 坐标）。
-    pub fn session_pads(&self, sid: u64) -> Result<&[(usize, usize)]> {
+    pub(crate) fn session_pads(&self, sid: u64) -> Result<&[(usize, usize)]> {
         Ok(&self.sessions.session(sid)?.pads)
     }
 
     /// 会话持久快照布局点（只读；升序，页对齐 token offset）。
-    pub fn session_msg_snaps(&self, sid: u64) -> Result<&[usize]> {
+    pub(crate) fn session_msg_snaps(&self, sid: u64) -> Result<&[usize]> {
         Ok(&self.sessions.session(sid)?.msg_snaps)
     }
 
     /// 会话持久快照键（只读；与 `session_msg_snaps` 同序）。
-    pub fn session_msg_snap_keys(&self, sid: u64) -> Result<&[Option<crate::SnapKey>]> {
+    pub(crate) fn session_msg_snap_keys(&self, sid: u64) -> Result<&[Option<crate::SnapKey>]> {
         Ok(&self.sessions.session(sid)?.msg_snap_keys)
     }
 
@@ -1441,7 +1497,7 @@ impl Store {
     }
 
     /// 会话尾锚点 token offset（只读）。
-    pub fn session_tail_at(&self, sid: u64) -> Result<Option<usize>> {
+    pub(crate) fn session_tail_at(&self, sid: u64) -> Result<Option<usize>> {
         Ok(self.sessions.session(sid)?.tail_at)
     }
 
@@ -1457,12 +1513,12 @@ impl Store {
     }
 
     /// 会话当前最大绝对位置（只读）。
-    pub fn session_max_pos(&self, sid: u64) -> Result<i32> {
+    pub(crate) fn session_max_pos(&self, sid: u64) -> Result<i32> {
         Ok(self.sessions.session(sid)?.max_pos)
     }
 
     /// 会话 LRU 触达时间（只读；越小越老）。
-    pub fn session_last_use(&self, sid: u64) -> Result<u64> {
+    pub(crate) fn session_last_use(&self, sid: u64) -> Result<u64> {
         Ok(self.sessions.session(sid)?.last_use)
     }
 
@@ -1927,6 +1983,7 @@ impl Store {
             moe: None,
             moe_audit: None,
             turn_gate: turn_gate::TurnGateState::default(),
+            admission_geometry: None,
         })
     }
 

@@ -193,7 +193,8 @@ impl<D: DeviceClient> Engine<D> {
             // 两侧 id 窗口**。渲染对称律的判据就是这一行:分叉在
             // "assistant 轮边界" = 渲染/切分不对称;分叉在别处 = 客户端回填不同。
             if self.boot.probes.debug {
-                if let Ok(tokens) = self.store.session_tokens(id) {
+                if let Ok(view) = self.store.session_view(id) {
+                    let tokens = view.tokens;
                     match self.store.session_first_divergence(id, &prompt_ids) {
                         Ok(Some(i)) => {
                             let lo = i;

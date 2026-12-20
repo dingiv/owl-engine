@@ -35,7 +35,7 @@ pub use boot::{BootSpec, Booted, DeviceOpts, StepGate};
 pub use devices::{resolve_devices, Devices};
 pub use diag::{
     launch_trace, BatchStatsSnapshot, BlockRow, CapacityFacts, DiagSnapshot, LaunchRow, LaunchTrace,
-    QueueFacts,
+    QueueFacts, SessionAssets, SnapEvictPreview,
 };
 
 /// 引擎线程栈（与 server 原常量同值：唯一背全模型生命周期的线程，debug 深链

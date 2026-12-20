@@ -13,7 +13,6 @@
 
 use std::path::{Path, PathBuf};
 
-use owl_store::{DiskKey, DiskTier};
 
 /// 写盘失败(**内容原样带回** —— 调用方据此回滚到宿主,内容不丢)。
 pub(crate) struct WriteFail {
@@ -188,10 +187,7 @@ pub(crate) async fn remove_files(paths: Vec<PathBuf>) -> usize {
 
 /// 扫一个目录(启动回填):`(键, 路径, 大小)`;不认识的形状**跳过**
 /// (`.tmp` 残件、外来文件 —— 由调用方决定报不报)。
-///
-/// **同步版**:装配期(`into_running` 是同步函数)专用 —— boot 一次,阻塞可接受;
-/// 运行期一律走 async 版(它调用同一个实现体)。
-pub(crate) fn scan_dir_sync<K: DiskKey>(dir: &Path) -> Vec<(K, PathBuf, usize)> {
+fn scan_dir_with<K>(dir: &Path, parse_file: fn(&str) -> Option<K>) -> Vec<(K, PathBuf, usize)> {
     let mut out = Vec::new();
     let Ok(rd) = std::fs::read_dir(dir) else {
         return out; // 目录不存在 = 空(第一次跑)
@@ -201,7 +197,7 @@ pub(crate) fn scan_dir_sync<K: DiskKey>(dir: &Path) -> Vec<(K, PathBuf, usize)> 
         let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        let Some(key) = DiskTier::<K>::key_of_file(name) else {
+        let Some(key) = parse_file(name) else {
             if name.ends_with(".tmp") {
                 // 崩在 rename 前的残件:删掉(它不是账的一部分)
                 let _ = std::fs::remove_file(&path);
@@ -214,8 +210,18 @@ pub(crate) fn scan_dir_sync<K: DiskKey>(dir: &Path) -> Vec<(K, PathBuf, usize)> 
     out
 }
 
+/// 同步扫描 KV 内容目录（boot 一次；键解析规则归 store）。
+pub(crate) fn scan_kv_dir_sync(dir: &Path) -> Vec<(owl_store::ChainHash, PathBuf, usize)> {
+    scan_dir_with(dir, owl_store::kv_disk_key_of_file)
+}
+
+/// 同步扫描快照内容目录。
+pub(crate) fn scan_snap_dir_sync(dir: &Path) -> Vec<(owl_store::SnapKey, PathBuf, usize)> {
+    scan_dir_with(dir, owl_store::snap_disk_key_of_file)
+}
+
 /// 扫一个目录里的 **`.idx` 索引文件**(S6.1;`(键, 路径)`)。名字形状 === `.bin` 的键规则。
-pub(crate) fn scan_index_sync<K: DiskKey>(dir: &Path) -> Vec<(K, PathBuf)> {
+pub(crate) fn scan_index_sync(dir: &Path) -> Vec<(owl_store::ChainHash, PathBuf)> {
     let mut out = Vec::new();
     let Ok(rd) = std::fs::read_dir(dir) else {
         return out;
@@ -232,7 +238,7 @@ pub(crate) fn scan_index_sync<K: DiskKey>(dir: &Path) -> Vec<(K, PathBuf)> {
             let _ = std::fs::remove_file(&path); // 崩在 rename 前的残件
             continue;
         }
-        if let Some(k) = K::parse_stem(stem) {
+        if let Some(k) = owl_store::kv_disk_key_of_file(&format!("{stem}.bin")) {
             out.push((k, path));
         }
     }

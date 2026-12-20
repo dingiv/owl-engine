@@ -11,7 +11,24 @@
 
 **它是账本 + 策略状态机，不是 I/O 层**：只出 `plan_*` 描述（要搬哪些块、
 腾多少、丢谁），由 engine 执行真正的 DMA/文件读写，成功后 engine 把**实际结果**
-交回 `commit_*` 改账。没有 open/commit/abort 事务，没有回滚日志。
+回报给同一生命周期入口，由 store 内部 `commit_*` 改账（engine 不直接调用 `commit_*`
+修改 store 状态）。没有 open/commit/abort 事务，没有回滚日志。
+
+> **容量/预算/规划唯一所有权（2026-12-22 用户裁决，硬边界）**
+> - **store 管全部容量与规划**：boot 池容量/上限、显存预算、准入 floor/ctx/reserved/alloc、
+>   复用面/cap/lazy 策略、快照槽位/布局预算、victim/淘汰顺序/保护面、放不下时移/丢什么、
+>   从哪层到哪层/移多少、GDN/MTP/草稿池/磁盘配额与维护策略——全部在 store 内计算并决策。
+> - **engine 不算容量、不编排策略、不主动改 store**：engine 只上报事实（实测设备/模型/配置/
+>   请求/位置/图像等）、提出生命周期钩子、执行物理 I/O（DMA/swap/文件/图发射）、回报实际结果。
+>   store 在钩子内回答"够不够；不够时下一步移什么、去哪、多少、谁走"；engine 不得直接调用
+>   `commit_*` / `attach_*` / `set_*` / `plan_*` 等碎接口拼装或修改 store 状态。
+> - **不得公开裸容量算式/预算拼装件**：`auto_pool_tokens` / `pool_cap` / `pool_fixed_terms` /
+>   `PoolTokenTerms` / `PoolFixedTerms` / `BudgetInputs` 之类只能作为 store 内部实现或
+>   粗粒度 boot 规划钩子的内部细节，不得作为公开 API 让 engine 自己算/拼。
+> - **boot 也一样**：engine 上报不可变事实 → store 纯 boot 规划入口返回容量/页数/预算计划
+>   （或拒绝）→ engine 仅按计划做物理分配并回报实际几何 → store 开账/校验。
+> - 只要某个函数/类型是在帮 engine 计算容量、预算、上限、victim、重试或多个 plan/commit 步骤，
+>   它就不属于 `owl_store` 的公开面。详见 `docs/arch/store-收口与统一交互链路-设计.md` §0。
 
 ## 结构(裁决②:两域独立 + 一层关系)
 
@@ -197,15 +214,20 @@ A/B/C 三会话轮转          tools/fixture/snap_recall.py perf
 
 场景拓扑、判据与 2026-12-04 实测数据见 `tests/README.md` §七。
 
-### 现行 API（2026-11-18）
+### 现行 API（2026-12-22 硬边界之后）
 
 ```text
-store plan_*      纯 host 描述：要搬哪些块 / 腾多少 / 丢谁
+engine 报事实 + 提生命周期钩子（统一 gateway）
     ↓
-engine I/O        真正的 swap / dtoh / htod / 文件读写
+store 在钩子内规划/判断（纯 host，无 I/O）→ 返回决策与动作（够不够；移什么/去哪/多少/谁走）
     ↓
-store commit_*    engine 报“实际完成了什么”，store 只按实际结果改账
+engine 只执行物理 I/O（swap / dtoh / htod / 文件读写）并回报实际结果
+    ↓
+store 在生命周期入口内部落账（engine 不直接调用 commit_* / plan_* 改账）
 ```
+
+> 历史小节中“engine 调 plan_*/commit_*”的描述仅用于理解底层分层；**对 engine 的接口约束以
+> `docs/arch/store-收口与统一交互链路-设计.md` §0（2026-12-22）为准**。
 
 例子：
 

@@ -3,7 +3,69 @@
 > 配套阅读：`docs/arch/引擎启动与新请求执行链路-calltree.md`（两条端到端链路）。
 > 结论先行：**接口太多只是表象；根因是 engine 把 store 当成一组 plan/begin/commit 原语在用，
 > 自己编排状态机与策略循环。** 收口方向 = store 提供少量**生命周期动词**（内部封装决策与
-> 资源预留），engine 只执行设备/文件 I/O 并把实际结果交回；所有运行态交互经同一 gateway。
+> 资源预留），engine 只上报事实/提钩子、执行设备/文件 I/O，并把实际结果回报给同一生命周期入口；
+> 由 store 自行落账。所有运行态交互经同一 gateway，engine 不直接调用 commit/plan 原语。
+
+## 0. 容量/预算/规划所有权（硬边界，2026-12-22 用户裁决）
+
+> 这是本仓架构的一票否决条款。任何新接口、新功能、重构、修 bug 都必须先满足本节；
+> 与本节冲突的既有代码必须回收/返工，不得再以"只收敛类型导出"或"只改函数名"代替。
+
+1. **容量、预算、分配、规划全部归 store。**
+   - 包括但不限于：池容量/上限与自动容量、逐 token/固定项容量账、启动显存预算、
+     准入地板/上下文/预留/分配面、复用面与 cap、lazy/部分驻留策略、快照布局与槽位预算、
+     victim/保护面/淘汰顺序、放不下时移/丢什么、从哪层移到哪层、移多少、MTP/GDN/草稿池容量、
+     磁盘配额/淘汰/检查点/维护策略。
+   - 这些都属于"当前机器状态 + 全局资源账"的决策。唯一负责任的模块是 `owl-store`。
+   - **任何容量算式不得在 engine 侧计算或拼装**；engine 不得决定阈值、上限、优先级、victim、
+     重试次数或成本/收益比较。store 也不得把这些算式作为公开 API 交回给 engine 自行执行。
+
+2. **engine 只报事实、提生命周期钩子、执行物理动作、回报实际结果。**
+   - 允许的输入是事实：模型/请求/配置/设备实测数字、token/位置/图像/页表等；
+   - engine 只提出语义钩子（例如：新请求准入、turn 启动/推进、状态槽位需求、会话释放、空转维护、
+     压力维护、召回/下沉/溢写/回灌），不得自己编排 plan→begin→commit 状态机；
+   - store 在钩子内回答：**够不够**；不够时**下一步做什么**（移动哪些内容、从哪层到哪层、
+     多少、保留/丢弃谁）；以及本次需要 engine 执行的动作；
+   - engine 只做无法由 store 做的物理动作（GPU DMA/swap、设备槽置清、文件读写、图发射），
+     然后把**实际结果**交回同一生命周期入口；由 store 更新自己的账。
+
+3. **engine 不得主动修改 store 模块的状态。**
+   - 禁止 engine 直接调用 `commit_*` / `attach_*` / `set_*` / `drop_*` / `plan_*` 去拼装、提交或
+     改写 store 账本和策略状态；
+   - 禁止 engine 先拆读 store 账本/预算，再在 engine 本地循环重试提交；
+   - 唯一允许的交互面是 `StoreRuntime/StoreHook` 这类统一 gateway 的生命周期钩子与只读报告；
+     store 在 gateway 内部自行完成决策、事务边界外的预留/回滚与实际结果落账；
+   - 运行期生产代码中，非 gateway 模块零 store 决策/修改调用。
+
+4. **Boot 也不能把容量规划留在 engine。**
+   - 现有启动顺序是"engine 先分池/捕获，再 `Store::new` 开账"；这不能成为 engine 自行算容量的理由。
+   - 正确形状：engine 收集不可变事实（设备实测 free/total/live、模型几何、量化、规格、配置、图 slab
+     预留等），交给 store 的**纯 boot 容量规划入口**；store 返回确定的池容量/页数/预算计划与
+     是否可服务/拒绝理由；engine 只按计划做物理分配，随后把实际几何回报给 store 开账/校验。
+   - 禁止把 `auto_pool_tokens` / `pool_cap` / `pool_fixed_terms` 这类裸容量算式作为公开面让 engine
+     自己组装；它们必须收进 store 的 boot 规划入口内部。
+
+5. **钩子交互契约（固定形状）。**
+   ```text
+   engine: 报事实 + 提出某生命周期钩子
+      ├─ store: 只读判断/规划 → 返回决策 + 下一步动作（够/不够；移什么、去哪、多少、谁走）
+      ├─ engine: 只执行物理 I/O / 图动作
+      └─ engine: 回报实际结果 → store 自行落账 / 给出下一拍动作（需要时由 engine 再问）
+   ```
+   - 一次调用不得要求 engine 自己来回复现策略循环；多步动作由 store 以明确计划/阶段返回，
+     engine 只按序执行并回报实际结果。
+   - `plan_*` 如保留命名，必须是 store 内部纯查询；engine 不得用它来编排第二套容量/淘汰逻辑。
+   - 诊断/只读报告与生产决策接口分离；报告不是决策入口。
+
+6. **违反后果（评审硬门）。**
+   - 凡出现下列任一形态一律返工：
+     - engine 计算容量/预算/上限/槽需求/floor/ctx/reserved/alloc/复用 cap/victim/重试策略；
+     - engine 为某容量问题在本地拼多轮 plan/commit 循环；
+     - 公开导出裸容量/预算算式或碎 DTO 让 engine 自己组合（如把 `PoolPlan` 的方法改成自由函数
+       `auto_pool_tokens`、暴露 `pool_cap`/`pool_fixed_terms`/预算输入包）；
+     - engine 在非 gateway 模块直接修改 store 账本或策略状态。
+
+---
 
 ## 1. 审计现状（HEAD `cb6ba520` + 本轮第一刀前）
 
@@ -29,7 +91,7 @@
 
 | 链路节点 | 应由 store 决定的 | 应由 engine 做的 | 现状问题 |
 |---|---|---|---|
-| Boot 装配/接盘 | 几何/预算账、快照与 KV 布局账、盘上内容 adopt/裁剪/会话恢复计划 | 选卡、物理分配、图捕获、按 store 名单删文件 | Store 打开在池/图捕获之后；boot 期策略只能在 Store 打开后走 plan/commit，打开前只能作为不可变输入 |
+| Boot 装配/接盘 | 容量/预算规划（含 `Store::new` 前由纯 boot planner 给出池容量/页数计划）、几何/预算账、快照与 KV 布局账、盘上内容 adopt/裁剪/会话恢复计划 | 收集并上报事实、选卡、按 store 计划做物理分配、图捕获、按 store 名单删文件并回报实际几何 | Store 打开在池/图捕获之后；**容量规划仍须在 store 侧纯 boot planner 完成**，不能把 `auto_pool_tokens`/`pool_cap` 等裸算式交给 engine 自己算 |
 | 请求进入 submit / queue | 会话身份重合、前缀复用估值、快照布局/保留/drop 票 | 分词/模板/图像视频 pad、入队、执行释放 | submit 阶段已 `commit_turn_snap_layout` + 释放旧键；queue 又通过 `plan_queued_prefix` 刷新；同一请求被多套入口处理 |
 | 准入 | 地板/保留/分配面、回收阶段（EvictThen/ColdReclaim/ForceRebuild/Queue/Reject）、提交 Grant/行 | 执行 store 给出的回收与 I/O、commit 实际结果 | engine `plan_admission_start` 自己算 `ctx/reserved/alloc/floor` 并编排 recovery loop 与多次重试 |
 | turn start / prefix / leave-gap | 复用面、快照恢复键、布局、leave-gap 映射/rekey/drop、MTP 链预留、启动槽需求 | 执行设备槽分配、swap/盘操作、写块表 | engine `plan_prefix_reuse` 自己算 cap/max_hit/lazy seed 且末尾直接 `commit_session_prefix`；`plan_image_leave_gap` 大量 store 查询与 commit 混在 engine；`ensure_start_chain` 本地算槽并多轮强制腾位 |
@@ -51,10 +113,14 @@ engine 运行面（scheduler/admission/exec/memory）  ──只调──▶  St
                                                         ▼
                                             device/file I/O 由 engine 顶层函数执行
                                                         │
-                                                        └─ 实际结果回来 commit / abort（无事务对象）
+                                                        └─ 实际结果回报同一生命周期入口 → store 内部落账（engine 不直接 commit/abort）
 ```
 
 ### 3.2 `Store` 公开接口的目标形状
+
+> 这些是 **gateway 内部/生命周期动词**的目标形状，不是允许 engine 任意模块直接伸进去的碎 API；
+> engine 只经统一 gateway 提钩子/回报实际结果，store 在钩子内自行改账。公开裸容量算式（如
+> `auto_pool_tokens`/`pool_cap`/`pool_fixed_terms`）不属于公开面。
 
 保留的公开面只分四类：
 
@@ -81,6 +147,17 @@ engine 运行面（scheduler/admission/exec/memory）  ──只调──▶  St
 - 新加接口必须是“生命周期动词/一个 begin + 一个 commit”，不再往 `Store` 上加裸 getter 或碎原语。
 
 ## 4. 迁移顺序与已落第一刀
+
+### 立即返工（2026-12-22 用户裁决后必须先做）
+
+此前把 `PoolPlan::auto_tokens` 改成公开自由函数 `auto_pool_tokens`、并公开 `pool_cap` /
+`pool_fixed_terms` / `PoolTokenTerms` / `PoolFixedTerms` / `BudgetInputs` / `MemoryPlanBoot`
+供 engine 在 `StatePool::alloc` 拼容量，**属于错误方向的收口**。必须先改为：
+- store 内部完成 boot 池容量规划（一个粗粒度规划入口，输入事实、输出确定计划/拒绝）；
+- engine `StatePool::alloc` 只执行 store 返回的容量计划，不再计算任何容量/预算；
+- 删除这些裸算式/预算组件类型的 root 导出，engine 不再按分量拼装。
+
+随后按下列顺序继续迁移；每项完成都以第 0 节硬门与 `Store` 公开面收敛为验收。
 
 ### Phase A（本轮已落，行为保持）：transfer 的 plan+begin 合并 + 宿主让位策略收口到 store
 
@@ -144,4 +221,4 @@ engine 运行面（scheduler/admission/exec/memory）  ──只调──▶  St
 - 把剩余仅供 engine 内部使用的 `Store::*` 改 `pub(crate)` 或收进生命周期动词；
 - 静态门：`rg 'memory\.bank\.' crates/engine/src` 只允许出现在 `running/store_runtime.rs`
   （诊断/测试显式白名单）；engine 其它模块不得出现 `plan_*` 直接调用；
-- 每个新行为必须在对应 calltree 节点上标注“store 决策 / engine I/O / commit”。
+- 每个新行为必须在对应 calltree 节点上标注“store 决策/落账 / engine I/O 与回报结果”；engine 不直接修改 store。

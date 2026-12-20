@@ -53,12 +53,12 @@ impl<D: DeviceClient> Engine<D> {
 
     /// 会话账观测（已入 KV 的 token 数；None = 会话不存在）。
     pub fn session_len(&self, id: u64) -> Option<usize> {
-        self.store.session_tokens(id).ok().map(<[u32]>::len)
+        self.store.session_view(id).ok().map(|s| s.tokens.len())
     }
 
     /// 会话 token 账（诊断/门面：prompt + 已生成，逐 token）。
     pub fn session_token_ids(&self, sid: u64) -> Option<Vec<u32>> {
-        self.store.session_tokens(sid).ok().map(<[u32]>::to_vec)
+        self.store.session_view(sid).ok().map(|s| s.tokens.to_vec())
     }
 
     /// store 报告面（三层 + 两个账域 + 保留/弹性/可动面）。
@@ -66,17 +66,23 @@ impl<D: DeviceClient> Engine<D> {
         self.store.store_report()
     }
 
-    /// 状态快照域淘汰序预览（诊断面；与容量调度同一份判据）。
-    pub fn snap_evict_preview(
-        &self,
-        limit: usize,
-    ) -> owl_store::StoreResult<Vec<owl_store::SnapEvictPreview>> {
-        self.store.snap_evict_preview(limit)
-    }
-
     /// L1 会话资产只读投影（`/debug/vram` 的 sessions 面；零副作用）。
     pub fn session_assets(&self) -> Vec<crate::SessionAssets> {
-        self.store.session_assets()
+        self.store
+            .session_assets()
+            .into_iter()
+            .map(|a| crate::SessionAssets {
+                id: a.id,
+                history_len: a.history_len,
+                tail_snap: a.tail_snap,
+                tail_at: a.tail_at,
+                msg_snaps: a.msg_snaps,
+                msg_snap_roles: a.msg_snap_roles,
+                msg_snap_keys: a.msg_snap_keys,
+                local_chain: a.local_chain,
+                last_use: a.last_use,
+            })
+            .collect()
     }
 
     /// KV 块账房报告（槽/缓存/宿主/搬运计数 + 可动面）。

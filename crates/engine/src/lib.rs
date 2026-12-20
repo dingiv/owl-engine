@@ -122,9 +122,8 @@ pub use sched::turn::TurnLedger;
 pub use engine::{DeviceSet, Engine, Telemetry, TokenizeReply};
 pub use service::{
     BatchStatsSnapshot, BootSpec, Booted, DeviceOpts, DiagSnapshot, EngineClient, EngineService,
-    QueueFacts, ServiceExit, StepGate, StreamEvent,
+    QueueFacts, ServiceExit, SessionAssets, StepGate, StreamEvent,
 };
-pub use owl_store::SessionAssets;
 pub use parallel::{TpEngine, TpOpts, TpStaging};
 pub use sched::turn::{TurnEvent, TurnImage, TurnOpts, TurnSampler, TurnSpec, TurnVideo};
 

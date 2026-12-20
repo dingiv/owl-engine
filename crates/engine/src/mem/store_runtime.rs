@@ -102,7 +102,7 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
     /// **状态快照域就位**（原 H7 三段直呼）：Gpu 直接命中；Host/Disk 先找槽再回灌。
     /// 返回的槽号经 `StoreOutcome.state_slot` 交给调用方。
     async fn store_state_resident(&mut self, key: owl_store::SnapKey) -> Result<StoreOutcome> {
-        let slot = match self.engine.store.snap_locate(key) {
+        let slot = match self.engine.store.snapshot_view(key).tier {
             Some(owl_store::Tier::Gpu) => {
                 let slot = self.snap_device_slot(key)?;
                 // 使用即触达(store 出序的真源)
@@ -219,7 +219,7 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
         if capture == Some(SnapDurability::Transient) {
             if let Some(old) = active_last_snap {
                 if old != key
-                    && self.engine.store.snap_durability(old) == Some(SnapDurability::Transient)
+                    && self.engine.store.snapshot_view(old).durability == Some(SnapDurability::Transient)
                 {
                     if turn_id != 0 {
                         self.engine.store.clear_turn_active_last_snap(turn_id)?;
@@ -268,8 +268,8 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                 let Some(victim) = order.into_iter().find(|v| {
                     *v != key
                         && !hard0.contains(v)
-                        && !self.engine.store.snap_has_any_turn_holder(*v)
-                        && self.engine.store.snap_durability(*v) == Some(SnapDurability::Durable)
+                        && !self.engine.store.snapshot_view(*v).has_any_turn_holder
+                        && self.engine.store.snapshot_view(*v).durability == Some(SnapDurability::Durable)
                         && self.engine.device.dev.pool.snap_slot_of(*v).is_some()
                 }) else {
                     break;
@@ -317,7 +317,7 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                             owl_shared::log_warn!("test", "故障注入:删 capture victim 失败: {e}");
                         }
                     }
-                    let victim_durability = self.engine.store.snap_durability(victim);
+                    let victim_durability = self.engine.store.snapshot_view(victim).durability;
                     // **Transient 捕获绝不碰 Durable**：只接受 Transient
                     // 受害者（旧瞬态已在上方替换；其余受保护/他 turn 跳过），
                     // 否则把候选钉出保护面继续找；找不到就跳过本次捕获。
@@ -337,7 +337,7 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                         continue;
                     }
                     // A3：池内 LRU 兜底可能越过 store 序，先看 Turn 硬 pin。
-                    let pinned = self.engine.store.snap_has_any_turn_holder(victim);
+                    let pinned = self.engine.store.snapshot_view(victim).has_any_turn_holder;
                     if pinned {
                         let current_last = turn_id != 0 && active_last_snap == Some(victim);
                         if allow_supersede && current_last && victim != key {
@@ -389,7 +389,7 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                     let used0 = self.engine.device.snap_used();
                     // **restore 专属压力保洁**：capture 走单槽精确处理，不做整池
                     // housekeeping（否则会在请求路径上搬无关 Durable 快照）。
-                    let snap_bytes = self.engine.store.snap_file_bytes();
+                    let snap_bytes = self.engine.store.store_facts()?.snap_file_bytes;
                     if capture.is_none() && snap_bytes > 0 {
                         let applied = self
                             .pool()
@@ -513,7 +513,7 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
         if release.kind == ReleaseKind::TurnEnd {
             // **S6.1：盘上链索引**（内容可能还没溢写 ⇒ boot 按内容截断）。
             // 会话账此刻仍在（turn 终局不再抹账）。
-            if self.engine.device.paged() && self.engine.store.disk_enabled() {
+            if self.engine.device.paged() && self.engine.store.store_facts()?.disk_enabled {
                 let (toks, tags) = self
                     .engine
                     .store
@@ -746,8 +746,8 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
         // **新链身份**校验（`s.block_hashes[idx]`），否则删除起点页从宿主回灌
         // 会被 store 的 `patch_block_slots` 判「身份不符」而致命退服。
         let patch_hashes: Vec<owl_store::ChainHash> = {
-            let session_hashes = self.engine.store.session_block_hashes(req.session)?;
-            load_patch_hashes(session_hashes, &req.blocks)?
+            let view = self.engine.store.session_view(req.session)?;
+            load_patch_hashes(view.block_hashes, &req.blocks)?
         };
         let t_stage = std::time::Instant::now();
         let ledger0 = {
@@ -757,7 +757,7 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                 k.slots_free,
                 k.cached_blocks,
                 k.host_blocks,
-                self.engine.store.kv_disk_resident_count(),
+                self.engine.store.store_facts()?.kv_disk_resident_count,
                 k.evicted
             )
         };
@@ -782,7 +782,7 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
             .open_load_grants(req.turn, need_slots, load_bytes)?;
         let mut applied = owl_store::Applied::default();
         // 设备槽先腾够：`Need.slots` 是需求，`plan_capacity` 会按当前 free 折算缺口。
-        if self.engine.store.slots_free() < need_slots {
+        if self.engine.store.store_facts()?.slots_free < need_slots {
             // **本批待回灌链必须进保护面**：腾设备槽时若按默认“可启动队列”
             // 保护面，计划会把本批宿主块挑成 victim（Host/Disk/Drop），
             // 随后的 `plan_onload` 必撞 `身份未登记:块 … 不在宿主层`。
@@ -849,10 +849,11 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                     Err(e) => return Err(e.into()),
                 }
             }
+            let available = self.engine.store.store_facts()?.slots_free as u64;
             plan.ok_or_else(|| ModelError::PoolExhausted {
                 pool: format!("KV 回灌槽(批 {} 块)", chains.len()),
                 needed: chains.len() as u64,
-                available: self.engine.store.slots_free() as u64,
+                available,
             })?
         };
         let d_plan = t_plan.elapsed();
@@ -861,7 +862,7 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
             .engine
             .device
             .swap_all_ranks(
-                self.engine.store.world().max(1),
+                self.engine.store.store_facts()?.world.max(1),
                 owl_iface::contract::SwapDir::In,
                 &pieces,
                 table,
@@ -909,10 +910,10 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
             chains.len(),
             loaded_blocks,
             ledger0,
-            self.engine.store.slots_free(),
+            self.engine.store.store_facts()?.slots_free,
             self.engine.store.kv_stats().cached_blocks,
             self.engine.store.kv_stats().host_blocks,
-            self.engine.store.kv_disk_resident_count()
+            self.engine.store.store_facts()?.kv_disk_resident_count
         );
         let patches: Vec<(usize, owl_store::ChainHash, u32)> = req
             .blocks

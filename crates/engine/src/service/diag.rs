@@ -124,7 +124,7 @@ pub struct DiagSnapshot {
     /// 窗内未归还块数
     pub open_window_blocks: usize,
     /// 状态腿淘汰序预览（前 8 条；会话感知淘汰的可观测面）
-    pub snap_evict: Vec<owl_store::SnapEvictPreview>,
+    pub snap_evict: Vec<SnapEvictPreview>,
     /// L1 会话资产投影（每会话的 tail 快照 / 消息边界；2026-11-12）
     pub sessions: Vec<crate::SessionAssets>,
     /// 默认池账（逐 rank）：(used, used_high, reserved, reserved_high)。
@@ -136,6 +136,44 @@ pub struct DiagSnapshot {
     pub device: Result<(u64, u64), String>,
     /// **逐 rank 设备显存实况**（TP2 闭合账；`device` 是 rank0 兼容面）。
     pub devices: Vec<(u8, Result<(u64, u64), String>)>,
+}
+
+/// 状态快照域淘汰序预览（engine 诊断投影；字段与 store 计划输出同源）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SnapEvictPreview {
+    /// 快照键。
+    pub key: owl_store::SnapKey,
+    /// 会话归属(0 = 无)。
+    pub session: u64,
+    /// 边界块号(同会话内深者先走)。
+    pub depth: usize,
+    /// 是否为生成段(逐出即丢)。
+    pub transient: bool,
+    /// 持久角色（Tail / History；Transient 看 `transient`）。
+    pub role: owl_store::SnapRole,
+}
+
+/// L1 会话资产只读投影（engine 诊断投影；字段与 store 会话账同源）。
+#[derive(Clone, Debug)]
+pub struct SessionAssets {
+    /// 会话 id。
+    pub id: u64,
+    /// 会话历史长度(token）。
+    pub history_len: usize,
+    /// 本会话的尾锚点快照(L1 资产;`None` = 无/已逐出)。
+    pub tail_snap: Option<owl_store::SnapKey>,
+    /// 尾锚点 offset（页对齐 token）。
+    pub tail_at: Option<usize>,
+    /// 持久快照布局点（Tail + History；升序）。
+    pub msg_snaps: Vec<usize>,
+    /// 与 `msg_snaps` 同序的角色。
+    pub msg_snap_roles: Vec<owl_store::SnapRole>,
+    /// 与 `msg_snaps` 同序的快照键。
+    pub msg_snap_keys: Vec<Option<owl_store::SnapKey>>,
+    /// 是否为 leave-gap 后的本地链（仅 turn 内）。
+    pub local_chain: bool,
+    /// LRU 触达时钟(越小越老）。
+    pub last_use: u64,
 }
 
 /// 合批事实（与 [`DiagSnapshot`] 同刻取）
@@ -284,7 +322,18 @@ pub async fn snapshot<D: DeviceClient>(running: &mut Engine<D>) -> crate::Result
         .find(|(rank, _)| *rank == 0)
         .map(|(_, r)| r.clone())
         .unwrap_or_else(|| Err("mem_info: 无 rank0 读数".into()));
-    let snap_evict = running.store.snap_evict_preview(8)?;
+    let snap_evict: Vec<SnapEvictPreview> = running
+        .store
+        .snap_evict_preview(8)?
+        .into_iter()
+        .map(|p| SnapEvictPreview {
+            key: p.key,
+            session: p.session,
+            depth: p.depth,
+            transient: p.transient,
+            role: p.role,
+        })
+        .collect();
     let sessions = running.session_assets();
     let batch = {
         let (facts, cap) = running.capacity_probe()?;

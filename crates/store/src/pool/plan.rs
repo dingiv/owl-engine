@@ -781,7 +781,7 @@ impl PoolPlan {
 ///
 /// 返回 `(pool_tokens, overcommit_path)`。`Err` = 非超卖档连单请求都装不下
 /// （boot 应当响亮拒，不许静默缩 ctx）。
-pub fn auto_pool_tokens(
+pub(crate) fn auto_pool_tokens(
     seq_tokens: usize,
     sessions: usize,
     cap_tokens: usize,

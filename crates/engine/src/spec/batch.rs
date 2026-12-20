@@ -66,7 +66,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                     ),
                 });
             }
-            let chain = self.store.session_block_table(p.sid)?.to_vec();
+            let chain = self.store.session_view(p.sid)?.block_table.to_vec();
             let need = (p.pos + rows_per).div_ceil(page).max(1);
             if chain.len() < need {
                 return Err(ModelError::Msg(format!(
@@ -906,7 +906,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             let rows_per = depth + 1;
             let mut chains: Vec<(usize, usize, u64, Vec<u32>)> = Vec::new();
             for (_, p) in preps.iter() {
-                let chain = self.store.session_block_table(p.sid)?.to_vec();
+                let chain = self.store.session_view(p.sid)?.block_table.to_vec();
                 chains.push((p.pos, p.gdn_slot, p.sid, chain));
             }
             for (i, (pos, gslot, sid, chain)) in chains.iter().enumerate() {

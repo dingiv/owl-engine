@@ -44,9 +44,7 @@ use owl_models::TensorOps;
 type Result<T> = std::result::Result<T, ModelError>;
 
 pub use budget::{budget_clamp, _MIN_GEN_TOKENS};
-pub(crate) use budget::{
-    chain_alloc_tokens, generation_target_for, needs_consolidation, GenerationKind,
-};
+pub(crate) use budget::needs_consolidation;
 pub(crate) use error::SubmitError;
 pub(crate) use ttft_gate::{budget_ms, new_tokens};
 pub(crate) use phases::{

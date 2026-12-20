@@ -333,9 +333,6 @@ impl TurnLedger {
     }
 
 
-    pub(crate) fn queued_session_ids(&self) -> impl Iterator<Item = u64> + '_ {
-        self.queue.iter().map(|t| t.session_id)
-    }
 }
 
 impl Default for TurnLedger {

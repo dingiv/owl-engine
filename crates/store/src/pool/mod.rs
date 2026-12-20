@@ -4,12 +4,17 @@
 //! `report/`、`select/`；本模块只定义组合根与跨域入口。
 
 mod boot;
+mod boot_plan;
 mod facts;
 mod leave_gap;
 pub mod plan;
 #[cfg(test)]
 mod tests;
 
+pub use boot_plan::{
+    BootPoolFacts, BootPoolPlan, BootWorkspaceFacts, BootWorkspacePlan, index_cadence,
+    plan_boot_pool, plan_boot_workspace,
+};
 pub use facts::StoreFacts;
 pub use leave_gap::{GapPageLayout, GapRestore, TextDelete};
 pub use plan::MemoryPlan;
@@ -142,4 +147,6 @@ pub struct Store {
     pub(crate) moe_audit: Option<crate::moe::audit::MoeAudit>,
     /// **store 自持的 active/queued turn 快照状态**（engine 只报生命周期事实）。
     pub(crate) turn_gate: crate::session::turn_gate::TurnGateState,
+    /// **准入几何**（boot 注入；floor/ctx/reserved/alloc 由 store 推导）。
+    pub(crate) admission_geometry: Option<crate::policy::AdmissionGeometry>,
 }

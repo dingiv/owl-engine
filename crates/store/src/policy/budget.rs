@@ -590,30 +590,6 @@ pub(crate) struct PoolFixedInputs {
     pub replay_snapshot: bool,
 }
 
-/// 编译治理器之后的固定分配项（公开唯一入口；不再暴露裸输入包）。
-#[allow(clippy::too_many_arguments)]
-pub fn pool_fixed_terms(
-    gdn_layers: usize,
-    gdn_slots: usize,
-    gdn_slot_elems: usize,
-    gdn_elem_bytes: usize,
-    snap_device_slots: usize,
-    draft_ring_bytes: usize,
-    spec_snapshot: bool,
-    replay_snapshot: bool,
-) -> PoolFixedTerms {
-    PoolFixedTerms::from_inputs(PoolFixedInputs {
-        gdn_layers,
-        gdn_slots,
-        gdn_slot_elems,
-        gdn_elem_bytes,
-        snap_device_slots,
-        draft_ring_bytes,
-        spec_snapshot,
-        replay_snapshot,
-    })
-}
-
 /// 治理器之后的固定分配项(全部是真实分配,不含图 slab / warmup)。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PoolFixedTerms {
@@ -707,30 +683,6 @@ pub struct PoolCap {
     pub target_cap_bytes: i64,
     /// 实际使用的 live 基线(仅旧口径参考)。
     pub live_baseline_bytes: u64,
-}
-
-/// **池容量上限（公开唯一入口）**：收集显式事实，返回 `None` = 治理禁用。
-///
-/// 口径与内部 `pool_cap_tokens` 同源；engine 只报实测数字，不再持有输入包。
-#[allow(clippy::too_many_arguments)]
-pub fn pool_cap(
-    card_total_bytes: u64,
-    card_free_bytes: u64,
-    live_baseline_bytes: u64,
-    vram_budget: f64,
-    reserve_bytes: u64,
-    fixed_after_bytes: usize,
-    per_token_bytes: usize,
-) -> StoreResult<Option<PoolCap>> {
-    pool_cap_tokens(PoolCapInputs {
-        card_total_bytes,
-        card_free_bytes,
-        live_baseline_bytes,
-        vram_budget,
-        reserve_bytes,
-        fixed_after_bytes,
-        per_token_bytes,
-    })
 }
 
 /// 计算池 token 上限;返回 `None` = 治理禁用。

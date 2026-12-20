@@ -19,7 +19,7 @@ use owl_iface::contract::{Bytes, DeviceClient, Dtype, ModelError, VramSnapshot};
 use owl_models::interpreters::eval_ops;
 use owl_models::module::kv_paged_policy;
 use owl_models::TensorOps;
-use owl_store::{PoolFixedTerms, PoolTokenTerms, SnapKey};
+use owl_store::SnapKey;
 
 use crate::spec::MtpRingPlan;
 
@@ -700,15 +700,6 @@ pub(crate) fn kv_per_tok_bytes(
 /// 设备状态块池(KV paged 池 / GDN 行 / 快照池 / 持久块表)。
 /// 治理对象(charter A1 味):S2 图档与执行器只经方法面触碰状态块,
 /// 不直摸块句柄。
-/// **prefill 瞬态预算**(代码派生;2048 chunk ⇒ 896MiB)。
-///
-/// 线性项 = `chunk × 11/32 MiB`(实测 ≈0.344 MiB/tok);192MiB 覆盖图执行
-/// 尾差、分配器/碎片。改 chunk 自动跟随,不需要每档手配。
-pub(crate) fn prefill_transient_mb(chunk_tokens: usize) -> u64 {
-    // 单一产地 = shared（cuda 的 vram-guard 也读同一算式）。
-    owl_shared::config::memory::prefill_transient_mb(chunk_tokens)
-}
-
 /// 池装配计划(engine run 从 knobs/spec_mode 派生;显式依赖律的
 /// 参数对象 —— 原散列布尔/数值参数群收编:量化 = KvQuant 枚举,
 /// 投机形态 = SpecMode 枚举,互斥语义由派生保证,调用点零自洽负担)
@@ -794,12 +785,6 @@ pub(crate) struct PoolPlan {
     pub vram_budget: f64,
     /// 单值总预留 MiB(图执行/warmup/碎片;prefill 瞬态另算)
     pub vram_activation_reserve: u64,
-    /// **prefill 瞬态预算 MiB**(**代码派生，不配置**)。
-    ///
-    /// 口径 = `chunk × 11/32 + 192`(2048 chunk ⇒ 896MiB)。192 覆盖图执行
-    /// 超出 `vram_activation_reserve` 的尾差、分配器/碎片;池 = `cap − 本值/per_tok`。
-    /// 不再从配置读取;改 `prefill_chunk` 自动跟随。
-    pub prefill_transient_mb: u64,
     /// **选择层视图块表槽**(B-2;`OWL_COVERAGE_PROBE=1` = 召回点探针档)。
     /// true ⇒ 主池多分配一个 `[1, nb]` 的视图页表块(内容 = **选中块**的物理页
     /// 按时间序;每召回点重写),与全量块表 `bt` **并存**(两者都要在场:
@@ -1703,11 +1688,6 @@ impl DraftPoolGeom {
         DraftPoolGeom { layers, hkv, hd }
     }
 
-    /// 逐 token 字节(K+V 两张量 × 层数 × 头 × hd × elem)
-    fn per_tok_bytes(self, elem: usize) -> usize {
-        self.layers * 2 * self.hkv * self.hd * elem
-    }
-
     /// 单层池元素数(页口径:K/V 同形,dtype 由调用方按池量化定)
     fn layer_elems(self, nb: usize, page: usize) -> usize {
         nb * self.hkv * self.hd * page
@@ -1722,81 +1702,6 @@ const DRAFT_POOL: DraftPoolGeom = DraftPoolGeom {
     hkv: 8,
     hd: 128,
 };
-
-/// **逐 token 线性项**(模型几何 → store 预算项)。
-///
-/// `draft_elem` = `Some(池 elem 字节)` 当且仅当 DFlash2 档(草稿池按 token 线性;
-/// 页取整后略同)。**elem 来自 `KvQuant::size_bytes` 单一映射** —— 原先草稿池
-/// 项写死 2B,池改 fp8 时预算不会跟(= 声明没驱动算式)。
-#[allow(clippy::too_many_arguments)]
-fn per_tok_terms(
-    dims: &ModelDims,
-    n_full: usize,
-    kv_elem: usize,
-    draft_elem: Option<usize>,
-    draft_geom: Option<(usize, usize, usize)>,
-    mtp_kv_elem: Option<usize>,
-) -> PoolTokenTerms {
-    // 几何单源:配置/声明给的 `draft_geom` 优先(分片后),否则单卡缺省
-    let geom = draft_geom
-        .map(|(l, h, d)| DraftPoolGeom::from_geom(l, h, d))
-        .unwrap_or(DRAFT_POOL);
-    PoolTokenTerms::new(
-        n_full * 2 * dims.hkv * dims.hd * kv_elem,
-        draft_elem.map(|e| geom.per_tok_bytes(e)).unwrap_or(0),
-        // MTP 链 = **1 层 × full 几何 × (k+v)**;elem 由 `[spec] draft_kv_fp8` 定
-        mtp_kv_elem.map(|e| 2 * dims.hkv * dims.hd * e).unwrap_or(0),
-    )
-}
-
-
-/// **治理器之后的固定分配项**(模型几何 → store 预算项)。
-///
-/// 对账口径:真分配应等于 store 的 `PoolFixedTerms` 公式(`tests.rs` 用池
-/// 访问器逐项对账;访问器见 `StatePool::{gdn_row_bytes,snapshot_pool_bytes,
-/// draft_pool_bytes}`)。本预算在池分配之前就要算,故生产面不能读池。
-#[allow(clippy::too_many_arguments)]
-fn fixed_terms(
-    n_gdn: usize,
-    gdn_slots: usize,
-    gdn_slot_elems: usize,
-    snap_device_slots: usize,
-    draft_ring: usize,
-    spec_snap: bool,
-    replay_snap: bool,
-) -> PoolFixedTerms {
-    owl_store::pool_fixed_terms(
-        n_gdn,
-        gdn_slots,
-        gdn_slot_elems,
-        std::mem::size_of::<f32>(),
-        snap_device_slots,
-        draft_ring,
-        spec_snap,
-        replay_snap,
-    )
-}
-
-/// **`alloc_nb` 的两条判据**（纯函数，2026-12-13 B1）。
-///
-/// - `nb ≤ planned`（本段自算上限，超预算分配必 OOM）；
-/// - `nb ≥ floor`（非超卖档 = `ceil(seq_tokens/page)`；两段取 min 后装不下
-///   上下文 = 两卡显存差太大，必须响亮拒而不是让首个请求撞墙）。
-fn check_nb(nb: usize, planned: usize, floor: usize, seq_tokens: usize) -> Result<()> {
-    if nb < floor {
-        return Err(ModelError::Msg(format!(
-            "流水线池: 两段取 min 后 nb={nb} 页 < 本段上下文下限 {floor} 页\
-             （seq_tokens={seq_tokens}）—— 两卡显存差太大装不下 max_context_length；\
-             修法：降 [runtime].max_context_length，或让两段层数/量化更均衡"
-        )));
-    }
-    if nb > planned {
-        return Err(ModelError::Msg(format!(
-            "流水线池: 给定 nb={nb} 页 > 本段预算上限 {planned} 页（不允许超预算分配）"
-        )));
-    }
-    Ok(())
-}
 
 impl StatePool {
     /// **单逻辑块(页)的设备字节**(账/搬运长度真源,坑册 §42):Σ 全注意力层
@@ -2045,13 +1950,7 @@ impl StatePool {
         nb: usize,
     ) -> Result<StatePool> {
         let mut ctx = AllocCtx::build(dims, layer_types, layer_windows, plan, prefill_chunk)?;
-        let page = ctx.geom.page.max(1);
-        let floor = if ctx.plan.pool_overcommit {
-            1
-        } else {
-            ctx.seq_tokens.div_ceil(page)
-        };
-        check_nb(nb, ctx.geom.nb, floor, ctx.seq_tokens)?;
+        ctx.capacity.validate_shared_pages(nb)?;
         ctx.geom.nb = nb;
         ctx.geom.nb_kv = nb;
         Self::alloc_ctx(face, ctx).await
@@ -3295,6 +3194,7 @@ impl StatePool {
 /// (原实现里 `nb`/`page`/`paged` 在多处重复推导,新增一档就要同步多处)。
 struct AllocCtx<'a> {
     plan: &'a PoolPlan,
+    capacity: owl_store::BootPoolPlan,
     geom: PoolGeom,
     /// KV 池元素 dtype(量化枚举的单一映射)
     kv_dt: Dtype,
@@ -3310,7 +3210,7 @@ struct AllocCtx<'a> {
 }
 
 impl<'a> AllocCtx<'a> {
-    /// **决策 + 预算 + 几何**(原 `alloc` 的前半;无任何设备调用)。
+    /// **布局几何 + store 容量计划**(原前半:容量/预算已下沉 store;无设备调用)。
     fn build(
         dims: ModelDims,
         layer_types: &[bool],
@@ -3319,17 +3219,9 @@ impl<'a> AllocCtx<'a> {
         prefill_chunk: usize,
     ) -> Result<Self> {
         let seq_tokens = plan.seq_tokens;
-        // 布尔和稀泥废除(2026-10-10):量化 = KvQuant 枚举,投机形态 =
-        // SpecMode 枚举(快照/MTP 链/草稿池三件由 mode 派生,互斥不再靠
-        // 调用点自洽)
-        // 格式从枚举**单一映射**出来(2026-10-16:禁"bool 传格式");
-        // 池的**存储**恒为 U32 扁平字节账(元素数 = 字节/4,见下)。
-        // 池**元素 dtype** 与清单门同源(E1 2026-10-17:`kv_pool_dtype`:
-        // fp8 ⇒ 配置点名的格式;否则 ⇒ 模型 dtype —— 原先此处自己写
-        // `if kv_bytes_elem == 1 {…} else { dims.dtype }`,与门各说各话)
         let kv_dt = owl_models::kernel::kv_pool_dtype(plan.kv, dims.dtype);
         let kv_bytes_elem = kv_dt.size_bytes();
-        // 未接臂的格式**响亮拒**(e5m2 暂无核臂;不许静默按 e4m3 跑)
+        // 未接臂的格式响亮拒(与能力门同源)
         for (tag, q) in [("kv", plan.kv), ("draft_kv", plan.draft_kv)] {
             if q == owl_models::env::KvQuant::Fp8E5M2 {
                 return Err(owl_iface::contract::ModelError::Msg(format!(
@@ -3337,310 +3229,33 @@ impl<'a> AllocCtx<'a> {
                 )));
             }
         }
-        let dflash = plan.spec_mode == crate::spec::SpecMode::DFlash2;
         let gdn_slots = plan.gdn_slots;
         let snap_device_slots = plan.snap_device_slots;
         let n_full = layer_types.iter().filter(|&&f| f).count();
         let n_gdn = layer_types.len() - n_full;
         let kv_plan = KvLayerPlan::from_spec(layer_types, layer_windows);
-
-        // 页宽策略只推导一次（固定项的 spec/replay 缓冲与后面的池几何共用）
         let pol = kv_paged_policy(dims.dtype);
         let paged = pol.is_some();
         owl_shared::log_info!(
             "boot",
             "StatePool::alloc 进入(n_full={n_full} kv_dtype={kv_dt:?})"
         );
-
-        // B6.5 显存硬预算治理(2026-10-10):池容量 =
-        // min(手工上限, (target×total − live − reserve)/每 token 字节)。
-        // target 默认 0.97;reserve 默认 1024MB(盖 CUDA ctx ~430MB + 逐 turn 瞬态 +
-        // async 池惰性保留;实测 300MB 在连续 turn 下瞬态 OOM)
-        // + 捕获瞬态 + 非追踪惰性保留。OWL_VRAM_TARGET/OWL_VRAM_RESERVE_MB
-        // 可调;TOTAL 未落账(=0)或 OWL_VRAM_TARGET=0 → 治理禁用。
-        // 口径与项来源见 [`PoolTokenTerms`] / [`PoolFixedTerms`](store 唯一产地)。
-        // 实测对账(spec-dflash 生产档,2026-10-17):per_tok = 32768(主池 fp8)
-        // + 20480(草稿池 bf16) = **53248B**;fixed_after 里图项实测 **261MiB**、
-        // 非追踪实测 = 进程占用 20096MiB − 引擎账 19552MiB = **544MiB**(> reserve 512MB,
-        // 即 reserve 量级正确但零余量 ⇒ 见 graph_fleet 的对账行)。
-        let mtp_mode = plan.spec_mode == crate::spec::SpecMode::Mtp;
-        let page_for_draft = pol.map(|p| p.page).unwrap_or(32);
-        let mut per_tok = per_tok_terms(
-            &dims,
-            n_full,
-            kv_bytes_elem,
-            // **DFlash2 草稿池不再按 token 线性**(2026-10-22 ring):
-            // 草稿 config 是 sliding_window=2048;池只留窗口+自块,固定项进
-            // `PoolFixedTerms.draft_ring`(见下)。MTP 链线性时才进 per_tok;
-            // T5 ring 时改走固定项 `mtp_ring_bytes`。
-            None,
-            plan.draft_geom,
-            (mtp_mode && plan.mtp_ring.is_none()).then(|| plan.draft_kv.size_bytes()),
-        );
-        if kv_dt == owl_iface::contract::Dtype::I8 {
-            // Kscale `[nb,page,hkv,8]` 每 token 每层 32·hkv B;Vscale
-            // `[nb,page,hkv]` 每 token 4·hkv B。
-            per_tok.main_kv += n_full
-                * (dims.hkv * 8 * std::mem::size_of::<u16>()
-                    + dims.hkv * 32 * std::mem::size_of::<u16>() / 32);
-        }
-        // 治理器之后的固定分配(GDN 格/快照 f32 同式;图 slab + warmup + 草稿 ring)
-        let gdn_slot_elems =
-            dims.nk * dims.hk * 3 + dims.nv * dims.hv * 3 + dims.nv * dims.hk * dims.hv;
-        let dflash_ring = if dflash {
-            let geom = plan
-                .draft_geom
-                .map(|(l, h, d)| DraftPoolGeom::from_geom(l, h, d))
-                .unwrap_or(DRAFT_POOL);
-            // 每会话一份 ring（并发档 = max_batch 份）。
-            owl_models::layers::dflash2::draft_ring_slots_for(
-                page_for_draft,
-                plan.draft_ring_reserve,
-            ) * geom.per_tok_bytes(plan.draft_kv.size_bytes())
-                * plan.pool_sessions.max(1)
-        } else {
-            0
-        };
-        let mtp_ring_bytes = plan
-            .mtp_ring
-            .map(|r| {
-                r.capacity_pages()
-                    * dims.hkv
-                    * dims.hd
-                    * page_for_draft
-                    * plan.draft_kv.size_bytes()
-            })
-            .unwrap_or(0);
-        let draft_ring = dflash_ring + mtp_ring_bytes;
-        let fixed_after = fixed_terms(
-            n_gdn,
-            gdn_slots,
-            gdn_slot_elems,
-            snap_device_slots,
-            draft_ring,
-            paged && plan.spec_mode != crate::spec::SpecMode::Off,
-            paged && plan.query_replay,
-        );
-        let pool_cap = pool_cap(plan, &per_tok, &fixed_after)?;
-        // ── 池容量:**手写值** 或 **自动 = 本档 ctx**(2026-10-21)──
-        //
-        // 自动档把"池多大"从配置里拿掉:池只为 `max_context_length` 分配(页对齐),
-        // 显存治理器的 `cap` 只做两件事 —— ① 兜底:`max_context_length` 超预算即拒启;
-        // ② 报告:`ctx_max = cap − 1 页`(Strict 准入 = 整 ctx 常驻)。
-        // **对齐余量 = 真页宽**（F-25）：paged 档取布局策略的 page；legacy
-        // 档无页概念 ⇒ 0（别拿 32 冒充，也别拿 seq_tokens 当页宽——后者会把
-        // 上限算成 cap − ctx，等于要求两倍显存）。
-        let page_align = pol.as_ref().map_or(0, |p| p.page);
-        let ctx_max = pool_cap.map(|c| c.saturating_sub(page_align));
-        // **可服务上限**（报告/告警用）= 预算 cap − **prefill 瞬态** − 1 页。
-        // 旧实现只报 `cap − 页` ⇒ 报数比实际能起的大一个瞬态（实测：报
-        // 「最大 ctx ≈ 118770」，而 chunk=2048 时 65536 直接被
-        // `auto_pool_tokens` 拒启，真实上限 37763）。两套口径并列显示，
-        // 规划时以 `servable` 为准。
-        let transient_tok_rep = ((plan.prefill_transient_mb.max(1) << 20) as usize)
-            .saturating_div(per_tok.total().max(1))
-            .max(1);
-        let ctx_servable = ctx_max.map(|c| c.saturating_sub(transient_tok_rep));
-        let pool_tokens = if plan.pool_auto {
-            match ctx_max {
-                Some(m) => {
-                    let (pool, over) = owl_store::auto_pool_tokens(
-                        plan.seq_tokens,
-                        plan.pool_sessions,
-                        m,
-                        per_tok.total(),
-                        plan.prefill_transient_mb,
-                        plan.pool_overcommit,
-                    )
-                    .map_err(ModelError::Msg)?;
-                    let transient_mb = plan.prefill_transient_mb.max(1);
-                    if over {
-                        // **超卖档(锁①,2026-10-27 修)**:`[kvmem].pool_overcommit` 开的语义就是
-                        // "池 < 上下文" —— 多出的链块靠选择层下沉 host/disk。
-                        owl_shared::log_info!(
-                            "pool",
-                            "**超卖档**:max_context_length={} > ctx_max={} ⇒ 设备池 = cap − 瞬态余量({} MiB) = {} tok(超卖 {:.2}×);\
-                             其余链块靠选择层下沉 host/disk",
-                            plan.seq_tokens,
-                            m,
-                            transient_mb,
-                            pool,
-                            plan.seq_tokens as f64 / pool as f64
-                        );
-                    } else if plan.pool_sessions > 1 {
-                        let transient_tok =
-                            (((transient_mb as usize) << 20) / per_tok.total().max(1)).max(1);
-                        owl_shared::log_info!(
-                            "pool",
-                            "**并发自动池**:max_context_length={} × {} = {} tok，\
-                             cap={} − 瞬态 {} MiB({} tok) ⇒ 池 {} tok(占预算 {:.0}%)",
-                            plan.seq_tokens,
-                            plan.pool_sessions,
-                            plan.seq_tokens.saturating_mul(plan.pool_sessions),
-                            m,
-                            transient_mb,
-                            transient_tok,
-                            pool,
-                            100.0 * pool as f64 / m.max(1) as f64
-                        );
-                    }
-                    pool
-                }
-                None => plan.seq_tokens.saturating_mul(plan.pool_sessions.max(1)),
-            }
-        } else {
-            match pool_cap {
-                Some(cap) => plan.pool_tokens.min(cap),
-                None => plan.pool_tokens,
-            }
-        };
-
-        // ── **[ctx-max] 报告**(用户令:最大支持多少要直接显示)──
-        //
-        // 口径:`cap` = 预算允许的**池 token 数**(治理禁用时 None);
-        // `ctx_max` = 可服务的最长「prompt+生成」(Strict 准入 ⇒ 整 ctx 常驻,
-        // 扣 1 页对齐余量);`pool` = 本档实际分配的池。
-        match (pool_cap, ctx_servable) {
-            (Some(cap), Some(m)) => {
-                let pool_mib = pool_tokens as u64 * per_tok.total() as u64 / (1 << 20);
-                let pct = 100.0 * plan.seq_tokens as f64 / m.max(1) as f64;
-                owl_shared::log_info!(
-                    "ctx-max",
-                    "per_tok={}B(主池 {} + 草稿 {} + MTP 链 {}) ⇒ 预算 cap={} tok \
-                     − 瞬态 {} MiB({} tok) ⇒ **本档可服务 ctx ≈ {} tok**(不含瞬态的纯预算上限 {});\
-                     当前 max_context_length={}(占 {:.0}%)⇒ 池 {} tok / {} MiB{}",
-                    per_tok.total(),
-                    per_tok.main_kv,
-                    per_tok.draft_pool,
-                    per_tok.mtp_chain,
-                    cap,
-                    plan.prefill_transient_mb.max(1),
-                    transient_tok_rep,
-                    m,
-                    ctx_max.unwrap_or(cap),
-                    plan.seq_tokens,
-                    pct,
-                    pool_tokens,
-                    pool_mib,
-                    if plan.pool_auto { "(自动)" } else { "(手写)" }
-                );
-                if plan.seq_tokens + page_align > m {
-                    owl_shared::log_info!(
-                        "ctx-max",
-                        "⚠️ max_context_length 已到算式上限(剩 {} tok;再大要降 per_tok / 降 prefill_chunk(瞬态随之变小) 或加卡)",
-                        m.saturating_sub(plan.seq_tokens)
-                    );
-                }
-            }
-            _ => owl_shared::log_info!(
-                     "ctx-max",
-                     "显存治理禁用(vram_budget=0 或 total 未知)⇒ 池按 max_context_length={} tok 分配(自动档无上限校验)",
-                plan.seq_tokens
-            ),
-        }
-        // 单会话容量(页数)= 旧实现的池下限;`pool_overcommit` 关时仍按它钉住
-        let seq_blocks = seq_tokens.div_ceil(pol.as_ref().map_or(1, |p| p.page).max(1));
-        let (page, x, nb) = match &pol {
-            Some(p) => (p.page, p.x, seq_tokens.div_ceil(p.page)),
-            None => (seq_tokens, 1usize, 1usize),
-        };
-        // E2b 块池容量:pool_tokens 向上取整到页。
-        //
-        // **锁①(2026-10-19)**:原实现是无条件 `.max(nb)` —— 池被钉在
-        // **单会话全量上下文**上,所以选择层只省访问面、不省显存。现在按
-        // `plan.pool_overcommit` 二选一:
-        // - 关(缺省)= 旧行为(`max`),高显存档与现状逐位不变;
-        // - 开 = **允许池小于上下文** → 多出的链块必须靠选择层的下沉
-        //   (占位符)挤到宿主;容量不足时 store 会 `Exhausted` 响亮拒
-        //   (不静默落空槽)。
-        // 两侧都保证不低于"本档必须常住的那部分":开档时靠 boot 的
-        // "工作集装得下" 硬校验(见 engine 侧 `kvmem_boot_checks`)。
-        let nb = if paged {
-            pool_tokens.div_ceil(page)
-        } else {
-            nb
-        };
-        let nb = if plan.pool_overcommit {
-            nb
-        } else {
-            nb.max(seq_blocks)
-        };
-        // **尾页余量**（2026-12-21 现场：单请求填满窗口就被拒/500）。
-        //
-        // `ensure_for_len(ctx)` 要的是 `ceil(ctx/page) + 1` 块（第 +1 块是边界/
-        // 下一拍的占位；现场报错文案：“需 1025 块，空闲 0，table=1024”）。
-        // 而 `max_context_length` 一旦等于池容量（`sessions=1` 的常规档正是如此），
-        // 池就只有 `ceil(ctx/page)` 块 ⇒ 请求填满窗口必定越池：小档表现为
-        // `KV 块池纯分配不足` 500，229k 档表现为 `hardware_capacity` 拒单请求
-        // （现场：206k 前缀 + 32k 生成预算，free 1024 页仍判装不下）。
-        // 多给一页（1 MiB/rank）即可；它**不进** `max_context_length` 的额度，
-        // 预算门也按 `nb − 1` 判（见下）。
-        let nb = if paged { nb.saturating_add(1) } else { nb };
-        // **非超卖档的硬门**(2026-10-20):池必须装得下整条上下文。cap 是预算
-        // 上限;若 cap < seq_tokens,说明本档在治理器预算下不可行 —— 不允许
-        // 再靠 `nb.max(seq_blocks)` 静默超预算(旧行为:日志说 cap 小,实际池
-        // 仍按 seq_tokens 分配)。显式拒,给出降 context / 开 overcommit 的出路。
-        if let Some(cap) = pool_cap {
-            // 尾页余量那一块不算进上下文额度（它存在的理由是“总是要有一块空着”）。
-            let effective = nb.saturating_sub(1).saturating_mul(page);
-            if !plan.pool_overcommit && effective > cap.saturating_add(page.saturating_sub(1)) {
-                return Err(ModelError::Msg(format!(
-                    "非超卖档池预算不足:seq_tokens={seq_tokens}(effective={effective} tok) > \
-                     治理器 cap={cap} tok;本档装不下整条上下文。\
-                     修法:降 [runtime].max_context_length / 减少 fixed/激活,或显式开 [kvmem] 超卖。"
-                )));
-            }
-        }
-        // **最坏单请求必须装得下**（设计正本 §6.1：“只要 [需求] ≤ 当前显存池，
-        // 准入必须先腾位/下沉，不得返回 429”）—— 一个把 `max_context_length`
-        // 用满的请求要 `ceil(ctx/page) + 1` 块（+1 = 边界/下一拍占位，
-        // 见 `ensure_for_len` 的 “需 N+1 块”）。这条不成立 = 配置错，
-        // 起服就响亮拒，不许拖到运行时变成 429/500（2026-12-21 现场：
-        // 一次 boot 里 1 次 hardware_capacity，之前只靠运行期撞出来）。
-        if paged && !plan.pool_overcommit {
-            let worst = seq_tokens.div_ceil(page).saturating_add(1);
-            if nb < worst {
-                return Err(ModelError::Msg(format!(
-                    "池装不下最坏单请求:ceil(max_context_length/page)+1 = {worst} 块 > 池 {nb} 块\
-                     （ctx={seq_tokens} tok / page={page}）。修法:降 [runtime].max_context_length、\
-                     降 per_tok（池/草稿池）、或显式开 [kvmem] 超卖。"
-                )));
-            }
-        }
+        let capacity = owl_store::plan_boot_pool(boot_pool_facts(
+            dims,
+            layer_types,
+            layer_windows,
+            plan,
+            prefill_chunk,
+        ))?;
+        let page = pol.map_or(seq_tokens, |p| p.page);
+        let x = pol.map_or(1, |p| p.x);
+        let nb = capacity.pages();
+        let swa_pages = capacity.swa_pages();
         let nb_kv = nb;
-        // P2b: SWA 池只留「窗口 + 一个 prefill chunk + 一页余量」。
-        // 环内同时写整个 chunk、再逐 query 读窗口；容量不足时 chunk 的
-        // 后续写入会在核读之前覆盖 chunk 开头的窗口（P2b 早期边界的教训）。
-        // 多会话需要逐会话环基址，当前显式拒绝，不做静默共享。
-        let swa_window = layer_windows
-            .iter()
-            .copied()
-            .filter(|w| *w > 0)
-            .max()
-            .unwrap_or(0);
-        let swa_pages = if kv_plan.n_swa > 0 {
-            if plan.pool_sessions > 1 {
-                return Err(ModelError::Msg(format!(
-                    "Spark SWA 环当前只支持单会话(pool_sessions={};请把 max_concurrency 设为 1)",
-                    plan.pool_sessions
-                )));
-            }
-            let page = pol.as_ref().map_or(1, |p| p.page);
-            let cells = swa_window
-                .saturating_add(prefill_chunk.max(1))
-                // 尾块可并到 `chunk + PREFILL_TAIL_MERGE`；环必须同时容纳
-                // 「本 chunk 已写」与「chunk 开头 query 的窗口」。
-                .saturating_add(crate::engine::PREFILL_TAIL_MERGE)
-                .saturating_add(page);
-            cells.div_ceil(page).max(1).min(nb)
-        } else {
-            0
-        };
-
-        // FI 面启用 = 能力条件(paged + f16 池),不是开关;与 tables 块同源
         let fi_face = plan.fi_quant.is_some();
         Ok(Self {
             plan,
+            capacity,
             geom: PoolGeom {
                 dims,
                 page,
@@ -3664,61 +3279,74 @@ impl<'a> AllocCtx<'a> {
     }
 }
 
-// **显存治理**:池 token 上限(None = 治理禁用)。
-//
-// 口径(2026-10-22 起):`base = min(free, free − total×(1−target))`
-// (驱动实测 free;target 只作上限),`cap = (base − reserve − fixed_after)/per_tok`。
-// 旧式用引擎账 `live` 近似,漏掉 CUDA ctx / FI ws / allocator 惰性 reserved
-// (实测差 ~2-3 GiB)⇒ cap 虚高;`live` 仍打印但仅作参考。
-
-/// **显存治理**：池 token 上限（None = 治理禁用；纯算式在 store）。
-///
-/// 本函数只负责收集本 rank 的 boot 事实并打印 `[vram-gov]` 取证行;
-/// `base/fixed_after/cap` 的口径与计算唯一产地 =
-/// [`owl_store::pool_cap_tokens`]。
-fn pool_cap( // FIXME: 看一下这个，看一下这个，这个这个这个函数应该是不应该放在这里面的啊。
+/// **engine 侧 boot 容量事实收集**：只做事实映射，不算任何容量/预算政策。
+fn boot_pool_facts(
+    dims: ModelDims,
+    layer_types: &[bool],
+    layer_windows: &[usize],
     plan: &PoolPlan,
-    per_tok: &PoolTokenTerms,
-    fixed_after: &PoolFixedTerms,
-) -> Result<Option<usize>> {
-    let vram_reserve = plan.vram_activation_reserve << 20;
-    let vram_total = plan.vram.total;
-    // ★ **按卡账**(2026-10-24):本 rank 的 total/free/live 全部来自
-    // `PoolPlan.vram`(设备 account 快照),不再有进程级 LIVE 摊分。
-    let live_per_card = plan.live_baseline_per_card.unwrap_or(plan.vram.live);
-    let Some(cap) = owl_store::pool_cap(
-        vram_total,
-        plan.vram.free,
-        live_per_card,
-        plan.vram_budget,
-        vram_reserve,
-        fixed_after.total(),
-        per_tok.total(),
-    )? else {
-        return Ok(None);
+    prefill_chunk: usize,
+) -> owl_store::BootPoolFacts {
+    let kv_dt = owl_models::kernel::kv_pool_dtype(plan.kv, dims.dtype);
+    let pol = kv_paged_policy(dims.dtype);
+    let paged = pol.is_some();
+    let page_for_draft = pol.map(|p| p.page).unwrap_or(32);
+    let dflash = plan.spec_mode == crate::spec::SpecMode::DFlash2;
+    let mtp_mode = plan.spec_mode == crate::spec::SpecMode::Mtp;
+    let n_full = layer_types.iter().filter(|&&f| f).count();
+    let n_gdn = layer_types.len() - n_full;
+    let kv_plan = KvLayerPlan::from_spec(layer_types, layer_windows);
+    let draft_ring_slots = if dflash && paged {
+        owl_models::layers::dflash2::draft_ring_slots_for(
+            page_for_draft,
+            plan.draft_ring_reserve,
+        )
+    } else {
+        0
     };
-    // **A1 取证**(2026-10-19):治理器是"池能多大"的唯一产地;这条打出
-    // 它的输入与产出(含主干 `PoolFixedTerms`/`PoolTokenTerms` 的分解),免得再靠猜。
-    // 用 `eprintln!`(取证行惯例):`log_*` 在无 `log` feature 的构建里被编译剔除,
-    // 而本行必须在探针/测试里可见。
-    owl_shared::log_info!(
-        "vram-gov",
-        "total={:.2}G free={:.2}G target={:.0}% reserve={}M fixed_after={:.2}G[{}](+scratch 未计: attn_v2/xqa/fi 表/bt) live={:.2}G(引擎账;仅参考;ranks={}) per_tok={}B[{}] ⇒ budget={:.2}G cap={} tok(manual={})",
-            vram_total as f64 / 1073741824.0,
-            plan.vram.free as f64 / 1073741824.0,
-            plan.vram_budget * 100.0,
-            vram_reserve >> 20,
-            fixed_after.total() as f64 / 1073741824.0,
-            fixed_after.explain(),
-            cap.live_baseline_bytes as f64 / 1073741824.0,
-            plan.tp_ranks.max(1),
-            per_tok.total(),
-            per_tok.explain(),
-            cap.budget_bytes as f64 / 1073741824.0,
-            cap.cap_tokens,
-            plan.pool_tokens,
-        );
-    Ok(Some(cap.cap_tokens))
+    owl_store::BootPoolFacts {
+        seq_tokens: plan.seq_tokens,
+        sessions: plan.pool_sessions.max(1),
+        manual_pool_tokens: if plan.pool_auto {
+            None
+        } else {
+            Some(plan.pool_tokens)
+        },
+        overcommit: plan.pool_overcommit,
+        paged,
+        page_tokens: pol.map_or(0, |p| p.page),
+        prefill_chunk,
+        vram_total_bytes: plan.vram.total,
+        vram_free_bytes: plan.vram.free,
+        live_baseline_bytes: plan.live_baseline_per_card,
+        vram_live_bytes: plan.vram.live,
+        vram_budget: plan.vram_budget,
+        vram_reserve_mib: plan.vram_activation_reserve,
+        tp_ranks: plan.tp_ranks,
+        n_full,
+        n_gdn,
+        hkv: dims.hkv,
+        hd: dims.hd,
+        nk: dims.nk,
+        hk: dims.hk,
+        nv: dims.nv,
+        hv: dims.hv,
+        kv_elem_bytes: kv_dt.size_bytes(),
+        kv_is_i8: kv_dt == owl_iface::contract::Dtype::I8,
+        draft_kv_elem_bytes: plan.draft_kv.size_bytes(),
+        dflash,
+        draft_geom: plan.draft_geom,
+        draft_ring_slots,
+        mtp_linear: mtp_mode && plan.mtp_ring.is_none(),
+        mtp_ring_pages: plan.mtp_ring.map(|r| r.capacity_pages()),
+        spec_snapshot: paged && plan.spec_mode != crate::spec::SpecMode::Off,
+        replay_snapshot: paged && plan.query_replay,
+        gdn_slots: plan.gdn_slots,
+        snap_device_slots: plan.snap_device_slots,
+        swa_layers: kv_plan.n_swa,
+        swa_window: kv_plan.window,
+        prefill_tail_merge: crate::engine::PREFILL_TAIL_MERGE,
+    }
 }
 
 impl KvBank {
@@ -4498,128 +4126,6 @@ mod vram_budget_tests {
 
     /// 27B 生产档几何(qwen3_8_27b:64 层 = 16 full + 48 GDN;
     /// `full_heads=(24,4,256)` ⇒ hkv·hd = 4·256 = 1024/层档;GDN `(16,128,48,128)`)
-    fn dims_27b() -> ModelDims {
-        ModelDims {
-            hq: 24,
-            hkv: 4,
-            hd: 256,
-            nk: 16,
-            hk: 128,
-            nv: 48,
-            hv: 128,
-            hidden: 5120,
-            dtype: Dtype::F16,
-        }
-    }
-
-    fn gdn_slot_elems(d: &ModelDims) -> usize {
-        d.nk * d.hk * 3 + d.nv * d.hv * 3 + d.nv * d.hk * d.hv
-    }
-
-    /// **prefill 瞬态 = 代码派生**（不再每档手配）：2048 chunk ⇒ 896MiB，
-    /// 1024 ⇒ 544MiB；线性项 ≈0.344 MiB/tok + 192MiB 固定余量。
-    #[test]
-    fn prefill_transient_is_code_derived() {
-        assert_eq!(prefill_transient_mb(2048), 896);
-        assert_eq!(prefill_transient_mb(1024), 544);
-        assert_eq!(prefill_transient_mb(512), 368);
-    }
-
-    /// 逐 token 项:**ring 后生产 per_tok = 主池 only**;草稿池几何仍单列
-    /// (固定项,不再进 per_tok),且随池量化声明走。
-    #[test]
-    fn per_tok_matches_production_and_follows_declaration() {
-        let d = dims_27b();
-        // 生产调用(StatePool::alloc)对 DFlash2 传 `None` ⇒ 主池 only
-        let main_only = per_tok_terms(&d, 16, 1, None, None, None);
-        assert_eq!(main_only.total(), 32768, "ring 后生产 per_tok(主池 fp8)");
-        // 草稿池几何helper:bf16 20480B/token、fp8 10240B/token(ring 固定项用)
-        let bf16_draft = per_tok_terms(&d, 16, 1, Some(2), None, None);
-        assert_eq!((bf16_draft.main_kv, bf16_draft.draft_pool), (32768, 20480));
-        let fp8_draft = per_tok_terms(&d, 16, 1, Some(1), None, None);
-        assert_eq!(fp8_draft.draft_pool, 10240, "草稿池 fp8 ⇒ 逐 token 减半");
-        // 非投机档 = 纯主池(池 f16 2B/elem)
-        assert_eq!(per_tok_terms(&d, 16, 2, None, None, None).total(), 65536);
-        // MTP 链项(2026-10-21):fp8 = 2 KiB/token、f16 = 4 KiB/token —— 单列可验
-        assert_eq!(
-            per_tok_terms(&d, 16, 1, None, None, Some(1)).mtp_chain,
-            2 * d.hkv * d.hd
-        );
-        assert_eq!(
-            per_tok_terms(&d, 16, 1, None, None, Some(2)).mtp_chain,
-            4 * d.hkv * d.hd
-        );
-        // ring 固定项(TP2 分片后 hkv=4):4128 slots(129 页 × 32)× 10240B/token = 40.3MiB
-        let slots = owl_models::layers::dflash2::draft_ring_slots(32);
-        assert_eq!(
-            slots, 4128,
-            "窗口 2048 + 自块 16 + 默认输出预留 2048，按 32 页对齐"
-        );
-        let ring = slots * DraftPoolGeom::from_geom(5, 4, 128).per_tok_bytes(2);
-        assert_eq!(ring, 4128 * 10240);
-        // 显式预留覆盖整档 max_generation_length(32768) 时按页对齐到 34848 slots。
-        assert_eq!(
-            owl_models::layers::dflash2::draft_ring_slots_for(32, 32768),
-            34848
-        );
-    }
-
-    /// **自动池并发感知**（2026-11-15）：单会话 = 旧行为；并发 = 用满
-    /// `cap − transient`，不再被单请求 `max_context_length` 钉死。
-    #[test]
-    fn auto_pool_uses_budget_and_scales_with_batch() {
-        // 27B/3080 档实测账：cap ≈ 380,746（不含 scratch），per_tok 17,536。
-        let cap = 380_746usize;
-        let per_tok = 17_536usize;
-        let (one, over) = owl_store::auto_pool_tokens(262_144, 1, cap, per_tok, 1024, false)
-            .expect("单会话");
-        assert_eq!(one, 262_144, "单会话逐字节旧行为");
-        assert!(!over);
-
-        let (two, over) = owl_store::auto_pool_tokens(262_144, 2, cap, per_tok, 1024, false)
-            .expect("双并发");
-        assert!(!over);
-        // 瞬态 1 GiB ≈ 61.2k tok ⇒ 池 ≈ 319k；必须覆盖 2×(100k+32k)=264k。
-        assert!(two > 264_000, "并发池 {two} 必须装下 2×132k");
-        assert!(two < cap, "并发池必须给 scratch 留余量");
-        assert_eq!(
-            two,
-            cap - (1usize << 30) / per_tok,
-            "池 = cap − ceil(瞬态/per_tok)"
-        );
-
-        // 非超卖：cap 连单请求都装不下 ⇒ 响亮拒（不许静默缩 ctx）。
-        assert!(
-            owl_store::auto_pool_tokens(262_144, 2, 200_000, per_tok, 1024, false).is_err()
-        );
-        // 超卖：允许池 < ctx（其余链块下沉）。
-        let (small, over) =
-            owl_store::auto_pool_tokens(262_144, 2, 200_000, per_tok, 1024, true)
-                .expect("超卖");
-        assert!(over);
-        assert!(small < 262_144);
-    }
-
-    /// 固定项只剩**真实分配**:GDN 格/快照/spec/replay/草稿 ring。
-    /// 图执行/warmup 已并入 `vram_activation_reserve`，不再进 `PoolFixedTerms`。
-    #[test]
-    fn fixed_after_contains_only_real_allocations() {
-        let f = fixed_terms(48, 1, gdn_slot_elems(&dims_27b()), 1, 0, false, false);
-        assert_eq!(f.gdn_grid, 155_713_536);
-        assert_eq!(f.gdn_snap, 155_713_536);
-        assert_eq!(f.total(), 311_427_072, "只剩两行 GDN 真实分配");
-        // DFlash2 ring:固定项计入 total;4128 slots(129 页)×10240B/token
-        let ring = 4128 * 10240;
-        let fr = fixed_terms(48, 1, gdn_slot_elems(&dims_27b()), 1, ring, false, false);
-        assert_eq!(fr.draft_ring, ring);
-        assert_eq!(fr.total(), f.total() + ring);
-        // spec/replay 快照各是一整行 GDN 状态
-        let fs = fixed_terms(48, 1, gdn_slot_elems(&dims_27b()), 1, 0, true, true);
-        assert_eq!(fs.spec_snap, fs.gdn_snap, "spec 快照 = 一行 GDN");
-        assert_eq!(fs.replay_snap, fs.gdn_snap, "replay 快照 = 一行 GDN");
-        assert_eq!(fs.total(), f.total() + 2 * fs.gdn_snap);
-    }
-
     /// **KV 层池计划**：full/SWA 分类按模型事实（layer_types × layer_windows）派生。
     #[test]
     fn kv_layer_plan_splits_full_and_swa_by_model_facts() {
@@ -4642,12 +4148,9 @@ mod vram_budget_tests {
         );
     }
 
-    /// 草稿池几何单源:逐 token 项与分配项同一来源(原两处各写一遍)
+    /// 草稿池分配几何:一页同时装 K/V 的同形切片(16k 档 nb=528 / page=32 实测几何)
     #[test]
     fn draft_pool_geometry_is_single_sourced() {
-        assert_eq!(DRAFT_POOL.per_tok_bytes(1), 10240);
-        assert_eq!(DRAFT_POOL.per_tok_bytes(2), 20480);
-        // 分配项口径:一页同时装 K/V 的同形切片(16k 档 nb=528 / page=32 实测几何)
         assert_eq!(DRAFT_POOL.layer_elems(528, 32), 528 * 8 * 128 * 32);
         assert_eq!(DRAFT_POOL.layer_elems(528, 32), 17_301_504);
     }
@@ -5031,25 +4534,5 @@ mod qsa_cache_tests {
         assert_eq!(caches.len(), 2);
         assert_eq!(caches[0].0.shape().to_vec(), vec![4, 8, 1, 8]);
         assert_eq!(caches[0].1.shape().to_vec(), vec![2, 8, 1, 8]);
-    }
-}
-
-#[cfg(test)]
-mod pp_nb_tests {
-    use super::check_nb;
-
-    /// **两段取 min 的两条判据**（2026-12-13 B1）：低于上下文下限 / 高于本段
-    /// 预算上限都必须拒；合法区间必须放行。
-    #[test]
-    fn nb_bounds_are_loud() {
-        let planned = 64;
-        let floor = 32;
-        assert!(check_nb(32, planned, floor, 1024).is_ok(), "下限 = 合法");
-        assert!(check_nb(64, planned, floor, 1024).is_ok(), "上限 = 合法");
-
-        let e = check_nb(31, planned, floor, 1024).expect_err("低于下限必须拒");
-        assert!(e.to_string().contains("上下文下限"), "{e}");
-        let e = check_nb(65, planned, floor, 1024).expect_err("高于上限必须拒");
-        assert!(e.to_string().contains("预算上限"), "{e}");
     }
 }

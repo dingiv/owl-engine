@@ -214,7 +214,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             // **索引采集节奏**：与 `coverage_analyze` 的完整召回同拍 ——
             // 廉价边界只攒身份/页号，不触发 D2H；下次完整召回前一次补齐。
             // `coverage_probe` 诊断档要求每边界都有索引 ⇒ 全采。
-            let index_every = self.boot.cfg.knobs.index_cadence();
+            let index_every = owl_store::index_cadence(self.boot.cfg.knobs.recall_every);
             let index_now = self.boot.cfg.knobs.coverage_probe
                 || last_boundary
                 || img_end_snap
@@ -889,7 +889,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         prev: &crate::engine::PpPipe,
         is_last: bool,
     ) -> Result<Option<crate::sched::PrefillTail>> {
-        let bt_chain = self.store.session_block_table(prev.sid)?.to_vec();
+        let bt_chain = self.store.session_view(prev.sid)?.block_table.to_vec();
         let past_view = self.past_view_of(prev.base, prev.t)?;
         let q_needed = self.prefill_q_needed(prev.base + prev.t)?;
         let (prompt_ids, positions, draft_runs, draft_compact, vlm) = {
@@ -1202,7 +1202,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         let (bt_chain, gdn_slot, cached_start) = {
             let act = self.ingress.active_turn()?;
             (
-                self.store.session_block_table(act.session_id)?.to_vec(),
+                self.store.session_view(act.session_id)?.block_table.to_vec(),
                 act.gdn_slot,
                 act.cached_start,
             )
@@ -1377,7 +1377,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                 pool.restore_replay_snap(graphs.session.face_mut(), gdn_slot)
                     .await?;
             }
-            let replay_bt = self.store.session_block_table(sid)?.to_vec();
+            let replay_bt = self.store.session_view(sid)?.block_table.to_vec();
             let replay_past = self.past_view_of(base, chunk_ids.len())?;
             let (replay_runs, replay_compact) = {
                 let act = self.ingress.active_turn()?;

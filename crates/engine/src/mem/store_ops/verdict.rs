@@ -63,7 +63,7 @@ impl<D: DeviceClient> Engine<D> {
                         }
                         let table = match self.device
                             .swap_all_ranks(
-                                self.store.world().max(1),
+                                self.store.store_facts()?.world.max(1),
                                 owl_iface::contract::SwapDir::Out,
                                 &pieces,
                                 table,
@@ -151,7 +151,7 @@ impl<D: DeviceClient> Engine<D> {
                         .await?;
                         if spilled {
                             a.snap_spilled += 1;
-                        } else if self.store.snap_locate(*key) == Some(owl_store::Tier::Gpu) {
+                        } else if self.store.snapshot_view(*key).tier == Some(owl_store::Tier::Gpu) {
                             // 盘写不进去（配额到顶 / 账别）⇒ **加速面先让位**：
                             // 直接丢这一张，不允许“票搬不动”变成槽位死锁
                             // （2026-12-04 用户裁决：资源够就必须服务）。
@@ -190,7 +190,7 @@ impl<D: DeviceClient> Engine<D> {
             };
             let table = match self.device
                 .swap_all_ranks(
-                    self.store.world().max(1),
+                    self.store.store_facts()?.world.max(1),
                     owl_iface::contract::SwapDir::In,
                     &pieces,
                     table,

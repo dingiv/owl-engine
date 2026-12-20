@@ -20,9 +20,7 @@ enum ReclaimGoal {
     Absolute(usize),
     /// 准入兜底：目标由 store 按 floor / ctx / reserved 计算。
     Admission {
-        floor: owl_store::TurnFloor,
-        ctx_tokens: usize,
-        reserved_slots: usize,
+        facts: owl_store::AdmissionTurnFacts,
     },
 }
 
@@ -48,10 +46,10 @@ impl<D: DeviceClient> Engine<D> {
         need: usize,
         protect: &[owl_store::ChainHash],
     ) -> Result<usize> {
-        if !self.store.disk_enabled() {
+        if !self.store.store_facts()?.disk_enabled {
             return Ok(0);
         }
-        let free0 = self.store.host_free_slots()?;
+        let free0 = self.store.store_facts()?.host_free_slots;
         if free0 >= need {
             return Ok(0);
         }
@@ -64,7 +62,7 @@ impl<D: DeviceClient> Engine<D> {
         // ① 先把“宿主里的冷快照”落到盘：一条快照 = ~147 个宿主槽。
         let mut snap_spilled = 0usize;
         for key in plan.snaps {
-            if self.store.host_free_slots()? >= need {
+            if self.store.store_facts()?.host_free_slots >= need {
                 break;
             }
             let (bank, host) = (&mut self.store, &mut self.pending_unlinks);
@@ -86,11 +84,11 @@ impl<D: DeviceClient> Engine<D> {
         }
 
         // ② 再落 KV 宿主副本（store 已按保护面过滤；溢写不丢内容）。
-        let free1 = self.store.host_free_slots()?;
+        let free1 = self.store.store_facts()?.host_free_slots;
         let mut kv_spilled = 0usize;
         if free1 < need {
             for chain in plan.chains {
-                if self.store.host_free_slots()? >= need {
+                if self.store.store_facts()?.host_free_slots >= need {
                     break;
                 }
                 let bank = &mut self.store;
@@ -237,8 +235,9 @@ impl<D: DeviceClient> Engine<D> {
                 }
             }
         }
+        let slot_bytes = self.store.store_facts()?.slot_bytes;
         let scratch: Vec<owl_store::HostBlock> = (0..n)
-            .map(|_| owl_store::HostBlock::zeroed(self.store.slot_bytes()))
+            .map(|_| owl_store::HostBlock::zeroed(slot_bytes))
             .collect();
         Ok(Some(SwapBatch {
             plan,
@@ -252,7 +251,7 @@ impl<D: DeviceClient> Engine<D> {
         batch.out_table = self
             .device
             .swap_all_ranks(
-                self.store.world().max(1),
+                self.store.store_facts()?.world.max(1),
                 owl_iface::contract::SwapDir::Out,
                 &batch.plan.out_pieces,
                 table,
@@ -266,7 +265,7 @@ impl<D: DeviceClient> Engine<D> {
         batch.in_table = self
             .device
             .swap_all_ranks(
-                self.store.world().max(1),
+                self.store.store_facts()?.world.max(1),
                 owl_iface::contract::SwapDir::In,
                 &batch.plan.in_pieces,
                 table,
@@ -277,7 +276,7 @@ impl<D: DeviceClient> Engine<D> {
 
     /// 同一 rank 上同时发 In(prev) / Out(next)，不同批的槽互不相交。
     async fn run_swap_pair(&mut self, next: &mut SwapBatch, prev: &mut SwapBatch) -> Result<()> {
-        let world = self.store.world().max(1);
+        let world = self.store.store_facts()?.world.max(1);
         if !self.device.supports_swap_begin() {
             // CPU/mock 面没有分离式 swap：回退顺序 Out 再 In，语义不变。
             let out_table =
@@ -350,8 +349,8 @@ impl<D: DeviceClient> Engine<D> {
         protect: &[owl_store::ChainHash],
     ) -> Result<usize> {
         let ledger0 = self.store.kv_ledger_brief();
-        let hashes: Vec<owl_store::ChainHash> = match self.store.session_block_hashes(session_id) {
-            Ok(hashes) if !hashes.is_empty() => hashes.to_vec(),
+        let hashes: Vec<owl_store::ChainHash> = match self.store.session_view(session_id) {
+            Ok(view) if !view.block_hashes.is_empty() => view.block_hashes.to_vec(),
             _ => return Ok(0),
         };
         if max_blocks.is_some() {
@@ -415,7 +414,7 @@ impl<D: DeviceClient> Engine<D> {
         let table = match self
             .device
             .swap_all_ranks(
-                self.store.world().max(1),
+                self.store.store_facts()?.world.max(1),
                 owl_iface::contract::SwapDir::Out,
                 &pieces,
                 table,
@@ -453,7 +452,7 @@ impl<D: DeviceClient> Engine<D> {
             "store",
             "idle offload:session={session_id:#x} 搬 {} 块到宿主 / 腾 {} 页（保留 block_hashes + 快照）",
             n,
-            self.store.slots_free()
+            self.store.store_facts()?.slots_free
         );
         owl_shared::log_debug!(
             "kv-move",
@@ -476,11 +475,11 @@ impl<D: DeviceClient> Engine<D> {
         let Some(plan) = self.store.plan_force_rebuild_step(session_id) else {
             return Ok((0, 0));
         };
-        let free_before = self.store.slots_free();
+        let free_before = self.store.store_facts()?.slots_free;
         let changed = self.execute_cold_reclaim_plan(&plan, page).await?;
         Ok((
             usize::from(changed),
-            self.store.slots_free().saturating_sub(free_before),
+            self.store.store_facts()?.slots_free.saturating_sub(free_before),
         ))
     }
 
@@ -491,9 +490,9 @@ impl<D: DeviceClient> Engine<D> {
     async fn offload_session_snaps(&mut self, session_id: u64) -> Result<()> {
         let keys = self.store.session_snap_keys(session_id);
         for key in keys {
-            match self.store.snap_locate(key) {
+            match self.store.snapshot_view(key).tier {
                 Some(owl_store::Tier::Gpu) => {
-                    if self.store.snap_durability(key) == Some(owl_store::SnapDurability::Transient)
+                    if self.store.snapshot_view(key).durability == Some(owl_store::SnapDurability::Transient)
                     {
                         self.release_snap_for_session(session_id, key)?;
                         owl_shared::metrics::with_metrics_store(|m| {
@@ -641,27 +640,18 @@ impl<D: DeviceClient> Engine<D> {
 
     pub(crate) async fn evict_cold_sessions_for_admission(
         &mut self,
-        floor: owl_store::TurnFloor,
-        new_ctx_tokens: usize,
-        reserved_slots: usize,
-        protect_session: u64,
+        facts: owl_store::AdmissionTurnFacts,
     ) -> Result<bool> {
+        let protect_session = facts.session;
         let (evicted, pages, changed) = self
-            .run_cold_reclaim(
-                ReclaimGoal::Admission {
-                    floor,
-                    ctx_tokens: new_ctx_tokens,
-                    reserved_slots,
-                },
-                protect_session,
-            )
-            .await;
+            .run_cold_reclaim(ReclaimGoal::Admission { facts }, protect_session)
+            .await?;
         if changed {
             self.sync_pool_account()?;
             owl_shared::log_warn!(
                 "store",
                 "准入兜底：store 回收计划执行 {evicted} 个会话 / 变更释放 {pages} 页（free→{}）",
-                self.store.slots_free()
+                self.store.store_facts()?.slots_free
             );
         }
         Ok(changed)
@@ -686,11 +676,11 @@ impl<D: DeviceClient> Engine<D> {
         &mut self,
         want_free: usize,
         protect_session: u64,
-    ) -> (usize, usize) {
+    ) -> Result<(usize, usize)> {
         let (evicted, freed, _) = self
             .run_cold_reclaim(ReclaimGoal::Absolute(want_free), protect_session)
-            .await;
-        (evicted, freed)
+            .await?;
+        Ok((evicted, freed))
     }
 
     /// **store 出计划、engine 执行的统一回收循环**。
@@ -698,9 +688,9 @@ impl<D: DeviceClient> Engine<D> {
         &mut self,
         goal: ReclaimGoal,
         protect_session: u64,
-    ) -> (usize, usize, bool) {
+    ) -> Result<(usize, usize, bool)> {
         let page = self.device.dev.pool.geom.page.max(1);
-        let free0 = self.store.slots_free();
+        let free0 = self.store.store_facts()?.slots_free;
         let mut evicted = 0usize;
         let mut changed = false;
         let mut offload_tried: Vec<u64> = Vec::new();
@@ -714,19 +704,11 @@ impl<D: DeviceClient> Engine<D> {
                     &offload_tried,
                     &reclaim_tried,
                 ),
-                ReclaimGoal::Admission {
-                    floor,
-                    ctx_tokens,
-                    reserved_slots,
-                } => self.store.plan_admission_reclaim_step(
-                    floor,
-                    ctx_tokens,
-                    reserved_slots,
-                    protect_session,
-                    page,
+                ReclaimGoal::Admission { facts } => self.store.plan_turn_admission_reclaim_step(
+                    facts,
                     &offload_tried,
                     &reclaim_tried,
-                ),
+                )?,
             };
             let Some(step) = step else { break };
             match step {
@@ -747,7 +729,7 @@ impl<D: DeviceClient> Engine<D> {
                                     "store",
                                     "压力缓解:idle 尾段下沉 session={session:#x} {n} 块（free {}→{}）",
                                     free0,
-                                    self.store.slots_free()
+                                    self.store.store_facts()?.slots_free
                                 );
                             }
                         }
@@ -759,19 +741,19 @@ impl<D: DeviceClient> Engine<D> {
                 }
                 owl_store::ColdReclaimStep::ReclaimSession(plan) => {
                     reclaim_tried.push(plan.session);
-                    let before = self.store.slots_free();
+                    let before = self.store.store_facts()?.slots_free;
                     match self.execute_cold_reclaim_plan(&plan, page).await {
                         Ok(true) => {
                             evicted += 1;
                             changed = true;
-                            let freed = self.store.slots_free().saturating_sub(before);
+                            let freed = self.store.store_facts()?.slots_free.saturating_sub(before);
                             if freed > 0 {
                                 owl_shared::log_info!(
                                     "store",
                                     "压力缓解:回收会话 {:#x} 腾 {freed} 页（free {}→{}）",
                                     plan.session,
                                     before,
-                                    self.store.slots_free()
+                                    self.store.store_facts()?.slots_free
                                 );
                             }
                         }
@@ -785,11 +767,11 @@ impl<D: DeviceClient> Engine<D> {
                 }
             }
         }
-        (
+        Ok((
             evicted,
-            self.store.slots_free().saturating_sub(free0),
+            self.store.store_facts()?.slots_free.saturating_sub(free0),
             changed,
-        )
+        ))
     }
 
     /// **执行 store 给出的会话回收计划**：只做 I/O/落账，不做取舍。

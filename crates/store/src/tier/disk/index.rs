@@ -30,6 +30,28 @@
 //! 编码/解码是纯数据变换(store);文件读写归 engine(§21)。
 
 use crate::utils::error::{StoreError, StoreResult};
+use crate::kv::BlockTag;
+
+/// **编码一条链索引**（公开入口；engine 只写返回字节，不认内部布局）。
+pub fn encode_chain_index(
+    block_tokens: usize,
+    tokens: &[u32],
+    tags: &[BlockTag],
+) -> StoreResult<Vec<u8>> {
+    let page = block_tokens.max(1);
+    let full = tokens.len() / page;
+    let idx = ChainIndex::with_tags(
+        block_tokens,
+        tokens.to_vec(),
+        tags.iter().take(full).copied().collect(),
+    )?;
+    Ok(idx.encode())
+}
+
+/// **解码一条链索引**（公开入口；文件格式归 store）。
+pub fn decode_chain_index(bytes: &[u8]) -> StoreResult<ChainIndex> {
+    ChainIndex::decode(bytes)
+}
 
 /// 索引文件魔数(带版本;不认 = 响亮拒,不猜)。
 pub const INDEX_MAGIC: [u8; 8] = *b"OWLIDX02";

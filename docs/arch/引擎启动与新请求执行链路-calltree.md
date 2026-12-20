@@ -81,7 +81,7 @@ crates/engine/src/engine.rs/EngineBuilder::run(loaded)
     Ok(Engine)
 ```
 
-**启动链路的关键事实**：权重/池/图在 `boot_rank` 里先按实测显存分配并捕获；`Store::new` 在 `into_running` 才带着已定几何打开，之后接盘/裁剪/恢复盘上会话。`plan_boot_disk_trim` 已由 store 出票、engine 只删；但池容量、图族和 `MemoryPlan` 之前的策略事实是 Store 打开前的输入，不是打开后的计划。
+**启动链路的关键事实**：权重/池/图在 `boot_rank` 里先按实测显存分配并捕获；`Store::new` 在 `into_running` 才带着已定几何打开，之后接盘/裁剪/恢复盘上会话。**但容量/预算规划只归 store**：boot 池容量/页数必须由 store 的**纯 boot 规划入口**根据 engine 上报的机器/模型事实算好，engine 只按返回计划做物理分配并回报实际几何；`auto_pool_tokens`/`pool_cap`/`pool_fixed_terms` 等裸算式不得作为公开 API 交给 engine 自己拼。`plan_boot_disk_trim` 已由 store 出票、engine 只删。详见 `store-收口与统一交互链路-设计.md` §0。
 
 ## 2. 新请求执行链路（HTTP 请求 → 事件流 → turn 收尾）
 
@@ -202,16 +202,19 @@ crates/engine/src/running/pump.rs/Engine::pump()
 - **store 拥有**：容量/准入判据、复用面与预留量、victim/回收顺序、快照保护与淘汰优先级、prefix/snap layout 决策、需要搬/丢/保留什么；
 - **engine 拥有**：何时进入下一个阶段、执行 I/O / 图发射、把实际结果回报、turn 生命周期与事件序；
 - engine 的“准备/启动”函数应显式命名并拆成 `prepare/decide`（纯查询或纯构造）→ `apply/commit`（执行并落账）；若函数名是 `plan_*` 就不得改 store 账或做 device I/O。
+- **2026-12-22 用户裁决硬边界**：所有容量/预算/分配/规划决策全部下沉到 store；engine 只报事实、提生命周期钩子、执行物理 I/O、回报实际结果；**engine 不得计算容量/预算/上限/victim/重试策略，不得主动修改 store 状态**。store 必须回答"够不够、不够时移什么/去哪/多少/谁走"，而不是把裸算式（如 `auto_pool_tokens`/`pool_cap`/`pool_fixed_terms`）甩给 engine 自己拼。详见 `store-收口与统一交互链路-设计.md` §0。
 
-### 3.3 启动链路的规划顺序必须固定：事实 → 计划/账本 → 物理分配/捕获 → 对账
+### 3.3 启动链路的规划顺序必须固定：事实 → store 规划 → 物理分配/捕获 → 开账/对账
 
-启动链中 `boot_rank` 先做池分配与图捕获，`Store::new` 后开账；store 之后再做盘裁剪/接盘/恢复。也就是说，**在 Store 打开前发生的策略事实无法被 Store 的 plan 机制追溯**，只能作为 `Store::new` 的不可变输入或后续对账对象。
+启动链中 `boot_rank` 先做池分配与图捕获，`Store::new` 后开账；store 之后再做盘裁剪/接盘/恢复。**Store 打开前不等于 engine 可以自己算容量**：容量/预算决策仍由 store 的纯 boot 规划入口完成，engine 只送事实、按返回计划做物理分配并回报实际几何。
 
-修正后的启动规划约束：
+修正后的启动规划约束（2026-12-22 硬边界）：
 
-1. 先列清“Store 打开前必须知道的事实”（模型几何、量化、设备档、池几何、图 slab、布局）；这些只能作为账本输入，不能在新功能里另算一份策略；
-2. Store 打开后的一切“谁走谁留/多少/搬哪层/删谁”必须走 store plan，engine 只执行并 commit；
-3. 启动期新增盘/快照/裁剪行为必须画到 startup calltree 的具体节点，说明是 `Store::new` 前事实、打开后的 plan，还是 ready 后运行态；禁止把策略塞在 engine 的扫描/装配循环里。
+1. 先列清“Store 打开前必须知道的事实”（模型几何、量化、设备档、配置、图 slab 预留等）；这些只作为 store boot 规划入口的输入；
+2. **所有池容量/预算/上限/页数/能否服务由 store 的纯 boot 规划入口计算**；engine 不得持有/拼装 `pool_cap`、`auto_pool_tokens`、`pool_fixed_terms`、预算输入包或自己决定阈值；
+3. engine 只按 store 计划做物理分配、图捕获，并把实际几何/结果回报给 `Store::new` 开账/校验；
+4. Store 打开后的一切“谁走谁留/多少/搬哪层/删谁”必须走 store 生命周期钩子；engine 只执行 store 给出的动作并回报实际结果，不直接修改 store 账；
+5. 启动期新增盘/快照/裁剪行为必须画到 startup calltree 的具体节点，说明是 store 规划输入/计划还是 engine I/O；禁止把容量/策略塞在 engine 的扫描/装配循环里。
 
 ### 3.4 请求链路的修正规划：按阶段收敛副作用，而不是增加旁路
 

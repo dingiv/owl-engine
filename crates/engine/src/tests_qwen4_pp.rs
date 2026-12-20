@@ -265,7 +265,7 @@ fn gpu_qwen4_pp_snapshot_two_phase() {
                         "一条快照 = 两段之和"
                     );
                     assert_eq!(
-                        e.store.snap_file_bytes(),
+                        e.store.store_facts().expect("store_facts").snap_file_bytes,
                         own + far,
                         "落盘/账口径（world=1）随两段总量走"
                     );

@@ -36,9 +36,9 @@ pub(crate) mod index;
 mod ops;
 mod store;
 pub(crate) mod trim;
-pub use index::ChainIndex;
+pub use index::{ChainIndex, decode_chain_index, encode_chain_index};
 pub use store::DiskStore;
-pub use trim::DiskResident;
+pub use trim::{DiskResident, disk_resident};
 pub(crate) use trim::BootDiskTrimPlan;
 
 use std::collections::BTreeMap;
@@ -78,6 +78,23 @@ impl DiskKey for SnapKey {
             .and_then(|h| u64::from_str_radix(h, 16).ok())
             .map(|v| SnapKey::at_boundary(ChainHash::new(v)))
     }
+}
+
+/// KV 内容文件名主干（不含扩展名）。
+pub fn kv_index_stem(tail: ChainHash) -> String {
+    <ChainHash as DiskKey>::stem(tail)
+}
+
+/// `.bin` 文件名 → KV 内容键（不认识 = `None`）。
+pub fn kv_disk_key_of_file(name: &str) -> Option<ChainHash> {
+    name.strip_suffix(".bin")
+        .and_then(<ChainHash as DiskKey>::parse_stem)
+}
+
+/// `.bin` 文件名 → 快照内容键（不认识 = `None`）。
+pub fn snap_disk_key_of_file(name: &str) -> Option<SnapKey> {
+    name.strip_suffix(".bin")
+        .and_then(<SnapKey as DiskKey>::parse_stem)
 }
 
 /// 磁盘驻留的一条(账)。
@@ -173,6 +190,7 @@ pub struct DiskTier<K = ChainHash> {
 
 impl<K: DiskKey> DiskTier<K> {
     /// 构造(不碰盘;`root` 只作路径前缀 —— 目录创建/扫描归 engine)。
+    #[allow(dead_code)] // 公开面收窄后仅单测/内部诊断使用
     pub fn new(
         root: impl Into<PathBuf>,
         block_bytes: usize,
@@ -275,6 +293,7 @@ impl<K: DiskKey> DiskTier<K> {
     }
 
     /// 累计驱逐字节(报告面)。
+    #[allow(dead_code)]
     pub fn evicted_bytes(&self) -> u64 {
         self.evicted_bytes
     }
@@ -310,6 +329,7 @@ impl<K: DiskKey> DiskTier<K> {
     }
 
     /// **文件名 → 键**(启动扫描;不认识 = `None`)。
+    #[allow(dead_code)] // 公开面走 kv/snap_disk_key_of_file
     pub fn key_of_file(name: &str) -> Option<K> {
         name.strip_suffix(".bin").and_then(K::parse_stem)
     }
@@ -430,6 +450,17 @@ impl<K: DiskKey> DiskTier<K> {
             path: self.path_for(key),
             bytes,
         })
+    }
+
+    /// **落账（按 key；路径由账本按同一规则重建）**。调用方已把内容写到对应 `path`。
+    pub fn commit_spill_key(&mut self, key: K) -> StoreResult<()> {
+        let plan = SpillPlanOf {
+            key,
+            tmp: PathBuf::new(),
+            path: self.path_for(key),
+            bytes: self.block_bytes,
+        };
+        self.commit_spill(&plan)
     }
 
     /// **落账**(调用方已把内容写到 `path`)。幂等(同键覆盖只触达)。

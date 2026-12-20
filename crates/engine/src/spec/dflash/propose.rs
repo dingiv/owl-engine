@@ -265,7 +265,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         let (sid, grew) = {
             let act = self.ingress.active_turn()?;
             let (sid, turn_id) = (act.session_id, act.id);
-            let before = self.store.session_block_table(sid)?.len();
+            let before = self.store.session_view(sid)?.block_table.len();
             // **P0-4**：消费本 turn 的准入 Grant（store 按 turn 解析）。
             let len = self
                 .store
@@ -550,7 +550,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             let act = self.ingress.active_turn()?;
             // GDN 行 = turn 域资源(§28)
             (
-                self.store.session_block_table(act.session_id)?.to_vec(),
+                self.store.session_view(act.session_id)?.block_table.to_vec(),
                 act.gdn_slot,
             )
         };
@@ -563,7 +563,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         let (sid, grew) = {
             let act = self.ingress.active_turn()?;
             let (sid, turn_id) = (act.session_id, act.id);
-            let before = self.store.session_block_table(sid)?.len();
+            let before = self.store.session_view(sid)?.block_table.len();
             // **P0-4**：消费本 turn 的准入 Grant（store 按 turn 解析）。
             let len = self
                 .store
@@ -577,7 +577,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             let act = self.ingress.active_turn()?;
             // GDN 行 = turn 域资源(§28)
             (
-                self.store.session_block_table(act.session_id)?.to_vec(),
+                self.store.session_view(act.session_id)?.block_table.to_vec(),
                 act.gdn_slot,
             )
         };

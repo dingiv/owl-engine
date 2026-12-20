@@ -63,7 +63,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                 // **Transient 捕获绝不为腾准入位下沉/丢弃 Durable**：
                 // 瞬态只是 rollback 加速面，宁可跳过本次捕获。
                 if durability == owl_store::SnapDurability::Transient
-                    && self.store.snap_durability(victim)
+                    && self.store.snapshot_view(victim).durability
                         == Some(owl_store::SnapDurability::Durable)
                 {
                     owl_shared::metrics::with_metrics_store(|m| {
@@ -121,7 +121,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         // 与盘上文件/宿主块/下沉检查同一口径 —— 按单 rank 记会让 TP2 的
         // `plan_snap_offload` 报「账 79MB ≠ 布局 159MB」而弃置整个 turn。
         let (ghosts, disk_ghost) = {
-            let snap_bytes = self.store.snap_file_bytes();
+            let snap_bytes = self.store.store_facts()?.snap_file_bytes;
             self.store.register_snap_captured(
                 key,
                 snap_bytes,

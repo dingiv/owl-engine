@@ -107,6 +107,14 @@ impl DiskStore {
             .commit_spill(plan)
     }
 
+    /// KV 溢写记账（按 key；engine 只报写定事实）。
+    pub fn kv_disk_commit_spill_key(&mut self, key: ChainHash) -> StoreResult<()> {
+        self.kv
+            .as_mut()
+            .ok_or_else(|| StoreError::Invariant("KV 盘层未接线".into()))?
+            .commit_spill_key(key)
+    }
+
     /// KV 回填计划。
     pub fn kv_disk_plan_fill(&self, key: ChainHash) -> StoreResult<FillPlanOf<ChainHash>> {
         self.kv
@@ -195,6 +203,14 @@ impl DiskStore {
             .as_mut()
             .ok_or_else(|| StoreError::Invariant("状态快照域盘层未接线".into()))?
             .commit_spill(plan)
+    }
+
+    /// 快照溢写记账（按 key）。
+    pub fn snap_disk_commit_spill_key(&mut self, key: SnapKey) -> StoreResult<()> {
+        self.snap
+            .as_mut()
+            .ok_or_else(|| StoreError::Invariant("状态快照域盘层未接线".into()))?
+            .commit_spill_key(key)
     }
 
     /// 快照盘读记账。

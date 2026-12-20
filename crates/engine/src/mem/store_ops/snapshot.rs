@@ -97,7 +97,7 @@ impl<D: DeviceClient> Engine<D> {
         if ops.is_empty() {
             return Ok(());
         }
-        if !self.store.snap_disk_enabled() {
+        if !self.store.store_facts()?.snap_disk_enabled {
             return Err(ModelError::EngineInvariant {
                 what: format!("盘层快照收尾:未接盘层却有 {} 张票", ops.len()),
             });
@@ -159,7 +159,7 @@ impl<D: DeviceClient> Engine<D> {
 
     /// A5：若本次释放是最后一个 holder 且 key 在设备层，先校验池槽存在。
     fn preflight_last_snap_slot(&self, key: owl_store::SnapKey, has_other: bool) -> Result<()> {
-        if self.store.snap_locate(key) == Some(owl_store::Tier::Gpu)
+        if self.store.snapshot_view(key).tier == Some(owl_store::Tier::Gpu)
             && !has_other
             && self.device.dev.pool.snap_slot_of(key).is_none()
         {
@@ -248,10 +248,10 @@ impl<D: DeviceClient> Engine<D> {
             }
         }
         for key in self.device.dev.pool.snap_keys() {
-            if self.store.snap_locate(key) != Some(owl_store::Tier::Gpu) {
+            if self.store.snapshot_view(key).tier != Some(owl_store::Tier::Gpu) {
                 out.push(format!(
                     "rank0 槽有 key 但 state 非 Gpu({:?}): {key:?}",
-                    self.store.snap_locate(key)
+                    self.store.snapshot_view(key).tier
                 ));
             }
         }
@@ -265,10 +265,10 @@ impl<D: DeviceClient> Engine<D> {
                 }
             }
             for key in peer.pool.snap_keys() {
-                if self.store.snap_locate(key) != Some(owl_store::Tier::Gpu) {
+                if self.store.snapshot_view(key).tier != Some(owl_store::Tier::Gpu) {
                     out.push(format!(
                         "rank1 槽有 key 但 state 非 Gpu({:?}): {key:?}",
-                        self.store.snap_locate(key)
+                        self.store.snapshot_view(key).tier
                     ));
                 }
             }
@@ -330,7 +330,7 @@ impl<D: DeviceClient> Engine<D> {
         //    不会留下「state=Gpu 但无槽」半态（那正是 2026-12-20 版只报警不清的
         //    代价）。槽必须先清再出账：出账后 `snap_slot_of` 就查不到槽了。
         for (key, _tier) in self.store.snap_orphans() {
-            if !force_held && self.store.snap_holder_count(key).is_some_and(|n| n > 0) {
+            if !force_held && self.store.snapshot_view(key).holder_count > 0 {
                 owl_shared::log_debug!(
                     "store",
                     "孤儿快照 {key:?} 仍被持有 ⇒ 本轮跳过（边界可能尚未发布）"
@@ -461,7 +461,7 @@ impl<D: DeviceClient> Engine<D> {
         // Host 快照 Host→Disk；不能直接在 `plan_snap_offload` 里 Drop。
         // 只有盘也放不下（spill 返回 false/候选耗尽）才回落到 store 的最后
         // Drop 臂。
-        if self.store.snap_host_free_slots()? == 0 {
+        if self.store.store_facts()?.snap_host_free_slots == 0 {
             let candidates = self.store.snap_host_spill_candidates(&[key], 1)?;
             let mut spilled = 0usize;
             for victim in candidates {
@@ -473,7 +473,7 @@ impl<D: DeviceClient> Engine<D> {
                             "snap-move",
                             "host-full:spill {victim:?} Host→Disk (target={key:?})"
                         );
-                        if self.store.snap_host_free_slots()? > 0 {
+                        if self.store.store_facts()?.snap_host_free_slots > 0 {
                             break;
                         }
                     }
@@ -494,7 +494,7 @@ impl<D: DeviceClient> Engine<D> {
         let table = match self
             .device
             .swap_all_ranks(
-                self.store.world().max(1),
+                self.store.store_facts()?.world.max(1),
                 owl_iface::contract::SwapDir::Out,
                 &pieces,
                 table,
@@ -551,7 +551,7 @@ impl<D: DeviceClient> Engine<D> {
         let table = match self
             .device
             .swap_all_ranks(
-                self.store.world().max(1),
+                self.store.store_facts()?.world.max(1),
                 owl_iface::contract::SwapDir::In,
                 &pieces,
                 table,
@@ -710,14 +710,14 @@ impl<D: DeviceClient> Engine<D> {
         session_id: u64,
         key: owl_store::SnapKey,
     ) -> Result<()> {
-        let durable = self.store.snap_durability(key) == Some(owl_store::SnapDurability::Durable);
+        let durable = self.store.snapshot_view(key).durability == Some(owl_store::SnapDurability::Durable);
         if durable {
             if let Some(slot) = self.device.dev.pool.snap_slot_of(key) {
                 // **账说 Host/Disk、池里却还绑着设备槽 = 镜像残留**。
                 // 内容已经在更冷层，直接释放设备槽即可；再调 `snap_offload`
                 // 会报“已在宿主层”，旧兜底随后把这条快照真的丢了，下一轮
                 // restore 就撞 `身份未登记`（ABAB 实测）。
-                match self.store.snap_locate(key) {
+                match self.store.snapshot_view(key).tier {
                     Some(owl_store::Tier::Host) | Some(owl_store::Tier::Disk) => {
                         self.device.clear_snap_slot(key, slot);
                         owl_shared::metrics::with_metrics_store(|m| {
@@ -759,7 +759,7 @@ impl<D: DeviceClient> Engine<D> {
             }
         }
         // A2：victim 仍被当前会话持有；释放该引用，最后一个 holder 才清内容。
-        if self.store.snap_holder_count(key).is_some_and(|n| n > 0) {
+        if self.store.snapshot_view(key).holder_count > 0 {
             if session_id == owl_store::NO_SESSION {
                 owl_shared::log_warn!(
                     "snap",

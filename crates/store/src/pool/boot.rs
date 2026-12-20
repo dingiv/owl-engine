@@ -115,19 +115,19 @@ impl StoreCore {
     }
 
     /// 宿主账房平面数(= TP world;1 = 单卡)。
-    pub fn world(&self) -> usize {
+    pub(crate) fn world(&self) -> usize {
         self.world
     }
 }
 
 impl Store {
     /// TP world（1 = 单卡；2 = 双 rank 镜像）。
-    pub fn world(&self) -> usize {
+    pub(crate) fn world(&self) -> usize {
         self.core.world()
     }
 
     /// 分页池是否启用（legacy 无块表 = false）。
-    pub fn paged(&self) -> bool {
+    pub(crate) fn paged(&self) -> bool {
         self.paged
     }
 
@@ -216,6 +216,27 @@ impl Store {
         self.core.set_snap_plan_cfg(cfg);
     }
 
+    /// 配置快照规划（公开入口：engine 只报 `[store.gdn]` 事实）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn configure_snap_plan(
+        &mut self,
+        density_pages: usize,
+        device_slots: usize,
+        tail_keep: usize,
+        session_cap: usize,
+        session_device_cap: usize,
+        pin_fork: bool,
+    ) {
+        self.set_snap_plan_cfg(crate::SnapPlanCfg {
+            density_pages,
+            device_slots,
+            tail_keep,
+            session_cap,
+            session_device_cap,
+            pin_fork,
+        });
+    }
+
     /// 接入磁盘层（返回两账域目录与容量）。
     pub fn attach_disk(
         &mut self,
@@ -269,32 +290,32 @@ impl Store {
     }
 
     /// KV 盘层是否启用。
-    pub fn disk_enabled(&self) -> bool {
+    pub(crate) fn disk_enabled(&self) -> bool {
         self.core.disk.disk_enabled()
     }
 
     /// 快照盘层是否启用。
-    pub fn snap_disk_enabled(&self) -> bool {
+    pub(crate) fn snap_disk_enabled(&self) -> bool {
         self.core.snap_disk_enabled()
     }
 
     /// KV 盘账实占字节。
-    pub fn disk_used_bytes(&self) -> usize {
+    pub(crate) fn disk_used_bytes(&self) -> usize {
         self.core.disk.disk_used_bytes()
     }
 
     /// 快照盘账实占字节。
-    pub fn snap_disk_used_bytes(&self) -> usize {
+    pub(crate) fn snap_disk_used_bytes(&self) -> usize {
         self.core.disk.snap_disk_used_bytes()
     }
 
     /// 快照盘单条字节（未接线 = None）。
-    pub fn snap_disk_block_bytes(&self) -> Option<usize> {
+    pub(crate) fn snap_disk_block_bytes(&self) -> Option<usize> {
         self.core.snap_disk_block_bytes()
     }
 
     /// KV 盘单块字节（未接线 = None）。
-    pub fn kv_disk_block_bytes(&self) -> Option<usize> {
+    pub(crate) fn kv_disk_block_bytes(&self) -> Option<usize> {
         self.core.disk.kv_disk_block_bytes()
     }
 
@@ -309,12 +330,12 @@ impl Store {
     }
 
     /// 设备槽总数。
-    pub fn slots_total(&self) -> usize {
+    pub(crate) fn slots_total(&self) -> usize {
         self.core.kv_blocks.slots_total()
     }
 
     /// 设备槽空闲数。
-    pub fn slots_free(&self) -> usize {
+    pub(crate) fn slots_free(&self) -> usize {
         self.core.kv_blocks.slots_free()
     }
 
@@ -424,12 +445,12 @@ impl Store {
     }
 
     /// 快照内容是否在宿主层。
-    pub fn snap_host_contains(&self, key: crate::SnapKey) -> bool {
+    pub(crate) fn snap_host_contains(&self, key: crate::SnapKey) -> bool {
         self.core.snapshot.host.contains(key)
     }
 
     /// 快照内容是否在盘层。
-    pub fn snap_disk_contains(&self, key: crate::SnapKey) -> bool {
+    pub(crate) fn snap_disk_contains(&self, key: crate::SnapKey) -> bool {
         self.core.disk.snap_disk_contains(key)
     }
 
@@ -439,7 +460,7 @@ impl Store {
     }
 
     /// 快照耐久性（None = 不在账）。
-    pub fn snap_durability(&self, key: crate::SnapKey) -> Option<crate::SnapDurability> {
+    pub(crate) fn snap_durability(&self, key: crate::SnapKey) -> Option<crate::SnapDurability> {
         self.core.snapshot.state.snap_durability(key)
     }
 
@@ -502,12 +523,12 @@ impl Store {
     }
 
     /// 快照是否被任一 turn holder 持有。
-    pub fn snap_has_any_turn_holder(&self, key: crate::SnapKey) -> bool {
+    pub(crate) fn snap_has_any_turn_holder(&self, key: crate::SnapKey) -> bool {
         self.core.snapshot.state.snap_has_any_turn_holder(key)
     }
 
     /// 快照宿主层空槽数。
-    pub fn snap_host_free_slots(&self) -> crate::StoreResult<usize> {
+    pub(crate) fn snap_host_free_slots(&self) -> crate::StoreResult<usize> {
         self.core.snapshot.host.free_slots()
     }
 
@@ -535,7 +556,7 @@ impl Store {
     }
 
     /// KV 盘账驻留块数。
-    pub fn kv_disk_resident_count(&self) -> usize {
+    pub(crate) fn kv_disk_resident_count(&self) -> usize {
         self.core.disk.kv_disk_resident_count()
     }
 
@@ -605,8 +626,25 @@ impl Store {
 }
 
 impl Store {
+    /// **快照只读视图**：一次返回 tier/durability/holder/层在场事实。
+    pub fn snapshot_view(&self, key: crate::SnapKey) -> crate::gdn::SnapshotView {
+        let state = &self.core.snapshot.state;
+        let (session, depth) = state.snap_session(key).unwrap_or((0, 0));
+        crate::gdn::SnapshotView {
+            tier: state.locate(key),
+            durability: state.snap_durability(key),
+            holder_count: state.snap_holder_count(key).unwrap_or(0),
+            has_any_turn_holder: state.snap_has_any_turn_holder(key),
+            host_present: self.core.snapshot.host.contains(key),
+            disk_present: self.core.disk.snap_disk_contains(key),
+            session,
+            depth,
+            bytes: state.snap_bytes(key).unwrap_or(0),
+        }
+    }
+
     /// 快照当前层账（None = 不在账）。
-    pub fn snap_locate(&self, key: crate::SnapKey) -> Option<crate::Tier> {
+    pub(crate) fn snap_locate(&self, key: crate::SnapKey) -> Option<crate::Tier> {
         self.core.snapshot.state.locate(key)
     }
 
@@ -630,7 +668,7 @@ impl Store {
     }
 
     /// 快照 holder 数。
-    pub fn snap_holder_count(&self, key: crate::SnapKey) -> Option<usize> {
+    pub(crate) fn snap_holder_count(&self, key: crate::SnapKey) -> Option<usize> {
         self.core.snapshot.state.snap_holder_count(key)
     }
 
@@ -880,17 +918,17 @@ impl Store {
 
 impl Store {
     /// 单条快照字节数（宿主/盘预算口径）。
-    pub fn snap_file_bytes(&self) -> usize {
+    pub(crate) fn snap_file_bytes(&self) -> usize {
         self.core.snap_file_bytes()
     }
 
     /// KV 盘预算字节。
-    pub fn kv_disk_budget_bytes(&self) -> usize {
+    pub(crate) fn kv_disk_budget_bytes(&self) -> usize {
         self.core.disk.kv_disk_budget_bytes()
     }
 
     /// 快照盘预算字节。
-    pub fn snap_disk_budget_bytes(&self) -> usize {
+    pub(crate) fn snap_disk_budget_bytes(&self) -> usize {
         self.core.disk.snap_disk_budget_bytes()
     }
 
@@ -952,19 +990,19 @@ impl Store {
     }
 
     /// 快照所属会话与深度（无主 = None）。
-    pub fn snap_session(&self, key: crate::SnapKey) -> Option<(u64, usize)> {
+    pub(crate) fn snap_session(&self, key: crate::SnapKey) -> Option<(u64, usize)> {
         self.core.snapshot.state.snap_session(key)
     }
 }
 
 impl Store {
     /// KV 单槽字节。
-    pub fn slot_bytes(&self) -> usize {
+    pub(crate) fn slot_bytes(&self) -> usize {
         self.core.kv_blocks.slot_bytes()
     }
 
     /// 宿主层 KV 空闲槽数。
-    pub fn host_free_slots(&self) -> crate::StoreResult<usize> {
+    pub(crate) fn host_free_slots(&self) -> crate::StoreResult<usize> {
         self.core.kv_blocks.host_free_slots()
     }
 
@@ -1467,7 +1505,7 @@ impl Store {
     }
 
     /// 快照盘层驻留条数。
-    pub fn snap_disk_resident_count(&self) -> usize {
+    pub(crate) fn snap_disk_resident_count(&self) -> usize {
         self.core.disk.snap_disk_resident_count()
     }
 
@@ -1505,6 +1543,11 @@ impl Store {
         self.core.disk.kv_disk_commit_spill(plan)
     }
 
+    /// KV 盘写记账（按 key；engine 写定后上报）。
+    pub fn kv_disk_commit_spill_key(&mut self, key: crate::ChainHash) -> crate::StoreResult<()> {
+        self.core.disk.kv_disk_commit_spill_key(key)
+    }
+
     /// KV 盘读计划。
     pub fn kv_disk_plan_fill(
         &self,
@@ -1537,6 +1580,11 @@ impl Store {
         plan: &crate::tier::disk::SpillPlanOf<crate::SnapKey>,
     ) -> crate::StoreResult<()> {
         self.core.disk.snap_disk_commit_spill(plan)
+    }
+
+    /// 快照盘写记账（按 key）。
+    pub fn snap_disk_commit_spill_key(&mut self, key: crate::SnapKey) -> crate::StoreResult<()> {
+        self.core.disk.snap_disk_commit_spill_key(key)
     }
 
     /// 快照盘读计划。
