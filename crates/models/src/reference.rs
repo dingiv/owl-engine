@@ -486,11 +486,6 @@ fn reduce_rec(
         Op::Call { op, .. } => Err(ModelError::Msg(format!(
             "CPU 参考解释器未覆盖动作 {op:?}(server/引擎路径实现)"
         ))),
-        // CPU share 是 host-op（依赖 pinned host bank + pool），CPU 参考面
-        // 没有这套执行体 ⇒ 结构化拒绝，绝不静默当恒等。
-        Op::CpuShareSubmit { .. } | Op::CpuShareFinish { .. } => Err(ModelError::Msg(
-            "CPU 参考解释器不支持 CpuShare host-op（仅 eager 引擎路径）".into(),
-        )),
         Op::SlotWrite => itp.slot_write(&ins[0]),
         // **换流/合流**(刀 B):宿主参考面没有设备流 —— 纯值透传
         // (`Route` = 父块别名;`Join` = 第二个父的别名,`ins[0]` 只为求值顺序)。

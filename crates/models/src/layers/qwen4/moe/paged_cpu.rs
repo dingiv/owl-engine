@@ -335,14 +335,14 @@ impl QuantAct {
             // SAFETY: 行宽已校验；`x/scale/group_sum` 的长度是构造期不变式
             // （rows*cols / rows*groups），本函数不 resize。
             let done = unsafe {
-                fill_from_avx2(&mut self.x, &mut self.scale, &mut self.group_sum, xs, cols)
+                fill_from_avx2(&mut self.x, &mut self.scale, &mut self.group_sum, xs, None, cols)
             };
             if done {
                 return Ok(());
             }
             // 非有限输入：整批退回标量档（部分写入会被覆盖）
         }
-        fill_from_scalar(&mut self.x, &mut self.scale, &mut self.group_sum, xs, cols);
+        fill_from_scalar(&mut self.x, &mut self.scale, &mut self.group_sum, xs, None, cols);
         Ok(())
     }
 
@@ -369,6 +369,85 @@ impl QuantAct {
             rows: 1,
             cols,
         })
+    }
+
+    /// 空的多行缓冲（只分配不量化；给 `requantize_selected` 复用）。
+    pub fn blank(rows: usize, cols: usize) -> Result<Self, String> {
+        if rows == 0 || cols == 0 || !cols.is_multiple_of(32) {
+            return Err(format!("QuantAct: rows={rows} cols={cols} 非法"));
+        }
+        let groups = cols / 32;
+        Ok(Self {
+            x: vec![0i8; rows * cols],
+            scale: vec![1.0f32; rows * groups],
+            group_sum: vec![0i32; rows * groups],
+            rows,
+            cols,
+        })
+    }
+
+    /// **只量化被 CPU 选中的 token 行**（其余行保持旧值/不使用）。
+    /// 与全量量化同一算式（同一 AVX2/scalar 核），只是跳过未用行。
+    pub fn requantize_selected(
+        &mut self,
+        x: &[f32],
+        t: usize,
+        cols: usize,
+        used: &[bool],
+    ) -> Result<(), String> {
+        if t == 0 || cols == 0 || !cols.is_multiple_of(32) || used.len() != t {
+            return Err(format!(
+                "QuantAct::requantize_selected: t={t}/cols={cols}/used={} 非法",
+                used.len()
+            ));
+        }
+        if x.len() != t.checked_mul(cols).ok_or("QuantAct: T·H 溢出")? {
+            return Err(format!(
+                "QuantAct::requantize_selected: x={} ≠ t×cols={}",
+                x.len(),
+                t * cols
+            ));
+        }
+        if self.rows != t || self.cols != cols {
+            *self = Self::blank(t, cols)?;
+        }
+        let mut rows: Vec<&[f32]> = Vec::new();
+        let mut ids: Vec<usize> = Vec::new();
+        for (r, &u) in used.iter().enumerate() {
+            if u {
+                rows.push(&x[r * cols..(r + 1) * cols]);
+                ids.push(r);
+            }
+        }
+        if rows.is_empty() {
+            return Ok(());
+        }
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: 缓冲尺寸由 rows/cols 不变式保证，行宽校验在上面。
+            let done = unsafe {
+                fill_from_avx2(
+                    &mut self.x,
+                    &mut self.scale,
+                    &mut self.group_sum,
+                    &rows,
+                    Some(&ids),
+                    cols,
+                )
+            };
+            if done {
+                return Ok(());
+            }
+        }
+        fill_from_scalar(
+            &mut self.x,
+            &mut self.scale,
+            &mut self.group_sum,
+            &rows,
+            Some(&ids),
+            cols,
+        );
+        Ok(())
     }
 
     pub fn cols(&self) -> usize {
@@ -420,10 +499,12 @@ fn fill_from_scalar(
     scale: &mut [f32],
     group_sum: &mut [i32],
     xs: &[&[f32]],
+    row_ids: Option<&[usize]>,
     cols: usize,
 ) {
     let groups = cols / 32;
-    for (r, row) in xs.iter().enumerate() {
+    for (ri, row) in xs.iter().enumerate() {
+        let r = row_ids.map(|v| v[ri]).unwrap_or(ri);
         let base = r * cols;
         for g in 0..groups {
             let chunk = &row[g * 32..(g + 1) * 32];
@@ -479,6 +560,7 @@ unsafe fn fill_from_avx2(
     scale: &mut [f32],
     group_sum: &mut [i32],
     xs: &[&[f32]],
+    row_ids: Option<&[usize]>,
     cols: usize,
 ) -> bool {
     use std::arch::x86_64::*;
@@ -488,7 +570,8 @@ unsafe fn fill_from_avx2(
     let perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
     let vhi = _mm256_set1_epi32(127);
     let vlo = _mm256_set1_epi32(-127);
-    for (r, row) in xs.iter().enumerate() {
+    for (ri, row) in xs.iter().enumerate() {
+        let r = row_ids.map(|v| v[ri]).unwrap_or(ri);
         let base = r * cols;
         for g in 0..groups {
             let p = unsafe { row.as_ptr().add(g * 32) };
@@ -1338,7 +1421,7 @@ mod tests {
         let mut x = vec![0i8; rows.len() * cols];
         let mut scale = vec![0f32; rows.len() * groups];
         let mut sum = vec![0i32; rows.len() * groups];
-        fill_from_scalar(&mut x, &mut scale, &mut sum, &refs, cols);
+        fill_from_scalar(&mut x, &mut scale, &mut sum, &refs, None, cols);
 
         assert_eq!(got.x, x, "x 不一致");
         assert_eq!(got.group_sum, sum, "group_sum 不一致");

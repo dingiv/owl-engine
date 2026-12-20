@@ -13,9 +13,8 @@
 //! - grouped 核只有 **F16** 执行域，BF16 模型在入口/出口各一次 cast；
 //! - 缺 weight / 越界 / 几何不支持 = 毒化或结构化错误，**不静默走 Dense**。
 
-/// **CPU expert pool**（P0；一 worker 一 expert，学 SGLang KT 的 submit/sync）
+/// decode CPU 协同：graph 内 publish/wait + 持久行池（唯一主路）
 pub mod cpu_bridge;
-pub mod cpu_pool;
 pub mod cpu_row_pool;
 pub mod expert_gemm;
 pub mod paged;

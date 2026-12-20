@@ -1257,21 +1257,9 @@ pub struct StoreMoeCfg {
     /// **全局换入预算**（0 = 沿用每层 `adapt_swaps`）。
     #[serde(default = "default_adapt_swaps_total")]
     pub adapt_swaps_total: usize,
-    /// **数值护栏逃生门**（2026-12-17）：`residency < 1.0` 且**无 CPU 腿**时，
-    /// boot 默认**响亮拒启** —— 实测（同 build、41:00、纯文本 3 token）：
-    /// 全驻留答 `9*43+34` → `421`；`residency=0.9`/`0.5` 答"胡话"（MoE 静默错值，
-    /// 无 NaN 无报错）。静默错值是最坏一类 ⇒ 默认拒；只有排障时才把它置 true。
-    #[serde(default)]
-    pub allow_partial_numeric_risk: bool,
     /// CPU pool worker 数；0 = 物理核数-1（由引擎按机器算）。
     #[serde(default)]
     pub cpu_threads: usize,
-    /// CPU 数值路径：f32（严格）| i8（快，相对误差 ~0.6%）。
-    #[serde(default)]
-    pub cpu_math: MoeCpuMath,
-    /// prefill CPU 协同的 chunk 上限（token 数；共享 host 账按此分配）。
-    #[serde(default = "default_prefill_max_t")]
-    pub prefill_max_t: usize,
 }
 
 /// `[store.moe] evict` 的取值。
@@ -1282,10 +1270,6 @@ pub enum MoeEvict {
     Lru,
     /// 频率优先：受害者 = `(hits 最小, lastuse 最小)`；hits 每 1024 步减半。
     Lfu,
-    /// 静态 decode 热集：miss 不驱逐/不搬页，交 CPU。
-    Static,
-    /// host-direct：miss 不驱逐/不搬页，GPU 读 E 行 host bank。
-    Host,
 }
 
 fn default_adapt_swaps() -> usize {
@@ -1325,17 +1309,6 @@ fn default_adapt_swaps_total() -> usize {
     96
 }
 
-/// `[store.moe] cpu_math`：CPU 账域的数值路径。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum MoeCpuMath {
-    /// AVX2 f32（严格口径；CPU share 的默认）
-    #[default]
-    F32,
-    /// AVX2 per-group int8（~2×；相对误差 ~0.6%，仅冷 expert opt-in）
-    I8,
-}
-
 impl Default for StoreMoeCfg {
     fn default() -> Self {
         Self {
@@ -1347,7 +1320,6 @@ impl Default for StoreMoeCfg {
             evict: MoeEvict::Lru,
             profile: String::new(),
             heat_dump: String::new(),
-            allow_partial_numeric_risk: false,
             adaptive: true,
             adapt_swaps: default_adapt_swaps(),
             adapt_decay: default_adapt_decay(),
@@ -1355,14 +1327,8 @@ impl Default for StoreMoeCfg {
             adapt_every: default_adapt_every(),
             adapt_swaps_total: default_adapt_swaps_total(),
             cpu_threads: 0,
-            cpu_math: MoeCpuMath::I8,
-            prefill_max_t: default_prefill_max_t(),
         }
     }
-}
-
-fn default_prefill_max_t() -> usize {
-    2048
 }
 
 /// **PLE 表的落地方式**（`[store.ple] table`）。
@@ -4224,18 +4190,6 @@ impl OwlConfig {
                 return Err(format!(
                     "[store.moe] cpu_threads = {} 超过 256",
                     self.store.moe.cpu_threads
-                ));
-            }
-            if self.store.moe.cpu_math != MoeCpuMath::I8 {
-                return Err(
-                    "[store.moe] cpu_math 只接 \"i8\"（CPU 协同主路行并行核是 i8）"
-                        .to_string(),
-                );
-            }
-            if !(17..=4096).contains(&self.store.moe.prefill_max_t) {
-                return Err(format!(
-                    "[store.moe] prefill_max_t = {} 必须在 [17, 4096]",
-                    self.store.moe.prefill_max_t
                 ));
             }
             if !self.cuda.graph {

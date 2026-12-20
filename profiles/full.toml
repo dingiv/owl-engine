@@ -116,16 +116,17 @@ disk_pool_dir = ""
 prefix_cache = true
 no_reclaim = false
 
-# MoE expert 分层：device 槽 → host → disk
+# MoE expert 离线：K<E 时 decode CPU 协同 + prefill GPU 搬运计算
 [store.moe]
-# 开 Paged Experts（Qwen4 专用；K<E 时唯一主路 = CPU 协同，旧 GPU 搬页/plan/ring 已删除）
+# 开 Paged Experts（Qwen4 专用）：K=E 全驻留直算；K<E 时
+#   · decode/verify（t≤16）：GPU resident hit + CPU pool 算 miss（唯一主路）
+#   · prefill（t>16）：GPU plan → copy_awq → slot_ids → expert GEMM → combine
 enabled = false
 # host 层：pinned（当前唯一实现；mmap/off 未接线）
 host = "pinned"
 # 磁盘层目录（空 = 关；非空未接线）
 disk_dir = ""
-# 兼容保留：K<E 已无 GPU 驱逐/搬页分支，驻留集由装载期 profile + turn/轮边界
-# 自适应（adaptive）维护；miss 全部交 CPU 池（直读 pinned host bank）。
+# prefill 搬运的 LRU/LFU 落槽策略（decode 不走 plan/copy）
 evict = "lru"
 # 按热度放置的 STRP 档（空 = 关；非空 = 装载期按该档排名填 K 个槽）
 profile = ""
@@ -139,13 +140,9 @@ adapt_min_gain = 1.5
 adapt_every = 2
 adapt_swaps_total = 96
 # 数值护栏兼容键（K<E 现在必走 CPU 协同；保留旧键避免旧档直接解析失败）
-allow_partial_numeric_risk = false
 # CPU 协同 worker 数（0 = 自动：逻辑核/2 - 1）
 cpu_threads = 0
-# CPU 协同数值路径（行并行核 = per-group int8；只接 i8）
-cpu_math = "i8"
 # prefill CPU 协同共享 host 账的 chunk 上限（token 数；17..4096）
-prefill_max_t = 2048
 
 [store.ple]
 # pinned（47.7 GiB pinned 段）| mmap（检查点 shard 只读映射 + host gather）

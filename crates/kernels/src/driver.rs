@@ -686,25 +686,15 @@ pub fn resolve(req: OpReq) -> KernelPick {
         "elems.moe_combine_f16" => elems::moe_combine_f16(ax(0), ax(1), ax(2)),
         "elems.moe_combine_masked_f16" => elems::moe_combine_masked(ax(0), ax(1)),
         "elems.moe_paged_plan_f32" => elems::moe_paged_plan_f32(ax(0), ax(1), ax(2)),
-        "elems.moe_wait_flag_u32" => elems::moe_wait_flag_u32(),
         "elems.moe_cpu_publish_f32" => elems::moe_cpu_publish(),
         "elems.moe_cpu_wait_u32" => elems::moe_cpu_wait(),
         "elems.moe_paged_hit_slots_f32" => elems::moe_paged_hit_slots(ax(0)),
-        "elems.moe_paged_prefill_publish_f32" => elems::moe_paged_prefill_publish(),
-        "elems.moe_paged_select_cpu_f32" => elems::moe_paged_select_cpu(),
-        "elems.moe_quant_act_i8_row_host_f16" => elems::moe_quant_act_i8_row_host(ax(0), ax(1)),
-        "elems.moe_combine_cpu_prefill_f32" => elems::moe_combine_cpu_prefill(ax(0), ax(1), ax(2)),
         "elems.moe_paged_copy" => elems::moe_paged_copy(ax(0), ax(1)),
         "elems.moe_paged_copy_awq" => elems::moe_paged_copy_awq(ax(0), ax(1)),
-        "elems.moe_paged_split_page_f32" => elems::moe_paged_split_page(ax(0)),
-        "elems.moe_paged_copy_awq_ring" => elems::moe_paged_copy_awq_ring(ax(0), ax(1)),
-        "elems.moe_paged_map_from_list" => elems::moe_paged_map_from_list(ax(0)),
-        "elems.moe_paged_silu_mul_map_f16" => elems::moe_paged_silu_mul_map(ax(0), ax(1)),
         "elems.moe_paged_slot_ids_f32" => elems::moe_paged_slot_ids_f32(ax(0), ax(1) != 0),
         "elems.moe_paged_slot_ids_f32_awq" => {
             elems::moe_paged_slot_ids_f32_awq(ax(0), ax(1) != 0)
         }
-        "elems.moe_paged_cpu_split" => elems::moe_paged_cpu_split(),
         "elems.moe_paged_gather_f16" => elems::moe_paged_gather_f16(ax(0), ax(1)),
         "elems.moe_paged_unpermute_f16" => elems::moe_paged_unpermute_f16(ax(0), ax(1)),
         "elems.moe_paged_combine_f16" => elems::moe_paged_combine_f16(ax(0), ax(1), ax(2)),
@@ -724,7 +714,6 @@ pub fn resolve(req: OpReq) -> KernelPick {
         "elems.hc_combine_norm_f16" => elems::hc_combine_norm_f16(ax(0), ax(1), ax(2)),
         "elems.hc_norm_concat_f16" => elems::hc_norm_concat(ax(0), ax(1), ax(2)),
         "elems.hc_combine4_f16" => elems::hc_combine4(ax(0), ax(1), ax(2)),
-        "elems.moe_combine_cpu_f16" => elems::moe_combine_cpu(ax(0), ax(1), ax(2)),
         "elems.moe_combine_cpu_f32" => elems::moe_combine_cpu_f32(ax(0), ax(1), ax(2)),
         "elems.gemm_i8w_a8_tc_mt_f16" => {
             elems::gemm_i8w_a8_tc_mt_f16(ax(0), ax(1), ax(2))
@@ -5606,14 +5595,6 @@ pub mod elems {
     }
 
     // ---- Paged Experts（2026-12-05）----
-    /// `owl_moe_wait_flag_u32`：单 warp，thread 0 自旋 host-mapped flag。
-    pub fn moe_wait_flag_u32() -> KernelPick {
-        KernelPick::of::<crate::ops::elems::MoeWaitFlagU32>(Shape {
-            grid: (1, 1, 1),
-            block: (32, 1, 1),
-            smem: 0,
-        })
-    }
 
     /// `owl_moe_cpu_publish_f32`：单 CTA（host 数组 + req 单写者）。
     pub fn moe_cpu_publish() -> KernelPick {
@@ -5633,52 +5614,9 @@ pub mod elems {
         })
     }
 
-    /// `owl_moe_paged_select_cpu_f32`：单 CTA 256 线程（bitonic 排序 256 项）。
-    pub fn moe_paged_select_cpu() -> KernelPick {
-        KernelPick::of::<crate::ops::elems::MoePagedSelectCpuF32>(Shape {
-            grid: (1, 1, 1),
-            block: (256, 1, 1),
-            smem: 0,
-        })
-    }
 
-    /// `owl_moe_paged_prefill_publish_f32`：单 CTA（256 线程扫 n，写 host 账+req）。
-    pub fn moe_paged_prefill_publish() -> KernelPick {
-        KernelPick::of::<crate::ops::elems::MoePagedPrefillPublish>(Shape {
-            grid: (1, 1, 1),
-            block: (256, 1, 1),
-            smem: 0,
-        })
-    }
 
-    /// `owl_moe_quant_act_i8_row_host_f16`：1 warp / 32 列组，block 256（8 warps）。
-    pub fn moe_quant_act_i8_row_host(t: usize, h: usize) -> KernelPick {
-        assert!(
-            t > 0 && h > 0 && h.is_multiple_of(32),
-            "moe_quant_act_host: t/h 非法（{t}/{h}）"
-        );
-        // 1 block = 同一行连续 8 个组（block 内合并 host 写）
-        let gpr = (h / 32).div_ceil(8);
-        let blocks = t * gpr;
-        KernelPick::of::<crate::ops::elems::MoeQuantActI8RowHostF16>(Shape {
-            grid: (blocks as u32, 1, 1),
-            block: (256, 1, 1),
-            smem: 0,
-        })
-    }
 
-    /// `owl_moe_combine_cpu_prefill_f32`：grid=(t, ceil(h/256))，block 256。
-    pub fn moe_combine_cpu_prefill(t: usize, k: usize, h: usize) -> KernelPick {
-        assert!(
-            t > 0 && (1..=32).contains(&k) && h > 0,
-            "moe_combine_cpu_prefill: t/k/h 非法（{t}/{k}/{h}）"
-        );
-        KernelPick::of::<crate::ops::elems::MoeCombineCpuPrefillF32>(Shape {
-            grid: (t as u32, h.div_ceil(256) as u32, 1),
-            block: (256, 1, 1),
-            smem: 0,
-        })
-    }
 
     /// `owl_moe_paged_plan_f32`：单 block（1024 线程；thread 0 串行落户）。
     pub const MOE_PAGED_MAX_E: usize = 1024;
@@ -5737,54 +5675,9 @@ pub mod elems {
         })
     }
 
-    /// `owl_moe_paged_map_from_list`：128 thread/block，grid = ceil(s/128)。
-    pub fn moe_paged_map_from_list(slots: usize) -> KernelPick {
-        assert!(
-            (1..=MOE_PAGED_MAX_K).contains(&slots),
-            "MoE paged map 要求 s ∈ [1,{MOE_PAGED_MAX_K}]（得 {slots}）"
-        );
-        KernelPick::of::<crate::ops::elems::MoePagedMapFromList>(Shape {
-            grid: (slots.div_ceil(128) as u32, 1, 1),
-            block: (128, 1, 1),
-            smem: 0,
-        })
-    }
 
-    /// `owl_moe_paged_silu_mul_map_f16`：grid=(ceil(rows/512), slots)，block 256。
-    pub fn moe_paged_silu_mul_map(rows: usize, slots: usize) -> KernelPick {
-        assert!(rows > 0 && slots > 0, "silu_mul_map: rows/slots 非法");
-        KernelPick::of::<crate::ops::elems::MoePagedSiluMulMapF16>(Shape {
-            grid: (rows.div_ceil(512) as u32, slots as u32, 1),
-            block: (256, 1, 1),
-            smem: 0,
-        })
-    }
 
-    /// `owl_moe_paged_copy_awq_ring`：**persistent 小 grid**（≤96 blocks，
-    /// 2026-12-20；旧形 R×16×9 个 block 会饿死同层 compute 流）。
-    pub fn moe_paged_copy_awq_ring(ring_slots: usize, count: usize) -> KernelPick {
-        assert!(
-            (1..=MOE_PAGED_MAX_K).contains(&ring_slots),
-            "MoE paged copy(awq ring) 要求 R ∈ [1,{MOE_PAGED_MAX_K}]（得 {ring_slots}）"
-        );
-        assert!(count >= 1, "MoE paged copy(awq ring): count 必须 ≥ 1");
-        let total = count * MOE_PAGED_COPY_SPLIT * 9;
-        let blocks = total.clamp(1, 8);
-        KernelPick::of::<crate::ops::elems::MoePagedCopyAwqRing>(Shape {
-            grid: (blocks as u32, 1, 1),
-            block: (256, 1, 1),
-            smem: 0,
-        })
-    }
 
-    /// `owl_moe_paged_cpu_split`：一 block 串行扫 E（≤1024）。
-    pub fn moe_paged_cpu_split() -> KernelPick {
-        KernelPick::of::<crate::ops::elems::MoePagedCpuSplit>(Shape {
-            grid: (1, 1, 1),
-            block: (32, 1, 1),
-            smem: 0,
-        })
-    }
 
     /// `owl_moe_paged_slot_ids_f32`：`single` ⇒ 一个 1024 线程 block
     /// （收口 slot_ids + offsets；n ≤ K ≤ 1024），否则一维 grid（n / 256）。
@@ -5929,25 +5822,7 @@ pub mod elems {
         })
     }
 
-    /// CPU 专家行归约：`aux=[n,H,T]`，grid=(T, ceil(H/256))。
-    pub fn moe_combine_cpu(n: usize, h: usize, t: usize) -> KernelPick {
-        assert!(n >= 1 && h > 0 && t > 0, "moe_combine_cpu: n/h/t 必须 > 0");
-        KernelPick::of::<crate::ops::elems::MoeCombineCpuF16>(Shape {
-            grid: (t as u32, h.div_ceil(256) as u32, 1),
-            block: (256, 1, 1),
-            // row[n] U32 + weight[n] F32 的 CTA 级缓存
-            smem: (n * 8) as u32,
-        })
-    }
 
-    /// `owl_moe_paged_split_page_f32`：n 个 entry 的 hit/miss 分流。
-    pub fn moe_paged_split_page(entries: usize) -> KernelPick {
-        KernelPick::of::<crate::ops::elems::MoePagedSplitPageF32>(Shape {
-            grid: (entries.div_ceil(256) as u32, 1, 1),
-            block: (256, 1, 1),
-            smem: 0,
-        })
-    }
 
     /// CPU 专家行归约 f32 版：`cpu` 是 `[n,H]` F32。
     pub fn moe_combine_cpu_f32(n: usize, h: usize, t: usize) -> KernelPick {

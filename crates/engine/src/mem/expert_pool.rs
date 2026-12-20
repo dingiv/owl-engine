@@ -27,7 +27,7 @@ use owl_models::formats::qwen4::Qwen4Cfg;
 use owl_models::layers::qwen4::moe::expert_gemm::F8_SCALE_BLOCK;
 use owl_models::layers::qwen4::moe::paged::{
     AwqBankTensors, AwqHostBank, GgufBankTensors, GgufHostBank, PagedExpertLayer, PagedHost,
-    PagedHostBank, PagedQuant, PagedRing, PagedRuntime, PagedSlot, PagedSpec, PagedStat,
+    PagedHostBank, PagedQuant, PagedRuntime, PagedSlot, PagedSpec, PagedStat,
     PagedState,
 };
 use owl_models::layers::qwen4::moe::paged_cpu::{AwqHostPtrs, HostRegion};
@@ -668,9 +668,7 @@ async fn build_qwen4_paged_gguf_layers<D: DeviceClient>(
                 down: d.3.clone(),
             }),
             state,
-            ring: None,
             cpu_bridge: None,
-            cpu_share: None,
         });
     }
     // 收尾（每个投影已各自排空；这一次是幂等的兜底）
@@ -972,8 +970,6 @@ async fn build_fp8<D: DeviceClient>(
                 down_scale: TensorOps::of_block(sds.id, Dtype::F32, vec![k * dr, dc]),
             }),
             state,
-            ring: None,
-            cpu_share: None,
             cpu_bridge: None,
         });
     }
@@ -1059,39 +1055,6 @@ async fn build_awq<D: DeviceClient>(
         ("down_proj", "weight_zero_point", Dtype::U32, dz),
     ];
 
-    // **全局 ring staging（2026-12-12）**：R 个槽只分配一次，所有层共用；
-    // 每层 prefill 前把该层 host expert copy 进同一份 bank，算完覆盖给下一层。
-    // 旧实现每层一份 R 槽 ⇒ 40×R×1.8MiB（R=32 时 2.3GiB），纯属重复。
-    let ring_r = if spec.ring_slots > 0 && k < e {
-        spec.ring_slots.min(k)
-    } else {
-        0
-    };
-    let ring_shared: Option<AwqBankTensors> = if ring_r > 0 {
-        let mut seg = Vec::with_capacity(9);
-        for (proj, _, _, part) in parts {
-            seg.push(
-                device_segment(face, ring_r * part, &format!("paged.ring.global.{proj}")).await?,
-            );
-        }
-        let mk_ring = |ix: usize, dtype: Dtype, rows: usize, cols: usize| {
-            TensorOps::of_block(seg[ix].id, dtype, vec![rows, cols])
-        };
-        Some(AwqBankTensors {
-            gate: mk_ring(0, Dtype::U8, ring_r * i, h / 2),
-            up: mk_ring(1, Dtype::U8, ring_r * i, h / 2),
-            down: mk_ring(2, Dtype::U8, ring_r * h, i / 2),
-            gate_scale: mk_ring(3, Dtype::BF16, ring_r * i, h / 32),
-            up_scale: mk_ring(4, Dtype::BF16, ring_r * i, h / 32),
-            down_scale: mk_ring(5, Dtype::BF16, ring_r * h, i / 32),
-            gate_zp: mk_ring(6, Dtype::U32, ring_r * (i / 8), h / 32),
-            up_zp: mk_ring(7, Dtype::U32, ring_r * (i / 8), h / 32),
-            down_zp: mk_ring(8, Dtype::U32, ring_r * (h / 8), i / 32),
-        })
-    } else {
-        None
-    };
-
     let mut out = Vec::with_capacity(layers);
     let mut host_total = 0usize;
     let mut slot_total = 0usize;
@@ -1111,7 +1074,7 @@ async fn build_awq<D: DeviceClient>(
             check_rank_row(r, e, k, Some(l))?;
         }
         // **K=E 且无热度重排** ⇒ host bank 只用于 seed，直种设备、免 pinned store。
-        let resident = k == e && rank_l.is_none() && !spec.cpu_share;
+        let resident = k == e && rank_l.is_none();
         let mut host: Vec<(Bytes, u64)> = Vec::with_capacity(9);
         if !resident {
             let t0 = std::time::Instant::now();
@@ -1340,54 +1303,6 @@ async fn build_awq<D: DeviceClient>(
                 cpu,
             }
         };
-        // **第二刀 ring**：只分配 R 个槽的九段；host expert 列表 = rank 的
-        // 后半段（无 rank = K..E）。内容由 `copy_ring_awq` 按批写入。
-        let ring = if !resident && ring_r > 0 {
-            let host_ids: Vec<u32> = match rank_l {
-                Some(rank) => rank[k..e].to_vec(),
-                None => (k..e).map(|x| x as u32).collect(),
-            };
-            let hb = face
-                .alloc(Dtype::U32, host_ids.len(), &tag("ring.host_experts"))
-                .await?;
-            upload_u32(face, &hb, &host_ids, &tag("ring.host_experts")).await?;
-            // **prefill CPU share**（2026-12-20，动态挑选）：cpu_n 只是目标份额
-            // （G = host_n − cpu_n 个非驻留专家留 GPU ring）；实际每层由 GPU
-            // `select_cpu` 按本轮路由行数把「最重的 G 个」写进 stream_list、
-            // 其余进 cpu_flag（同时天然处理 adaptive 换槽后的驻留表漂移）。
-            let host_n = host_ids.len();
-            let cpu_n = if spec.prefill_share > 0.0 {
-
-                ((host_n as f64 * spec.prefill_share as f64).floor() as usize)
-                    .min(host_n.saturating_sub(1))
-            } else {
-                0
-            };
-            let g_gpu = host_n - cpu_n;
-            let (cpu_flag, stream_list) = if cpu_n > 0 {
-                let fb = face.alloc(Dtype::U32, e, &tag("ring.cpu_flag")).await?;
-                let sb = face
-                    .alloc(Dtype::U32, g_gpu, &tag("ring.stream_list"))
-                    .await?;
-                (
-                    Some(TensorOps::of_block(fb.id, Dtype::U32, vec![e])),
-                    Some(TensorOps::of_block(sb.id, Dtype::U32, vec![g_gpu])),
-                )
-            } else {
-                (None, None)
-            };
-            Some(PagedRing {
-                // 同块 clone：所有层共用这一份 staging bank。
-                awq: ring_shared.clone().expect("ring bank"),
-                host_experts: TensorOps::of_block(hb.id, Dtype::U32, vec![host_ids.len()]),
-                slots: ring_r,
-                cpu_experts: cpu_n,
-                cpu_flag,
-                stream_list,
-            })
-        } else {
-            None
-        };
         out.push(PagedExpertLayer {
             host: PagedHost::Awq(host_bank),
             slot: PagedSlot::Awq(AwqBankTensors {
@@ -1402,8 +1317,6 @@ async fn build_awq<D: DeviceClient>(
                 down_zp: mk(8, Dtype::U32, k * (h / 8), i / 32),
             }),
             state,
-            ring,
-            cpu_share: None,
             cpu_bridge: None,
         });
     }

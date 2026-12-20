@@ -11,7 +11,6 @@
 //! (2026-10-12 用户律:Kernel/Spec 节点消灭,唯一算子节点 = Call。)
 
 use crate::contract::{Arg, Bytes, KernelSource, LaunchMsg};
-use std::sync::Arc;
 
 use owl_kernels::driver::OpId;
 use owl_kernels::spec::SlotSrc;
@@ -231,7 +230,6 @@ pub enum SemanticKernel {
     /// 同上 **+ scale·silu epilogue**（HC down 专用，逐位等价旧链）
     DenseGemvW4a16G32GSiluF16,
     /// CPU 专家行归约（P1 双轨制入口）
-    MoeCombineCpuF16,
     MoeCombineCpuF32,
     /// **MoE grouped expert W4A16 GEMM —— 两波档**（刀 B）：寻址由
     /// `bounds[2n]`（逐行 [start,end)，槽不必相邻）+ `slot_map[n]` 给出 ⇒
@@ -276,35 +274,25 @@ pub enum SemanticKernel {
     MoePagedHitSlotsF32,
     /// **Paged Experts：设备端落户**（单波 LRU / 多波 rank 分波）
     MoePagedPlanF32,
-    MoeWaitFlagU32,
     /// graph 内发布 CPU-miss 请求（host-mapped req/ids/x）
     MoeCpuPublish,
     /// graph 内等待 CPU 完成（done >= req，动态 target）
     MoeCpuWaitU32,
     /// prefill CPU share：每层动态挑最省的非驻留专家进 cpu_flag / stream_list
-    MoePagedSelectCpuF32,
     /// prefill CPU share：masked route + 共享 host 账 + 每层 n/req++（单 CTA）
-    MoePagedPrefillPublish,
     /// prefill CPU share：x16 → host-mapped QuantAct 三件（per-32 组）
-    MoeQuantActI8RowHostF16,
     /// prefill CPU share：每 token row 加 weight*parts[entry]（只读 CPU entry）
-    MoeCombineCpuPrefillF32,
     /// **Paged Experts：host → K 槽**（六段：gate/up/down × 权重/scale）
     MoePagedCopy,
     /// **Paged Experts：host → K 槽**（AWQ 九段：三件套 × 三投影）
     MoePagedCopyAwq,
-    MoePagedSplitPageF32,
     /// **Paged Experts：host → ring**（AWQ 九段；第二刀）
-    MoePagedCopyAwqRing,
     /// **Paged Experts：resident/host batch 的 bounds + slot_map**
-    MoePagedMapFromList,
-    MoePagedSiluMulMapF16,
     /// **Paged Experts：每波 entry → 槽号**（非本波 = K）
     MoePagedSlotIdsF32,
     /// **Paged Experts：slot_ids（AWQ）** —— 同核，`dep` 槽 = U8
     MoePagedSlotIdsF32Awq,
     /// **Paged Experts：CPU/GUP 拆分**（miss 专家按行数 ≤ rows_max 归 CPU）
-    MoePagedCpuSplit,
     /// **Paged Experts：只 gather 命中 entry**
     MoePagedGatherF16,
     /// **Paged Experts：dispatch 序 → entry 原序**
@@ -769,7 +757,6 @@ impl SemanticKernel {
             SemanticKernel::DenseGemvW4a16G32F16 => "elems.dense_gemv_w4a16_g32_f16",
             SemanticKernel::DenseGemvW4a16G32GF16 => "elems.dense_gemv_w4a16_g32_g_f16",
             SemanticKernel::DenseGemvW4a16G32GSiluF16 => "elems.dense_gemv_w4a16_g32_g_silu_f16",
-            SemanticKernel::MoeCombineCpuF16 => "elems.moe_combine_cpu_f16",
             SemanticKernel::MoeCombineCpuF32 => "elems.moe_combine_cpu_f32",
 
             SemanticKernel::MoeExpertGemmW4A8F16 => "elems.moe_expert_gemm_w4a8_f16",
@@ -813,22 +800,12 @@ impl SemanticKernel {
             SemanticKernel::MoePagedCombineMaskedF16 => "elems.moe_combine_masked_f16",
             SemanticKernel::MoePagedHitSlotsF32 => "elems.moe_paged_hit_slots_f32",
             SemanticKernel::MoePagedPlanF32 => "elems.moe_paged_plan_f32",
-            SemanticKernel::MoeWaitFlagU32 => "elems.moe_wait_flag_u32",
             SemanticKernel::MoeCpuPublish => "elems.moe_cpu_publish_f32",
             SemanticKernel::MoeCpuWaitU32 => "elems.moe_cpu_wait_u32",
-            SemanticKernel::MoePagedSelectCpuF32 => "elems.moe_paged_select_cpu_f32",
-            SemanticKernel::MoePagedPrefillPublish => "elems.moe_paged_prefill_publish_f32",
-            SemanticKernel::MoeQuantActI8RowHostF16 => "elems.moe_quant_act_i8_row_host_f16",
-            SemanticKernel::MoeCombineCpuPrefillF32 => "elems.moe_combine_cpu_prefill_f32",
             SemanticKernel::MoePagedCopy => "elems.moe_paged_copy",
             SemanticKernel::MoePagedCopyAwq => "elems.moe_paged_copy_awq",
-            SemanticKernel::MoePagedSplitPageF32 => "elems.moe_paged_split_page_f32",
-            SemanticKernel::MoePagedCopyAwqRing => "elems.moe_paged_copy_awq_ring",
-            SemanticKernel::MoePagedMapFromList => "elems.moe_paged_map_from_list",
-            SemanticKernel::MoePagedSiluMulMapF16 => "elems.moe_paged_silu_mul_map_f16",
             SemanticKernel::MoePagedSlotIdsF32 => "elems.moe_paged_slot_ids_f32",
             SemanticKernel::MoePagedSlotIdsF32Awq => "elems.moe_paged_slot_ids_f32_awq",
-            SemanticKernel::MoePagedCpuSplit => "elems.moe_paged_cpu_split",
             SemanticKernel::MoePagedGatherF16 => "elems.moe_paged_gather_f16",
             SemanticKernel::MoePagedUnpermuteF16 => "elems.moe_paged_unpermute_f16",
             SemanticKernel::MoePagedCombineF16 => "elems.moe_paged_combine_f16",
@@ -1164,27 +1141,6 @@ pub enum Op {
     Call {
         op: SemanticKernel,
         aux: Vec<usize>,
-    },
-
-    /// **CPU share 提交**（P2；只许 eager/graph=false）。
-    ///
-    /// parents = `[x16, weights, ids]`；输出 = `[2]×[T·K]` F32
-    /// （前 weights、后 ids）的 masked 路由：CPU entry 置 0/0，GPU 继续跑。
-    /// eval 同时把 x/ids/weights 拉回 host、pool.submit；结果挂在
-    /// `EvalCtx::cpu_pending`（key = 本节点 id）等 `CpuShareFinish` 收割。
-    CpuShareSubmit {
-        share: Arc<crate::layers::qwen4::moe::cpu_pool::CpuShareLayer>,
-        t: usize,
-        k: usize,
-        h: usize,
-    },
-    /// **CPU share 收割**：parents = `[gpu_out, submit]`；等 CPU、合并、
-    /// 上传 F16 `[T,H]`。无 CPU entry 时直接透传 gpu_out。
-    CpuShareFinish {
-        share: Arc<crate::layers::qwen4::moe::cpu_pool::CpuShareLayer>,
-        t: usize,
-        k: usize,
-        h: usize,
     },
 
     // ---- 状态节点(唯一显式副作用;SSA 外形,物理原地由 server 解释)----

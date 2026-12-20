@@ -1,41 +1,14 @@
-# ── Qwen4-35B-A3B **AWQ-INT4(g32) / W4A8** / **单 3090 Ti 24G** / 全驻留 K=E / int8 KV / DFlash2 d4 ──
+# ── Qwen4-35B-A3B AWQ-INT4 / 单 3090 Ti 24G / 262K / MoE 离线协同（2026-12-20 定稿）──
 #
-# 单卡生产档（2026-12-09 定案）。与双卡满血档
-# `qwen4-35b-a3b-awq-3090-tp2.toml` 同模型/同量化（文本档：视觉关），差别只在并行与预算：
-#   · `parallel.mode = single` + BDF 钉卡（单卡档必须**指名一张**；用型号名
-#     "3090" 会命中两张 ⇒ 顺序依赖，严禁）
-#   · `prefill_chunk = 2048`：**2026-12-09 P0 修好后**才敢开 —— 原先 int8 KV 的
-#     prefill 在 T>256 会 ILLEGAL_ADDRESS（int8 warp 注意力的 `s_sel`/`s_bt`
-#     共享暂存只在 decode 分支填、prefill 却无条件读 ⇒ 拿未初始化 smem 当
-#     selection/页表用，garbage phys 读 K/V 池任意偏移）。修完 +30% prefill；
-#     2026-12-10 实测 3090 41:00 chunk=2048 的 4096 prefill ≈ 3.9k t/s。
-#   · `kv_dtype = int8`（容量 ×2 = ctx cap 70000+；**且** QSA 的 chunked 快核
-#     只编了 int8 档 —— 换 f16 会让 decode 掉 16%）
-#   · `head_quant = rtn-int8-row`（F16 头 +1 GiB 会把池挤穿）
-#   · `embed_quant = f16`：AWQ 源的 embed 不支持 I8 派生（boot 会响亮拒）
-#   · `vram_activation_reserve = 256`：瞬态是**从池预算里扣**的
-#     （`cap ≥ 瞬态/token`）⇒ reserve 越大 cap 越小；256 是实测稳定点。
-#
-# **实测（41:00，本文件，greedy / ignore-eos / 256 out / 单并发）**
-#   项目         | 2026-12-09 前（chunk 256） | **现在（chunk 1024）**
-#   prefill      | 1952–2139 t/s              | **2533–2566 t/s（chunk1024）**
-#   decode@512   | 193 t/s                    | 143–193
-#   decode@2048  | 84 t/s                     | **155 t/s**
-#   prefill@4096 | —                          | **≈3906 t/s（chunk2048，2026-12-10）**
-#   质量         | Paris / 391 / 2+2=4 / 早上好 全对
-#
-# ⚠️ **剩余瓶颈（2026-12-09 nsys，chunk=1024，spec off；总设备 2468 t/s）**
-#   routed experts `owl_moe_expert_gemm_w4a8_f16`  345 ms (25.4%) 720 µs/发 —— 仍是
-#       W4A8 **v1 几何**（BN=128/BK=64 ⇒ 每行 32 B），实测 ~300 GB/s（v2 几何 876）
-#   **QSA int8 注意力 `..._paged_warp_int8`     324 ms (23.8%) 8.1 ms/发** ——
-#       纯标量 warp 核，2% 峰值；warp-per-head 逐 item 扫 w（预算 2051）
-#   GDN `recurrence_varlen_gqa`                 149 ms (10.9%) 1.24 ms/发 ——
-#       chunked 六核（FLA，383µs/层chunk）**没被选中**（`ctx.gdn_tables` 引擎未注入）
-#   marlin 稠密主干（W4A8）                     161 ms (11.8%) 173 µs/发
-#   hc up g32 / indexer / hc_inject / router …  ~150 ms
-#   ⇒ 冲 4000 t/s 需要：①prefill 注意力走张量核（当前 2% 峰值）②expert v2 几何
-#     ③GDN 走 chunked 臂 —— 三条都做完 ≈ 250 ms/chunk ≈ 4100 t/s（推算见
-#     roadmap.local/2026-12-08-投机路径-算子优化清单.md §18）。
+# 生产档（8136 / 42:00）：
+#   · prefill：GPU 搬运计算（plan → copy_awq → slot_ids → expert GEMM → combine）
+#   · decode/verify：K=220 驻留 GPU(W4A16) + 32 冷专家交 pinned host CPU(A8 i8) 协同，
+#     唯一主路（无 GPU decode 搬页、无 cpu_share/pcie/ring/prefill CPU share 旁路）
+#   · 参数：residency=0.859375 (K=220/256)、max_context_length=262144、
+#     prefill_chunk=512、DFlash2 depth=5 + lookup、GDN selective(qkv/b/a F16,z/out FP8)、
+#     KV int8、capture_slab=80、prefix_cache=true、ram_pool=8192。
+#   · adaptive 关：换槽会改变 GPU/CPU 专家切分 ⇒ 长上下文 marker 数值漂移；
+#     待 CPU 数值与 GPU 对齐后再开。
 extends = ["full.toml"]
 
 [server]
@@ -45,63 +18,60 @@ template_path = "tokenizer-compat/chat_template.jinja"
 [parallel]
 mode = "single"
 # 单卡档必须指名一张；型号名 "3090" 会命中两张（顺序依赖），严禁。
-device = ["41:00.0"]
+device = ["42:00.0"]
 
 [model]
 name = "qwen4-35b-a3b"
 path = "../../models/Qwen/Qwen4-35B-A3B-AWQ-INT4"
 format = "qwen4"
-quant = "w4a8"          # AWQ-INT4(g32) 专家 W4A8；dense 由 quant 派生 W4A16
+quant = "w4a8"          # AWQ-INT4(g32) 路由专家；dense_quant_of -> dense block-FP8
 head_quant = "rtn-int8-row"
 embed_quant = "f16"     # AWQ 源不支持 embed I8 派生
-# 稠密主干 W4A16（装载期 RTN g32-sym；从检查点 F8 基权派生）：-949 MiB。
-# PLE（官方语义）：19.5 GiB F8 表走 **mmap**（pinned 要 +19s，mmap 0.5s 就绪）。
-qwen4_ple = true
+qwen4_ple = true        # PLE 表固定 pinned（见 [store.ple]）
 
 [runtime]
 max_context_length = 262144
-max_generation_length = 2048
-prefill_chunk = 2048
+max_generation_length = 8192
+prefill_chunk = 512
 max_concurrency = 1
 admission_on_full = "reject"
 ttft_on_expire = "ignore"
 
 [vision]
-# 文本单卡档：AWQ 目录的视觉塔未随权重提供（check 会拒 vision=on）。
 enabled = false
 graph = false
 
 [kernel]
-# int8 池不进 FI（FI 只支持 f16/fp8）：decode/verify 走 v2 自有核
+# int8 池不进 FI；decode/verify 走自有核
 decode_arm = "owlv2"
 verify_arm = "owlv2"
+
 [cuda]
 graph = true
-# DFlash2 草稿图捕获 arena（**每张图**的上限；开机预留 = n_plain × slab + 批 verify 档）。
-# 2026-12-17 实测（d5，GGUF 4080）：48 爆（捕获 slab 耗尽）/ **0（=64 兜底）刚好** /
-# 96 留余量（预留 480 MiB、实际捕获 418）。d7 要 192；改 depth 时一起调。
-capture_slab_mb = 96
+# 图捕获 arena 上限（MiB）；本档 depth=5 图族 80 够用，改 depth 需同步调。
+capture_slab_mb = 80
 
 
 [store]
-vram_budget = 0.98
+vram_budget = 0.995
 vram_activation_reserve = 256
-prefix_cache = false
-ram_pool_size = 0
+prefix_cache = true
+ram_pool_size = 8192
 disk_pool_size = 0
 
 [store.kv]
-# f16：AWQ 档在 262K 下也放得下；int8 会把短档 decode 拖慢 30%
+# 262K 上下文容量 + QSA chunked 快核只编译 int8 档。
 kv_dtype = "int8"
 
 [store.ple]
-# **pinned**（2026-12-11 实测，4080 同族）：mmap 每步 PLE gather 缺页
-# 1.6–2.2 ms（propose→verify 之间的 host 空档主因）；pinned 后 ~0.15 ms
-# （decode +24% / prefill ×2）。代价 = boot +~38 s、~19.5 GiB pinned host。
+# pinned 宿主表：避免 mmap 每步 PLE gather 缺页（1.6–2.2ms/步）。
 table = "pinned"
 
 [store.gdn]
-snap_device_slots = 0
+snap_device_slots = 1
+snap_tail_keep = 1
+snap_session_device_cap = 1
+snap_density_pages = 128
 
 
 [sampling]
@@ -117,45 +87,27 @@ frequency_penalty = 0.0
 presence_penalty = 0.0
 
 [spec]
-# DFlash2 草稿：单卡档默认开。
-#
-# **2026-12-17 定档：depth 5 + lookup**。本卡未实测；依据 = 4080/AWQ 同族
-# （math d3 3.60 → d5 3.25 ms/tok，prose 12-prompt 均摊打平）+ 行成本模型
-# （行成本 0.68 ms、盈亏线 = 边际接受率 0.21 ⇒ d5 是 argmin）。
-# 旧注释「d4 = 5 token/步与 T≤8 核几何对齐」不再作为定档依据（几何与深度解耦，
-# 深度只决定 verify 行数）。账 = roadmap.local/2026-12-17-DFlash2-tap口径与语料分档.md
+# DFlash2 草稿（d5）+ host suffix lookup；lookup_skip_propose 让强匹配轮跳过 propose。
+# 64K/100K marker 与随机池验收以此档为准（见 roadmap.local 2026-12-20 实况）。
 draft = "dflash2"
-# **2026-12-17 定档：depth 4 → 5**。本卡未实测；依据 = 4080/AWQ 同族（math
-# d3 3.60 → d5 3.25 ms/tok，prose 12-prompt 均摊打平）+ 行成本模型
-# （0.68 ms/行 vs token 单价，盈亏线 = 边际接受率 0.21，d5 是 argmin）。
-# 账 = roadmap.local/2026-12-17-DFlash2-tap口径与语料分档.md
 depth = 5
 draft_path = "../../models/RadixArk/Qwen4-35B-A3B-Dflash2-W4A16-fc16"
 lookup = true
+lookup_skip_propose = true
 depth_max = 0
 lookup_widen_min = 0
 
 [store.moe]
-# 单卡也全驻留（dense W4 + head i8 之后 21.2 GiB / 24 GiB）⇒ 免 host bank，
-# 装载快且省 17 GiB pinned。
+# Qwen4 MoE 离线：decode/verify 走 CPU 协同唯一主路；prefill 走 GPU 搬运计算。
 enabled = true
-# 驻留比例（1.0 = K=E 全驻留）；与 device_slots 二选一。长上下文档用
-# `residency = 0.875`（K=224）把 32 个冷 expert 放 pinned host。
-residency = 1.0
+# 220/256 槽驻留显存（36 个冷 expert 在 pinned host，decode miss 交 CPU 池）。
+residency = 0.859375
 host = "pinned"
 evict = "lru"
-# CPU 协同主路：自适应换槽会改变专家在 GPU（W4A16）与 CPU（A8 i8）之间的
-# 切分 ⇒ 长上下文 marker 的尾位随轮次/缓存命中漂移（2026-12-20 实测 64K/100K
-# cold/cached 翻脸）。默认关，保证 64K/100K marker 可复现；短测自适应每 8 轮
-# 曾快 ~1.5ms（round 17.1→15.9），待 CPU 数值与 GPU 对齐后再开。
+# decode 自适应换槽默认关（见文件头：会改 GPU/CPU 切分导致长上下文 marker 抖动）。
 adaptive = false
-# K = E 全驻留 ⇒ 不搬页
 profile = ""
 disk_dir = ""
-# **容量档（可选，2026-12-12 实测）**：K<E 时建 pinned host store，按 profile
-# 热度放置 + 设备端搬页。24G 单卡 65k + chunk4096 的实测甜点 = 0.875（224 槽）：
-#   --set store.moe.residency=0.875
-#   --set store.moe.profile=profiles/qwen4-35b-a3b.expert-profile.bin
-#   --set runtime.prefill_chunk=4096
-# 8k prefill 3901 t/s / TTFT 2.10s / decode 84.2；纯速度仍选上面的 K=E。
-# 比例写法 `store.moe.residency = 0.875` 与 device_slots 二选一。
+# cpu_threads=0 → 自动 23 workers（EPYC 24 物理核留 1 给 dispatcher）；
+# 47（SMT 全开）实测更慢（0.20 vs 0.14ms/层，p99 抖）。
+cpu_threads = 0

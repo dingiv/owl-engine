@@ -395,9 +395,6 @@ pub struct ServerConfig {
     pub paged_experts_slots: Option<usize>,
     /// `[store.moe]` 驻留比例（与槽数二选一；由装载器按 E 换算成槽数）
     pub paged_experts_residency: Option<f32>,
-    /// `[store.moe] allow_partial_numeric_risk`：`residency < 1.0` 且无 CPU 腿时
-    /// 的**数值护栏逃生门**（默认 false ⇒ boot 拒启；见 `engine::boot` 的门）。
-    pub moe_allow_partial_numeric_risk: bool,
     /// `[store.ple]` PLE 表落地（pinned / mmap）
     pub ple_table: owl_shared::config::PleTableTier,
     /// `[store.moe]` 槽驱逐策略（lru / lfu）
@@ -552,7 +549,6 @@ impl ServerConfig {
                 .enabled
                 .then_some(cfg.store.moe.residency)
                 .flatten(),
-            moe_allow_partial_numeric_risk: cfg.store.moe.allow_partial_numeric_risk,
             ple_table: cfg.store.ple.table,
             moe_evict: cfg.store.moe.evict,
             moe_profile: cfg.store.moe.profile.clone(),
@@ -571,8 +567,6 @@ impl ServerConfig {
                 .enabled
                 .then_some(owl_engine::PagedCpuCfg {
                     threads: cfg.store.moe.cpu_threads,
-                    math: cfg.store.moe.cpu_math,
-                    prefill_max_t: cfg.store.moe.prefill_max_t,
                 }),
             model_name: cfg.model.name.clone().unwrap_or_else(|| {
                 Self::default_model_name(cfg.model.format, cfg.model.path.as_deref())
