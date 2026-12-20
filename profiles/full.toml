@@ -116,33 +116,52 @@ disk_pool_dir = ""
 prefix_cache = true
 no_reclaim = false
 
-# MoE expert 离线：K<E 时 decode CPU 协同 + prefill GPU 搬运计算
+# MoE expert 分层：device 槽 → host → disk
 [store.moe]
 # 开 Paged Experts（Qwen4 专用）：K=E 全驻留直算；K<E 时
-#   · decode/verify（t≤16）：GPU resident hit + CPU pool 算 miss（唯一主路）
-#   · prefill（t>16）：GPU plan → copy_awq → slot_ids → expert GEMM → combine
+#   · prefill：GPU ring 流式（不污染 decode 主槽）+ 稀疏专家 CPU share
+#   · decode/verify：GPU resident hit + CPU pool 算 miss（PCIe 车道可选并行）
 enabled = false
-# host 层：pinned（当前唯一实现；mmap/off 未接线）
+# host 层：pinned（当前唯一实现）
 host = "pinned"
 # 磁盘层目录（空 = 关；非空未接线）
 disk_dir = ""
-# prefill 搬运的 LRU/LFU 落槽策略（decode 不走 plan/copy）
+# 槽驱逐策略：lru | lfu | static（static = 热集不搬页，miss 交 CPU/PCIe）
 evict = "lru"
 # 按热度放置的 STRP 档（空 = 关；非空 = 装载期按该档排名填 K 个槽）
 profile = ""
 # 在线热度档落点（空 = 关；非空 = 前填步末写 STRP v1，供下次按热度放置）
 heat_dump = ""
-# 热点缓存重平衡：长期热度 top-K 目标集 + 保护/冷却 + 证据闸
+# 第二刀：prefill ring 槽数（0 = 关；>0 时 prefill 走 staging ring，不污染主槽）
+ring_slots = 0
+# 热点缓存重平衡（static + cpu_bridge 可开；按轮节奏做 decayed-LFU 换槽）
 adaptive = true
 adapt_swaps = 4
 adapt_decay = 0.98
 adapt_min_gain = 1.5
 adapt_every = 2
 adapt_swaps_total = 96
-# 数值护栏兼容键（K<E 现在必走 CPU 协同；保留旧键避免旧档直接解析失败）
+# CPU+GPU 协同：cpu_share（eager host-op）与 cpu_bridge（graph 内 host-mapped）二选一
+cpu_share = false
+cpu_bridge = false
+# 前 N 个 expert 留 GPU；cpu_bridge 必须等于 device_slots/residency 派生的槽数
+cpu_gpu_experts = 0
+# 每 token 最多推几个 expert 给 CPU（cpu_bridge 必须为 0）
+cpu_max_deferred = 0
+# cpu_bridge 每层最多由 CPU 算几个 entry（0 = 全部 miss）
+cpu_bridge_max = 0
+# PCIe 车道份额（0..1；有 cpu_bridge + static 时 miss 的最后该比例由 GPU 读 pinned host）
+pcie_frac = 0.0
+# 数值护栏兼容键（K<E 必有 CPU 腿；保留旧键避免旧档解析失败）
+allow_partial_numeric_risk = false
 # CPU 协同 worker 数（0 = 自动：逻辑核/2 - 1）
 cpu_threads = 0
-# prefill CPU 协同共享 host 账的 chunk 上限（token 数；17..4096）
+# CPU 数值路径（行并行核 = per-group int8；只接 i8）
+cpu_math = "i8"
+# prefill CPU share（ring.host_experts 尾部比例交 CPU 池；0 = 关；需 cpu_bridge + ring≥2）
+prefill_cpu_share = 0.0
+# prefill CPU share 的 chunk 上限（token 数；17..4096）
+prefill_max_t = 2048
 
 [store.ple]
 # pinned（47.7 GiB pinned 段）| mmap（检查点 shard 只读映射 + host gather）

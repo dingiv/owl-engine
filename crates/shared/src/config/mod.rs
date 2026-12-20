@@ -1233,6 +1233,10 @@ pub struct StoreMoeCfg {
     /// 配 `residency < 1` 装载（热度放置）。
     #[serde(default)]
     pub heat_dump: String,
+    /// **第二刀：prefill ring 槽数**（每层 R 个 host expert 的复制中转；
+    /// 0 = 关，生产默认 0）。R=2..4 时额外 ~139..278 MiB @40 层。
+    #[serde(default)]
+    pub ring_slots: usize,
     /// **热点缓存重平衡**（P1；2026-12-19 起缺省开）。按长期热度 top-K
     /// 目标驻留集做差异换槽：新换入的 hot expert 有保护期、被换出的有冷却期，
     /// 每层积累足够路由证据（E×top_k 条）才允许换；稳态驻留集=目标集时 0 swap。
@@ -1257,9 +1261,51 @@ pub struct StoreMoeCfg {
     /// **全局换入预算**（0 = 沿用每层 `adapt_swaps`）。
     #[serde(default = "default_adapt_swaps_total")]
     pub adapt_swaps_total: usize,
+    /// **CPU+GPU 协同**（P2；默认关）：SGLang KT 式 submit→GPU→sync。
+    /// 第一版硬要求 `[cuda] graph = false`。
+    #[serde(default)]
+    pub cpu_share: bool,
+    /// **graph 内 CPU-miss 协同**（2026-12-13；默认关）：host-mapped
+    /// req/done + 持久 CpuPool；必须保持 `[cuda] graph = true`。
+    #[serde(default)]
+    pub cpu_bridge: bool,
+    /// **数值护栏逃生门**（2026-12-17）：`residency < 1.0` 且**无 CPU 腿**时，
+    /// boot 默认**响亮拒启** —— 实测（同 build、41:00、纯文本 3 token）：
+    /// 全驻留答 `9*43+34` → `421`；`residency=0.9`/`0.5` 答"胡话"（MoE 静默错值，
+    /// 无 NaN 无报错）。静默错值是最坏一类 ⇒ 默认拒；只有排障时才把它置 true。
+    #[serde(default)]
+    pub allow_partial_numeric_risk: bool,
+    /// 前 N 个 expert 留 GPU；N < E，且必须等于 `device_slots`。
+    #[serde(default)]
+    pub cpu_gpu_experts: usize,
+    /// 每 token 最多推几个 expert 给 CPU；最后一层强制 0。
+    #[serde(default)]
+    pub cpu_max_deferred: usize,
+    /// **cpu_bridge 每层最多由 CPU 算几个 entry**（0 = 全部 miss）。
+    /// CPU 腿比 GPU hit 慢时，只把预算内的 entry 交给 CPU，其余仍走
+    /// GPU copy/GEMM；避免 CPU 成为整层 critical path。
+    #[serde(default)]
+    pub cpu_bridge_max: usize,
+    /// **PCIe 车道份额**（0..1；`[store.moe] pcie_frac`，对标 Strata `--pcie-frac`）。
+    ///
+    /// 有 `cpu_bridge` 且 `evict=static` 时，每层 distinct miss 的**最后**
+    /// `pcie_frac×256/256` 个交给 GPU 直接读 pinned host（零拷贝、不占槽），
+    /// 其余交 CPU 池 ⇒ 两条车道并行。0 = 全给 CPU（旧行为）。
+    pub pcie_frac: f32,
     /// CPU pool worker 数；0 = 物理核数-1（由引擎按机器算）。
     #[serde(default)]
     pub cpu_threads: usize,
+    /// CPU 数值路径：f32（严格）| i8（快，相对误差 ~0.6%）。
+    #[serde(default)]
+    pub cpu_math: MoeCpuMath,
+    /// **prefill CPU share**（2026-12-20；对标 Strata prefill CPU share）：
+    /// ring.host_experts 尾部这一比例的冷专家交 CPU 池（host bank 直读、零
+    /// PCIe），其余走 GPU ring 拷贝。0 = 关；需 cpu_bridge + ring_slots ≥ 2。
+    #[serde(default)]
+    pub prefill_cpu_share: f32,
+    /// prefill CPU share 的 chunk 上限（token 数；超过走纯 ring 流式）。
+    #[serde(default = "default_prefill_max_t")]
+    pub prefill_max_t: usize,
 }
 
 /// `[store.moe] evict` 的取值。
@@ -1270,6 +1316,10 @@ pub enum MoeEvict {
     Lru,
     /// 频率优先：受害者 = `(hits 最小, lastuse 最小)`；hits 每 1024 步减半。
     Lfu,
+    /// 静态 decode 热集：miss 不驱逐/不搬页，交 CPU。
+    Static,
+    /// host-direct：miss 不驱逐/不搬页，GPU 读 E 行 host bank。
+    Host,
 }
 
 fn default_adapt_swaps() -> usize {
@@ -1309,6 +1359,17 @@ fn default_adapt_swaps_total() -> usize {
     96
 }
 
+/// `[store.moe] cpu_math`：CPU 账域的数值路径。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MoeCpuMath {
+    /// AVX2 f32（严格口径；CPU share 的默认）
+    #[default]
+    F32,
+    /// AVX2 per-group int8（~2×；相对误差 ~0.6%，仅冷 expert opt-in）
+    I8,
+}
+
 impl Default for StoreMoeCfg {
     fn default() -> Self {
         Self {
@@ -1320,15 +1381,31 @@ impl Default for StoreMoeCfg {
             evict: MoeEvict::Lru,
             profile: String::new(),
             heat_dump: String::new(),
+            cpu_share: false,
+            cpu_bridge: false,
+            allow_partial_numeric_risk: false,
+            ring_slots: 0,
             adaptive: true,
             adapt_swaps: default_adapt_swaps(),
             adapt_decay: default_adapt_decay(),
             adapt_min_gain: default_adapt_min_gain(),
             adapt_every: default_adapt_every(),
             adapt_swaps_total: default_adapt_swaps_total(),
+            cpu_gpu_experts: 0,
+            cpu_max_deferred: 0,
+            cpu_bridge_max: 0,
+            // 0 = 全给 CPU（实测最优；host 车道要等 GPU 侧的行共享，见 full.toml 注释）
+            pcie_frac: 0.0,
             cpu_threads: 0,
+            cpu_math: MoeCpuMath::F32,
+            prefill_cpu_share: 0.0,
+            prefill_max_t: default_prefill_max_t(),
         }
     }
+}
+
+fn default_prefill_max_t() -> usize {
+    1024
 }
 
 /// **PLE 表的落地方式**（`[store.ple] table`）。
@@ -4153,7 +4230,38 @@ impl OwlConfig {
                     .to_string(),
             );
         }
+        // **热度档会被 prefill 的搬页冲掉**（2026-12-19 实测）：`static + cpu_bridge`
+        // 下 prefill（entries > 桥容量）走多波搬页路径，它 `res_expert[slot]=新专家`
+        // 但不保证清旧专家的 `res_slot` ⇒ 装载期按 `profile` 放的 K 个槽被顶掉一半，
+        // 实测命中率 51%（放下 ring 后 75~92%）。
+        // `ring_slots ≥ 8` 让 prefill 走环形中转、完全不碰主槽。
+        if self.store.moe.evict == MoeEvict::Static
+            && self.store.moe.cpu_bridge
+            && !self.store.moe.profile.is_empty()
+            && self.store.moe.ring_slots == 0
+        {
+            return Err(
+                "[store.moe] static + cpu_bridge + profile 必须给 ring_slots ≥ 8：\
+                 prefill 的搬页会冲掉装载期按档放的驻留槽（实测命中率 51% → 75~92%）"
+                    .to_string(),
+            );
+        }
         if self.store.moe.adaptive {
+            // **2026-12-19 放宽**：`cpu_share`（host-op 提交点）仍然要求 GPU 子 bank
+            // 固定为前 N 个 expert（它的 masked ids 用 id 前缀）。但 **`cpu_bridge`
+            // + `evict=static` 已改成读本轮 `page[]`（驻留表）** ⇒ 驻留集合可以随
+            // turn 边界自适应移动（滑向委托：只有这一组合能开 adaptive）。其他组合
+            // （cpu_bridge + lru/lfu）依旧拒，因为 publish 那时走 `ex >= gpu_experts`。
+            let bridge_ok = self.store.moe.cpu_bridge
+                && !self.store.moe.cpu_share
+                && self.store.moe.evict == MoeEvict::Static;
+            if self.store.moe.cpu_share || (self.store.moe.cpu_bridge && !bridge_ok) {
+                return Err(
+                    "[store.moe] adaptive 只与「cpu_bridge + evict=static」同开（mask 读驻留表）；\
+                     与 cpu_share / 搬页档同时开会把 CPU 掩码算错"
+                        .to_string(),
+                );
+            }
             if !(1..=64).contains(&self.store.moe.adapt_swaps) {
                 return Err(format!(
                     "[store.moe] adapt_swaps = {} 必须在 [1,64]",
@@ -4185,19 +4293,104 @@ impl OwlConfig {
                 "[store.moe] disk_dir 非空 = 磁盘层，未接线（当前 host 装全部 expert）".to_string(),
             );
         }
-        if self.store.moe.enabled {
+        // CPU+GPU 协同（P2）：第一版只接 eager；GPU 子 bank 必须显式给槽数，
+        // 且 GPU expert 数必须等于槽数（否则 CPU 分界和 paged copy 各说各话）。
+        if self.store.moe.cpu_share && self.store.moe.cpu_bridge {
+            return Err("[store.moe] cpu_share 与 cpu_bridge 只能开一个".to_string());
+        }
+        if self.store.moe.cpu_share {
+            if self.cuda.graph {
+                return Err(
+                    "[store.moe] cpu_share = true 要求 [cuda] graph = false（层内 host submit/sync 不能进图）"
+                        .to_string(),
+                );
+            }
+            if self.store.moe.cpu_gpu_experts == 0 {
+                return Err("[store.moe] cpu_share 必须给 cpu_gpu_experts > 0".to_string());
+            }
             if self.store.moe.cpu_threads > 256 {
                 return Err(format!(
                     "[store.moe] cpu_threads = {} 超过 256",
                     self.store.moe.cpu_threads
                 ));
             }
-            if !self.cuda.graph {
+            if !self.store.moe.profile.is_empty() {
                 return Err(
-                    "[store.moe] CPU 协同要求 [cuda] graph = true（旧 GPU 搬页已删除）"
+                    "[store.moe] cpu_share 第一版不支持 profile（GPU 子 bank 必须按 id 前 N 放置）"
                         .to_string(),
                 );
             }
+        } else if self.store.moe.cpu_bridge {
+            if !self.cuda.graph {
+                return Err(
+                    "[store.moe] cpu_bridge = true 要求 [cuda] graph = true（桥本身不破图）"
+                        .to_string(),
+                );
+            }
+            if self.store.moe.cpu_gpu_experts == 0 {
+                return Err("[store.moe] cpu_bridge 必须给 cpu_gpu_experts > 0".to_string());
+            }
+            if self.store.moe.cpu_max_deferred != 0 {
+                return Err(
+                    "[store.moe] cpu_bridge 不吃 cpu_max_deferred（必须为 0；CPU 区预算用 cpu_bridge_max）"
+                        .to_string(),
+                );
+            }
+            if self.store.moe.cpu_bridge_max > 16 * 32 {
+                return Err(format!(
+                    "[store.moe] cpu_bridge_max = {} 超过 16*32 上限",
+                    self.store.moe.cpu_bridge_max
+                ));
+            }
+            if self.store.moe.cpu_threads > 256 {
+                return Err(format!(
+                    "[store.moe] cpu_threads = {} 超过 256",
+                    self.store.moe.cpu_threads
+                ));
+            }
+            if !self.store.moe.profile.is_empty() && self.store.moe.evict != MoeEvict::Static {
+                return Err(
+                    "[store.moe] cpu_bridge 阈值 mask 只支持 id 前缀；配 profile 请用 evict=static"
+                        .to_string(),
+                );
+            }
+            let ps = self.store.moe.prefill_cpu_share;
+            if !ps.is_finite() || !(0.0..1.0).contains(&ps) {
+                return Err(format!(
+                    "[store.moe] prefill_cpu_share = {ps} 必须在 [0, 1)（GPU ring 至少要留 1 个专家位）"
+                ));
+            }
+            if ps > 0.0 {
+                if self.store.moe.ring_slots < 2 {
+                    return Err(format!(
+                        "[store.moe] prefill_cpu_share 需要 ring_slots ≥ 2（得 {}）",
+                        self.store.moe.ring_slots
+                    ));
+                }
+                if self.store.moe.cpu_math != MoeCpuMath::I8 {
+                    return Err(
+                        "[store.moe] prefill_cpu_share 只接 cpu_math = \"i8\"（行并行核是 i8）"
+                            .to_string(),
+                    );
+                }
+                if !(17..=4096).contains(&self.store.moe.prefill_max_t) {
+                    return Err(format!(
+                        "[store.moe] prefill_max_t = {} 必须在 [17, 4096]",
+                        self.store.moe.prefill_max_t
+                    ));
+                }
+            }
+        } else if self.store.moe.cpu_gpu_experts != 0
+            || self.store.moe.cpu_max_deferred != 0
+            || self.store.moe.cpu_bridge_max != 0
+            || self.store.moe.cpu_threads != 0
+            || self.store.moe.cpu_math != MoeCpuMath::F32
+            || self.store.moe.prefill_cpu_share != 0.0
+        {
+            return Err(
+                "[store.moe] cpu_* 只在 cpu_share / cpu_bridge = true 时有效（不静默忽略）"
+                    .to_string(),
+            );
         }
         if !self.store.ple.disk_dir.is_empty() {
             return Err("[store.ple] disk_dir 非空 = 磁盘层，未接线".to_string());

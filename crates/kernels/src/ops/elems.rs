@@ -2414,14 +2414,36 @@ impl KernelSpec for MoePagedPlanF32 {
         Param::i32("k"),
         Param::i32("policy"),
         // CPU 桥容量（0 = 无桥 ⇒ miss 走 PCIe 搬页；>0 且 n 装得下 ⇒ 静态档不搬页）
+        Param::i32("bridge_entries"),
         // 有桥时 miss 的 PCIe 车道份额（0..256 = `[store.moe] pcie_frac × 256`）
+        Param::i32("pcie_num"),
         // 桥的 top_k（直方图判据：n > top_k ⇔ verify 窗口；注意 k 是槽数）
+        Param::i32("bridge_topk"),
     ];
     const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
     const DETERMINISM: Determinism = Determinism::Deterministic;
 }
 
 pub static MOE_PAGED_PLAN_F32: KernelMeta = meta_of::<MoePagedPlanF32>();
+
+/// `owl_moe_wait_flag_u32` —— graph 内等待 host-mapped U32 flag（CPU 协同）。
+pub struct MoeWaitFlagU32;
+
+#[kernel_tags("dom.elem", "role.elem", "phase.decode")]
+impl KernelSpec for MoeWaitFlagU32 {
+    const ENTRY: &'static str = "owl_moe_wait_flag_u32";
+    const SRC: &'static str = "cu/elems/moe_paged.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("flag", Dtype::U32, 1),
+        Param::i32("target"),
+        Param::i32("max_spins"),
+        Param::t_out("done", Dtype::U32, 1),
+    ];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static MOE_WAIT_FLAG_U32: KernelMeta = meta_of::<MoeWaitFlagU32>();
 
 /// `owl_moe_cpu_publish_f32` —— graph 内发布 CPU-miss 请求。
 /// 输出 masked route（设备）+ host expert/row/weight/x；最后递增 host req。
@@ -2434,12 +2456,13 @@ impl KernelSpec for MoeCpuPublish {
     const PARAMS: &'static [Param] = &[
         Param::t_in("ids", Dtype::F32, 1),
         Param::t_in("weights", Dtype::F32, 1),
+        Param::t_in("page", Dtype::U32, 1),
         Param::t_in("res_slot", Dtype::U32, 1),
         Param::t_in("res_expert", Dtype::U32, 1),
         Param::i32("slots"),
+        Param::t_in("dep", Dtype::U32, 1),
         Param::t_in("x", Dtype::F16, 2),
         Param::t_out("masked", Dtype::F32, 1),
-        Param::t_inout("stat", Dtype::U32, 1),
         Param::t_inout("h_expert", Dtype::U32, 1),
         Param::t_inout("h_row", Dtype::U32, 1),
         Param::t_inout("h_weight", Dtype::F32, 1),
@@ -2450,37 +2473,16 @@ impl KernelSpec for MoeCpuPublish {
         Param::i32("k"),
         Param::i32("t"),
         Param::i32("h"),
+        Param::i32("gpu_experts"),
         Param::i32("experts"),
+        Param::i32("max_cpu"),
+        Param::i32("static_mask"),
     ];
     const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
     const DETERMINISM: Determinism = Determinism::Deterministic;
 }
 
 pub static MOE_CPU_PUBLISH: KernelMeta = meta_of::<MoeCpuPublish>();
-
-/// `owl_moe_paged_hit_slots_f32` —— decode masked route id → resident 槽；
-/// miss/CPU entry 写哨兵 `k` 且 weight=0。
-pub struct MoePagedHitSlotsF32;
-
-#[kernel_tags("dom.elem", "role.elem", "phase.decode")]
-impl KernelSpec for MoePagedHitSlotsF32 {
-    const ENTRY: &'static str = "owl_moe_paged_hit_slots_f32";
-    const SRC: &'static str = "cu/elems/moe_paged.cu";
-    const PARAMS: &'static [Param] = &[
-        Param::t_in("ids", Dtype::F32, 1),
-        Param::t_in("weights", Dtype::F32, 1),
-        Param::t_in("res_slot", Dtype::U32, 1),
-        Param::t_in("res_expert", Dtype::U32, 1),
-        Param::t_out("out_ids", Dtype::F32, 1),
-        Param::t_inout("out_w", Dtype::F32, 1),
-        Param::i32("n"),
-        Param::i32("k"),
-        Param::i32("e"),
-    ];
-    const DETERMINISM: Determinism = Determinism::Deterministic;
-}
-
-pub static MOE_PAGED_HIT_SLOTS_F32: KernelMeta = meta_of::<MoePagedHitSlotsF32>();
 
 /// `owl_moe_cpu_wait_u32` —— graph 内等 host-mapped `done >= req`。
 /// `dep` 只建立执行边（hit GEMM 之后再等），不读。
@@ -2502,6 +2504,110 @@ impl KernelSpec for MoeCpuWaitU32 {
 }
 
 pub static MOE_CPU_WAIT_U32: KernelMeta = meta_of::<MoeCpuWaitU32>();
+
+/// `owl_moe_paged_prefill_publish_f32` —— prefill CPU share：masked route +
+/// 共享 host 账（weight/expert）+ 每层 n/req++（单 CTA）。
+pub struct MoePagedPrefillPublish;
+
+#[kernel_tags("dom.elem", "role.elem", "phase.prefill")]
+impl KernelSpec for MoePagedPrefillPublish {
+    const ENTRY: &'static str = "owl_moe_paged_prefill_publish_f32";
+    const SRC: &'static str = "cu/elems/moe_paged.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("ids", Dtype::F32, 1),
+        Param::t_in("weights", Dtype::F32, 1),
+        Param::t_in("cpu_flag", Dtype::U32, 1),
+        Param::t_in("dep", Dtype::U32, 1),
+        Param::t_out("masked", Dtype::F32, 1),
+        Param::t_inout("h_weight", Dtype::F32, 1),
+        Param::t_inout("h_expert", Dtype::U32, 1),
+        Param::t_inout("h_n", Dtype::U32, 1),
+        Param::t_inout("h_req", Dtype::U32, 1),
+        Param::i32("n"),
+        Param::i32("k"),
+        Param::i32("e"),
+    ];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static MOE_PAGED_PREFILL_PUBLISH: KernelMeta = meta_of::<MoePagedPrefillPublish>();
+
+/// `owl_moe_paged_select_cpu_f32` —— prefill CPU share 的每层动态挑选：
+/// 固定 G 个最重的非驻留专家留 GPU ring，其余（最省的）进 cpu_flag。
+pub struct MoePagedSelectCpuF32;
+
+#[kernel_tags("dom.elem", "role.elem", "phase.prefill")]
+impl KernelSpec for MoePagedSelectCpuF32 {
+    const ENTRY: &'static str = "owl_moe_paged_select_cpu_f32";
+    const SRC: &'static str = "cu/elems/moe_paged.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("off", Dtype::F32, 1),
+        Param::t_in("res_slot", Dtype::U32, 1),
+        Param::t_in("res_expert", Dtype::U32, 1),
+        Param::t_inout("cpu_flag", Dtype::U32, 1),
+        Param::t_in("dep", Dtype::U32, 0),
+        Param::t_out("stream_list", Dtype::U32, 1),
+        Param::i32("e"),
+        Param::i32("k"),
+        Param::i32("g_gpu"),
+    ];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static MOE_PAGED_SELECT_CPU_F32: KernelMeta = meta_of::<MoePagedSelectCpuF32>();
+
+/// `owl_moe_quant_act_i8_row_host_f16` —— prefill CPU share 的 x→QuantAct
+/// 量化（per-32 组 scale/group_sum；写 host-mapped 三件；dep_out 只作依赖锚）。
+pub struct MoeQuantActI8RowHostF16;
+
+#[kernel_tags("dom.elem", "role.elem", "phase.prefill")]
+impl KernelSpec for MoeQuantActI8RowHostF16 {
+    const ENTRY: &'static str = "owl_moe_quant_act_i8_row_host_f16";
+    const SRC: &'static str = "cu/elems/moe_paged.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("x", Dtype::F16, 2),
+        Param::t_inout("xq_x", Dtype::I8, 2),
+        Param::t_inout("xq_scale", Dtype::F32, 2),
+        Param::t_inout("xq_sum", Dtype::U32, 2),
+        Param::t_out("dep_out", Dtype::U32, 1),
+        Param::i32("t"),
+        Param::i32("h"),
+    ];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static MOE_QUANT_ACT_I8_ROW_HOST_F16: KernelMeta = meta_of::<MoeQuantActI8RowHostF16>();
+
+/// `owl_moe_combine_cpu_prefill_f32` —— prefill CPU share 的收割：每 token row
+/// 按 top-k 加 `weight*parts[entry]`（只读 CPU entry 的 host-mapped 行）。
+pub struct MoeCombineCpuPrefillF32;
+
+#[kernel_tags("dom.elem", "role.elem", "phase.prefill")]
+impl KernelSpec for MoeCombineCpuPrefillF32 {
+    const ENTRY: &'static str = "owl_moe_combine_cpu_prefill_f32";
+    const SRC: &'static str = "cu/elems/moe_paged.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("routed", Dtype::F16, 2),
+        Param::t_in("ids", Dtype::F32, 1),
+        Param::t_in("weights", Dtype::F32, 1),
+        Param::t_in("cpu_flag", Dtype::U32, 1),
+        Param::t_in("parts", Dtype::F32, 2),
+        Param::t_in("dep", Dtype::U32, 1),
+        Param::t_out("out", Dtype::F16, 2),
+        Param::i32("t"),
+        Param::i32("k"),
+        Param::i32("h"),
+        Param::i32("e"),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static MOE_COMBINE_CPU_PREFILL_F32: KernelMeta = meta_of::<MoeCombineCpuPrefillF32>();
 
 /// `owl_moe_paged_copy` —— host → 槽（gate/up/down × 权重/scale 六段）。
 /// `mode 0` = 单波按 plan miss 表；`mode 1` = 多波搬本波全部 expert。
@@ -2609,6 +2715,104 @@ impl KernelSpec for MoePagedCopyAwq {
 
 pub static MOE_PAGED_COPY_AWQ: KernelMeta = meta_of::<MoePagedCopyAwq>();
 
+/// `owl_moe_paged_copy_awq_ring` —— ring staging 的九段搬运。
+pub struct MoePagedCopyAwqRing;
+
+#[kernel_tags("dom.elem", "role.elem", "phase.prefill", "quant.w4a16")]
+impl KernelSpec for MoePagedCopyAwqRing {
+    const ENTRY: &'static str = "owl_moe_paged_copy_awq_ring";
+    const SRC: &'static str = "cu/elems/moe_paged.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("experts", Dtype::U32, 1),
+        Param::t_in("dep", Dtype::F16, 0),
+        Param::t_in("hg", Dtype::U8, 0),
+        Param::t_in("hu", Dtype::U8, 0),
+        Param::t_in("hd", Dtype::U8, 0),
+        Param::t_in("hgs", Dtype::BF16, 0),
+        Param::t_in("hus", Dtype::BF16, 0),
+        Param::t_in("hds", Dtype::BF16, 0),
+        Param::t_in("hgz", Dtype::U32, 0),
+        Param::t_in("huz", Dtype::U32, 0),
+        Param::t_in("hdz", Dtype::U32, 0),
+        Param::t_out("dg", Dtype::U8, 0),
+        Param::t_inout("du", Dtype::U8, 0),
+        Param::t_inout("dd", Dtype::U8, 0),
+        Param::t_inout("dgs", Dtype::BF16, 0),
+        Param::t_inout("dus", Dtype::BF16, 0),
+        Param::t_inout("dds", Dtype::BF16, 0),
+        Param::t_inout("dgz", Dtype::U32, 0),
+        Param::t_inout("duz", Dtype::U32, 0),
+        Param::t_inout("ddz", Dtype::U32, 0),
+        Param::sz("bg"),
+        Param::sz("bu"),
+        Param::sz("bd"),
+        Param::sz("bgs"),
+        Param::sz("bus"),
+        Param::sz("bds"),
+        Param::sz("bgz"),
+        Param::sz("buz"),
+        Param::sz("bdz"),
+        Param::i32("e"),
+        Param::i32("batch"),
+        Param::i32("count"),
+        Param::i32("r"),
+        Param::i32("ring_off"),
+    ];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static MOE_PAGED_COPY_AWQ_RING: KernelMeta = meta_of::<MoePagedCopyAwqRing>();
+
+/// `owl_moe_paged_map_from_list` —— 第二刀：resident 槽 / host batch 的
+/// `bounds[2s] + slot_map[s]` 生成（空槽清零，map GEMM 早退）。
+pub struct MoePagedMapFromList;
+
+#[kernel_tags("dom.elem", "role.elem", "phase.prefill", "quant.w4a16")]
+impl KernelSpec for MoePagedMapFromList {
+    const ENTRY: &'static str = "owl_moe_paged_map_from_list";
+    const SRC: &'static str = "cu/elems/moe_paged.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("experts", Dtype::U32, 1),
+        Param::t_in("res_slot", Dtype::U32, 1),
+        Param::t_in("off", Dtype::F32, 1),
+        Param::t_out("bounds", Dtype::F32, 1),
+        Param::t_inout("slots", Dtype::U32, 1),
+        Param::i32("n"),
+        Param::i32("s"),
+        Param::i32("batch"),
+        Param::i32("count"),
+        Param::i32("ring_off"),
+        Param::i32("mode"),
+    ];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static MOE_PAGED_MAP_FROM_LIST: KernelMeta = meta_of::<MoePagedMapFromList>();
+
+/// `owl_moe_paged_silu_mul_map_f16` —— 只对本批 bounds 内的行做 silu(g)⊙u。
+pub struct MoePagedSiluMulMapF16;
+
+#[kernel_tags("dom.elem", "role.elem", "phase.prefill", "quant.w4a16")]
+impl KernelSpec for MoePagedSiluMulMapF16 {
+    const ENTRY: &'static str = "owl_moe_paged_silu_mul_map_f16";
+    const SRC: &'static str = "cu/elems/moe_paged.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("g", Dtype::F16, 2),
+        Param::t_in("u", Dtype::F16, 2),
+        Param::t_in("bounds", Dtype::F32, 1),
+        Param::t_in("slot_map", Dtype::U32, 1),
+        Param::t_out("out", Dtype::F16, 2),
+        Param::i32("n"),
+        Param::i32("rows"),
+        Param::i32("slots"),
+    ];
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static MOE_PAGED_SILU_MUL_MAP_F16: KernelMeta = meta_of::<MoePagedSiluMulMapF16>();
+
 /// `owl_moe_paged_slot_ids_f32_awq` —— 同 `MoePagedSlotIdsF32`，`dep` 槽换
 /// U8（AWQ 的 copy 输出是 nibble 块）。执行边只取指针，核完全同一份。
 pub struct MoePagedSlotIdsF32Awq;
@@ -2644,6 +2848,26 @@ impl KernelSpec for MoePagedSlotIdsF32Awq {
 }
 
 pub static MOE_PAGED_SLOT_IDS_F32_AWQ: KernelMeta = meta_of::<MoePagedSlotIdsF32Awq>();
+
+/// `owl_moe_paged_cpu_split` —— miss 专家按「行数 ≤ rows_max」划给 CPU（P0：只统计）。
+pub struct MoePagedCpuSplit;
+
+#[kernel_tags("dom.elem", "role.elem", "phase.prefill", "quant.w4a16")]
+impl KernelSpec for MoePagedCpuSplit {
+    const ENTRY: &'static str = "owl_moe_paged_cpu_split";
+    const SRC: &'static str = "cu/elems/moe_paged.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("page", Dtype::U32, 1),
+        Param::t_in("off", Dtype::F32, 1),
+        Param::t_out("stat", Dtype::U32, 1),
+        Param::i32("e"),
+        Param::i32("rows_max"),
+    ];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static MOE_PAGED_CPU_SPLIT: KernelMeta = meta_of::<MoePagedCpuSplit>();
 
 /// `owl_moe_paged_slot_ids_f32` —— 每波把 entry 的 expert 映成槽号（非本波 = K）。
 pub struct MoePagedSlotIdsF32;
@@ -2867,6 +3091,53 @@ impl KernelSpec for HcCombineF16 {
     const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
     const DETERMINISM: Determinism = Determinism::Deterministic;
 }
+
+/// `owl_moe_combine_cpu_f16` —— CPU 专家行归约（P1 双轨制入口）：
+/// `out[t,h] = routed[t,h] + Σ_{row[i]==t} weight[i] * cpu[i,h]`。
+pub struct MoeCombineCpuF16;
+
+#[kernel_tags("dom.elem", "role.elem", "phase.decode")]
+impl KernelSpec for MoeCombineCpuF16 {
+    const ENTRY: &'static str = "owl_moe_combine_cpu_f16";
+    const SRC: &'static str = "cu/elems/moe_combine_cpu_f16.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("routed", Dtype::F16, 2),
+        Param::t_in("cpu", Dtype::F16, 2),
+        Param::t_in("row", Dtype::U32, 1),
+        Param::t_in("weight", Dtype::F32, 1),
+        Param::t_in("dep", Dtype::U32, 1),
+        Param::i32("n"),
+        Param::i32("T"),
+        Param::i32("H"),
+        Param::t_out("out", Dtype::F16, 2),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+/// `owl_moe_paged_split_page_f32`：按 page[] 把 route 平面拆成 hit/miss 两套。
+pub struct MoePagedSplitPageF32;
+
+#[kernel_tags("dom.elem", "role.elem", "phase.decode")]
+impl KernelSpec for MoePagedSplitPageF32 {
+    const ENTRY: &'static str = "owl_moe_paged_split_page_f32";
+    const SRC: &'static str = "cu/elems/moe_paged.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("ids", Dtype::F32, 1),
+        Param::t_in("weights", Dtype::F32, 1),
+        Param::t_in("page", Dtype::U32, 1),
+        Param::t_out("out", Dtype::F32, 1),
+        Param::i32("n"),
+        Param::i32("e"),
+    ];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static MOE_PAGED_SPLIT_PAGE_F32: KernelMeta = meta_of::<MoePagedSplitPageF32>();
+
+pub static MOE_COMBINE_CPU_F16: KernelMeta = meta_of::<MoeCombineCpuF16>();
 
 /// `owl_moe_combine_cpu_f32` —— 与 f16 版同表达式，`cpu` 行是 F32。
 pub struct MoeCombineCpuF32;

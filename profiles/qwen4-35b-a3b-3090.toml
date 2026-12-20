@@ -1,14 +1,12 @@
-# ── Qwen4-35B-A3B AWQ-INT4 / 单 3090 Ti 24G / 262K / MoE 离线协同（2026-12-20 定稿）──
+# ── Qwen4-35B-A3B AWQ-INT4 / 单 3090 Ti 24G / 262K / MoE 离线协同（Strata 式）──
 #
 # 生产档（8136 / 42:00）：
-#   · prefill：GPU 搬运计算（plan → copy_awq → slot_ids → expert GEMM → combine）
-#   · decode/verify：K=220 驻留 GPU(W4A16) + 32 冷专家交 pinned host CPU(A8 i8) 协同，
-#     唯一主路（无 GPU decode 搬页、无 cpu_share/pcie/ring/prefill CPU share 旁路）
+#   · prefill：staging ring 流式读一次（不污染 decode 主槽）+ 稀疏专家 CPU share；
+#   · decode/verify：K=220 驻留 GPU 固定热集（profile/adaptive 维护，static 不搬页）
+#     + 36 冷专家交 pinned host：CPU 池算 miss（可选 PCIe 车道分担）；
 #   · 参数：residency=0.859375 (K=220/256)、max_context_length=262144、
 #     prefill_chunk=512、DFlash2 depth=5 + lookup、GDN selective(qkv/b/a F16,z/out FP8)、
 #     KV int8、capture_slab=80、prefix_cache=true、ram_pool=8192。
-#   · adaptive 关：换槽会改变 GPU/CPU 专家切分 ⇒ 长上下文 marker 数值漂移；
-#     待 CPU 数值与 GPU 对齐后再开。
 extends = ["full.toml"]
 
 [server]
@@ -32,7 +30,7 @@ qwen4_ple = true        # PLE 表固定 pinned（见 [store.ple]）
 [runtime]
 max_context_length = 262144
 max_generation_length = 8192
-prefill_chunk = 512
+prefill_chunk = 1024
 max_concurrency = 1
 admission_on_full = "reject"
 ttft_on_expire = "ignore"
@@ -98,16 +96,34 @@ depth_max = 0
 lookup_widen_min = 0
 
 [store.moe]
-# Qwen4 MoE 离线：decode/verify 走 CPU 协同唯一主路；prefill 走 GPU 搬运计算。
+# Qwen4 MoE 离线：decode/verify 走 CPU 协同 + 静态热集；prefill 走 ring 流式 + CPU share。
 enabled = true
-# 220/256 槽驻留显存（36 个冷 expert 在 pinned host，decode miss 交 CPU 池）。
+# 220/256 槽驻留显存（36 个冷 expert 在 pinned host，decode miss 交 CPU/PCIe 车道）。
 residency = 0.859375
 host = "pinned"
-evict = "lru"
-# decode 自适应换槽默认关（见文件头：会改 GPU/CPU 切分导致长上下文 marker 抖动）。
-adaptive = false
-profile = ""
+# 静态热集：miss 不驱逐/不搬页；换槽只由 adaptive 在轮边界做。
+evict = "static"
+# 自适应换槽（profile 可在校准后填；空档由 adaptive 在线学）。
+adaptive = true
+profile = "/home/div/Documents/codes/models/qwen4-35b-a3b.heat-cal.bin"
 disk_dir = ""
+heat_dump = ""
+# prefill staging ring：32 槽（全局共用一份；每层 prefill 只流式读 host expert，
+# 不碰 decode 主槽 —— 对标 Strata ring/borrow）。
+ring_slots = 32
+# 两个 decode miss 车道：cpu_bridge 是唯一主路；pcie_frac 先 0（全 CPU），
+# 之后按 link/CPU 实测标定（Strata --pcie-frac）。
+cpu_share = false
+cpu_bridge = true
+cpu_gpu_experts = 220
+cpu_max_deferred = 0
+cpu_bridge_max = 0
+pcie_frac = 0.0
+allow_partial_numeric_risk = false
 # cpu_threads=0 → 自动 23 workers（EPYC 24 物理核留 1 给 dispatcher）；
 # 47（SMT 全开）实测更慢（0.20 vs 0.14ms/层，p99 抖）。
-cpu_threads = 0
+cpu_threads = 20
+cpu_math = "i8"
+# prefill CPU share 先关（纯 ring 流式）；之后按 Strata auto 规则加。
+prefill_cpu_share = 0.5556
+prefill_max_t = 1024

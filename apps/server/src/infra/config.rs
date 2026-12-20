@@ -395,6 +395,9 @@ pub struct ServerConfig {
     pub paged_experts_slots: Option<usize>,
     /// `[store.moe]` 驻留比例（与槽数二选一；由装载器按 E 换算成槽数）
     pub paged_experts_residency: Option<f32>,
+    /// `[store.moe] allow_partial_numeric_risk`：`residency < 1.0` 且无 CPU 腿时
+    /// 的**数值护栏逃生门**（默认 false ⇒ boot 拒启；见 `engine::boot` 的门）。
+    pub moe_allow_partial_numeric_risk: bool,
     /// `[store.ple]` PLE 表落地（pinned / mmap）
     pub ple_table: owl_shared::config::PleTableTier,
     /// `[store.moe]` 槽驱逐策略（lru / lfu）
@@ -403,8 +406,12 @@ pub struct ServerConfig {
     pub moe_profile: String,
     /// `[store.moe] heat_dump`：在线热度档落点（空 = 关）。
     pub moe_heat_dump: String,
+    /// `[store.moe] ring_slots`：第二刀 prefill ring 槽数（0 = 关）。
+    pub moe_ring_slots: usize,
     /// `[store.moe] adaptive`：turn 边界 decayed-LFU 重平衡（P1）。
     pub moe_adaptive: owl_models::layers::qwen4::moe::paged::AdaptiveCfg,
+    /// `[store.moe] pcie_frac`：有 CPU 桥时 miss 的 PCIe 车道份额（0..1）。
+    pub moe_pcie_frac: f32,
     /// `[store.moe] cpu_*`（P2；None = 纯 GPU）。
     pub moe_cpu: Option<owl_engine::PagedCpuCfg>,
     /// 对外模型名(`[model] name`;构造期已回退服务端缺省)
@@ -549,10 +556,12 @@ impl ServerConfig {
                 .enabled
                 .then_some(cfg.store.moe.residency)
                 .flatten(),
+            moe_allow_partial_numeric_risk: cfg.store.moe.allow_partial_numeric_risk,
             ple_table: cfg.store.ple.table,
             moe_evict: cfg.store.moe.evict,
             moe_profile: cfg.store.moe.profile.clone(),
             moe_heat_dump: cfg.store.moe.heat_dump.clone(),
+            moe_ring_slots: cfg.store.moe.ring_slots,
             moe_adaptive: owl_models::layers::qwen4::moe::paged::AdaptiveCfg {
                 enabled: cfg.store.moe.adaptive,
                 swaps: cfg.store.moe.adapt_swaps,
@@ -561,13 +570,19 @@ impl ServerConfig {
                 every: cfg.store.moe.adapt_every,
                 swaps_total: cfg.store.moe.adapt_swaps_total,
             },
-            moe_cpu: cfg
-                .store
-                .moe
-                .enabled
-                .then_some(owl_engine::PagedCpuCfg {
+            moe_pcie_frac: cfg.store.moe.pcie_frac,
+            moe_cpu: (cfg.store.moe.cpu_share || cfg.store.moe.cpu_bridge).then_some(
+                owl_engine::PagedCpuCfg {
+                    gpu_experts: cfg.store.moe.cpu_gpu_experts,
+                    max_deferred: cfg.store.moe.cpu_max_deferred,
                     threads: cfg.store.moe.cpu_threads,
-                }),
+                    math: cfg.store.moe.cpu_math,
+                    bridge: cfg.store.moe.cpu_bridge,
+                    bridge_max: cfg.store.moe.cpu_bridge_max,
+                    prefill_share: cfg.store.moe.prefill_cpu_share,
+                    prefill_max_t: cfg.store.moe.prefill_max_t,
+                },
+            ),
             model_name: cfg.model.name.clone().unwrap_or_else(|| {
                 Self::default_model_name(cfg.model.format, cfg.model.path.as_deref())
             }),
