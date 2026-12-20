@@ -4,9 +4,35 @@
 //! 状态全部直接属于 Engine 字段（store/draft/pending_*/device/ingress/telemetry）。
 
 use super::*;
+use owl_store::ChainHash;
 
 pub(crate) struct StoreRuntime<'a, D: DeviceClient> {
     pub(crate) engine: &'a mut Engine<D>,
+}
+
+/// 回灌写回块表时的**目标身份** = 会话当前链身份（不是宿主内容旧身份）。
+///
+/// leave-gap 删除后 `block_hashes` 从删点起重算，宿主里幸存页内容仍挂在
+/// 旧链 hash 下；`blocks` 的 hash 用于取内容，patch 校验必须用目标链 hash，
+/// 否则删除起点页从宿主回灌会被 `patch_block_slots` 判身份不符（2026-12-19
+/// 真实会话 turn14 致命退服）。
+fn load_patch_hashes(
+    session_hashes: &[ChainHash],
+    blocks: &[(usize, ChainHash)],
+) -> Result<Vec<ChainHash>> {
+    blocks
+        .iter()
+        .map(|(idx, _)| {
+            session_hashes.get(*idx).copied().ok_or_else(|| {
+                ModelError::EngineInvariant {
+                    what: format!(
+                        "store_load: 回灌下标 {idx} 越界（会话链身份长 {}）",
+                        session_hashes.len()
+                    ),
+                }
+            })
+        })
+        .collect()
 }
 
 impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
@@ -59,10 +85,11 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
             Acquire::State(StateAcquire::Slot {
                 key,
                 allow_supersede,
+                capture,
             }) => {
                 // capture/restore 共用唯一选槽入口；保护面与优先级都在 store_state_slot。
                 let slot = self
-                    .store_state_slot(key, &[], allow_supersede, false)
+                    .store_state_slot(key, &[], allow_supersede, capture)
                     .await?;
                 Ok(StoreOutcome {
                     state_slot: slot,
@@ -84,7 +111,7 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
             }
             Some(owl_store::Tier::Host) => {
                 let slot = self
-                    .store_state_slot(key, &[key], true, true)
+                    .store_state_slot(key, &[key], true, None)
                     .await?
                     .ok_or_else(|| ModelError::Msg(format!("快照槽选择拒绝: {key:?}")))?;
                 self.engine.snap_onload(key, slot).await?;
@@ -95,7 +122,7 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                 let bank = &mut self.engine.store;
                 crate::mem::fill_snap(bank, key).await?;
                 let slot = self
-                    .store_state_slot(key, &[key], true, true)
+                    .store_state_slot(key, &[key], true, None)
                     .await?
                     .ok_or_else(|| ModelError::Msg(format!("快照槽选择拒绝: {key:?}")))?;
                 self.engine.snap_onload(key, slot).await?;
@@ -161,20 +188,19 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
         key: owl_store::SnapKey,
         extra_snaps: &[owl_store::SnapKey],
         allow_supersede: bool,
-        // **TTFT 红线**（2026-12-21 实测）：「capture 新快照」绝不允许在 prefill
-        // 关键路径上做「旧快照 159MiB D2H 下沉宿主」—— `srv.swap.out.put` 在冷
-        // 宿主块上是 3~6 秒（页错误），把 TTFT 从 0.17s 拉到 6.2s。capture 是
-        // 加速面：腾不出槽就**直接丢一张旧快照**（零 I/O）或跳过本次捕获。
-        // restore 路径（要恢复的快照必须落槽）仍允许下沉。
-        allow_offload: bool,
+        // `Some` = capture 及本次拍摄的耐久档；`None` = restore/就位。
+        // 捕获策略：Transient 捕获绝不 offload/drop Durable（优先替换旧瞬态，
+        // 无位则跳过）；Durable 捕获为 Transient 预留 1 个设备槽。
+        capture: Option<owl_store::SnapDurability>,
     ) -> Result<Option<u32>> {
         use crate::mem::SnapSlotPick;
+        use owl_store::SnapDurability;
         let active = self.engine.ingress.active_turn().ok();
         let session_id = active
             .map(|a| a.session_id)
             .unwrap_or(owl_store::NO_SESSION);
         let turn_id = active.map(|a| a.id).unwrap_or(0);
-        let active_last_snap = if turn_id != 0 {
+        let mut active_last_snap = if turn_id != 0 {
             self.engine
                 .store
                 .active_turn_last_snap(turn_id)
@@ -187,10 +213,81 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
         if let Ok(act) = self.engine.ingress.active_turn() {
             self.engine.store.reserve_snap_for_turn(act.id)?;
         }
+        // **Transient 捕获只替换自己的旧瞬态**：生成段逐页边界只保留最新
+        // 一张（rollback/Tail 复用面），旧 active_last 先清账并零 I/O 释放，
+        // 不占/不挤 Durable 槽。
+        if capture == Some(SnapDurability::Transient) {
+            if let Some(old) = active_last_snap {
+                if old != key
+                    && self.engine.store.snap_durability(old) == Some(SnapDurability::Transient)
+                {
+                    if turn_id != 0 {
+                        self.engine.store.clear_turn_active_last_snap(turn_id)?;
+                    }
+                    let used0 = self.engine.device.snap_used();
+                    match self.engine.drop_snap_asset_for_admit(old, true) {
+                        Ok(()) => {
+                            if self.engine.device.snap_used() < used0 {
+                                active_last_snap = None;
+                                owl_shared::metrics::with_metrics_store(|m| {
+                                    m.counter_add(
+                                        "store.snap.transient_replaced",
+                                        1,
+                                        file!(),
+                                        line!(),
+                                    );
+                                });
+                            }
+                        }
+                        Err(e) => {
+                            owl_shared::log_warn!(
+                                "snap",
+                                "Transient 捕获替换旧瞬态 {old:?} 失败: {e}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let cap = self.engine.device.snap_capacity().max(1);
+        // **Durable 捕获为 Transient 预留 1 个设备槽**：4 槽档若被 Durable
+        // 占满，生成段逐页 Transient 捕获只能跳过/丢尾锚点。先把未受保护
+        // 的旧 Durable 锚点下沉 Host（保内容），再取新槽；仅活跃 turn 生效。
+        if capture == Some(SnapDurability::Durable) && turn_id != 0 && cap >= 2 {
+            let durable_limit = cap - 1;
+            let hard0 = self.engine.store.snapshot_slot_hard_snaps(key, extra_snaps);
+            for _ in 0..cap {
+                if self.engine.store.snap_gpu_durable_count() < durable_limit {
+                    break;
+                }
+                let protect0 = self.engine.store.protect_snapshot_slot(
+                    extra_snaps,
+                    self.engine.device.snap_capacity(),
+                );
+                let order = self.engine.store.snap_victim_order(&protect0)?;
+                let Some(victim) = order.into_iter().find(|v| {
+                    *v != key
+                        && !hard0.contains(v)
+                        && !self.engine.store.snap_has_any_turn_holder(*v)
+                        && self.engine.store.snap_durability(*v) == Some(SnapDurability::Durable)
+                        && self.engine.device.dev.pool.snap_slot_of(*v).is_some()
+                }) else {
+                    break;
+                };
+                let used0 = self.engine.device.snap_used();
+                owl_shared::log_debug!(
+                    "snap",
+                    "Durable 捕获预留 Transient 槽: 下沉旧锚点 {victim:?}（{key:?}）"
+                );
+                self.engine.displace_snap_for_admit(session_id, victim).await?;
+                self.engine.reconcile_idle_session_pairs().await?;
+                if self.engine.device.snap_used() >= used0 {
+                    break;
+                }
+            }
+        }
         // 只保护**本次操作正在载入的 key + 活跃 turn 的当前恢复点 +
         // 按 LRU 选出的空闲会话持久锚点**；其余快照进入统一优先级队列。
-        // store 的 `protect_snapshot_slot` 已按 `snap_capacity - 1 - active_last`
-        // 限流，保证本次 capture/restore 至少有一个可腾挪槽位。
         // 保护面由 store 唯一产出：本次相关键 + 活跃 turn 恢复点 +
         // 按 LRU 留 headroom 的空闲会话持久锚点。
         let mut protect = self
@@ -202,9 +299,6 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
         // 独立策略（Tail 保护 + History 均匀/稀疏淘汰）；旧 History 若全部
         // 硬保护，槽满后新 Tail 捕获会被静默跳过，下一轮只能退回旧快照。
         let hard = self.engine.store.snapshot_slot_hard_snaps(key, extra_snaps);
-        // 遍历全部槽位（而不是固定 3 次）：每个候选只试一次，被硬面或
-        // 失败钉住的进入 `protect`，下一次 `snap_victim_order` 自然会跳过它。
-        let cap = self.engine.device.snap_capacity().max(1);
         for _ in 0..cap.saturating_mul(2).saturating_add(4) {
             // **唯一 API**：受害者出序由 store 的快照专用策略决定
             //（Transient → History 均匀/稀疏 → Tail 老边界先 → Fork）；
@@ -222,6 +316,18 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                         if let Err(e) = self.engine.drop_snap_asset_for_admit(victim, false) {
                             owl_shared::log_warn!("test", "故障注入:删 capture victim 失败: {e}");
                         }
+                    }
+                    let victim_durability = self.engine.store.snap_durability(victim);
+                    // **Transient 捕获绝不碰 Durable**：只接受 Transient
+                    // 受害者（旧瞬态已在上方替换；其余受保护/他 turn 跳过），
+                    // 否则把候选钉出保护面继续找；找不到就跳过本次捕获。
+                    if capture == Some(SnapDurability::Transient)
+                        && victim_durability != Some(SnapDurability::Transient)
+                    {
+                        if !protect.contains(&victim) {
+                            protect.push(victim);
+                        }
+                        continue;
                     }
                     // **硬面**：本次恢复键 / 活跃 turn 的恢复点 —— 换下一个候选。
                     if hard.contains(&victim) {
@@ -255,7 +361,7 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                     if protect.contains(&victim) {
                         // **单并发 / 一槽语义（2026-11-30）**：新 Tail 是下一轮
                         // follow-up 的唯一复用点；Tail capture/restore 允许回收
-                        // 旧 Tail / 消息锚点（restore 允许搬内容；capture 零 I/O）。
+                        // 旧 Tail / 消息锚点（先保内容下沉，失败才丢）。
                         let superseded =
                             allow_supersede && victim != key && !extra_snaps.contains(&victim);
                         if superseded {
@@ -263,17 +369,15 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                                 "store",
                                 "快照槽满:Tail 捕获回收保护面 {victim:?}（{key:?}）"
                             );
-                            if allow_offload {
-                                let used0 = self.engine.device.snap_used();
-                                self.engine
-                                    .displace_snap_for_admit(session_id, victim, true)
-                                    .await?;
-                                self.engine.reconcile_idle_session_pairs().await?;
-                                if self.engine.device.snap_used() < used0 {
-                                    continue;
-                                }
+                            let used0 = self.engine.device.snap_used();
+                            self.engine
+                                .displace_snap_for_admit(session_id, victim)
+                                .await?;
+                            self.engine.reconcile_idle_session_pairs().await?;
+                            if self.engine.device.snap_used() < used0 {
+                                continue;
                             }
-                            // 无进展 / capture 零 I/O ⇒ 落到下面的强制丢弃（不再空转）。
+                            // 无进展 ⇒ 落到下面的强制丢弃（不再空转）。
                         } else {
                             owl_shared::log_debug!(
                                 "store",
@@ -282,11 +386,11 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                             return Ok(None);
                         }
                     }
-                    // **P0-2**:不再走“只搬 host、失败就 drop”的旁路；
-                    // 用状态快照域的同一张票（snap_bytes = 一条快照）。
                     let used0 = self.engine.device.snap_used();
+                    // **restore 专属压力保洁**：capture 走单槽精确处理，不做整池
+                    // housekeeping（否则会在请求路径上搬无关 Durable 快照）。
                     let snap_bytes = self.engine.store.snap_file_bytes();
-                    if snap_bytes > 0 && allow_offload {
+                    if capture.is_none() && snap_bytes > 0 {
                         let applied = self
                             .pool()
                             .pool_housekeeping(
@@ -306,20 +410,40 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                         }
                     }
 
-                    // **restore 专属保内容**（2026-11-27 ABA 修复）：Durable 快照
-                    // 先尝试下沉宿主（可回灌），失败才真丢。
-                    // **capture 必须零 I/O**（2026-12-21 TTFT 红线）：`allow_offload=false`
-                    // 时连 Durable 也不许在请求路径做 159MiB D2H，直接丢可重算旧快照。
-                    let victim_durable = self.engine.store.snap_durability(victim)
-                        == Some(owl_store::SnapDurability::Durable);
-                    if allow_offload && victim_durable {
-                        self.engine
-                            .displace_snap_for_admit(session_id, victim, true)
-                            .await?;
-                        self.engine.reconcile_idle_session_pairs().await?;
-                        if self.engine.device.snap_used() < used0 {
-                            continue;
+                    match victim_durability {
+                        // Transient：逐出即丢（零 I/O），绝不下沉。
+                        Some(SnapDurability::Transient) => {
+                            match self.engine.drop_snap_asset_for_admit(victim, true) {
+                                Ok(()) if self.engine.device.snap_used() < used0 => continue,
+                                Ok(()) => {
+                                    if !protect.contains(&victim) {
+                                        protect.push(victim);
+                                    }
+                                    continue;
+                                }
+                                Err(e) => {
+                                    owl_shared::log_warn!(
+                                        "store",
+                                        "Transient 快照 {victim:?} 零 I/O 丢弃失败(换候选): {e}"
+                                    );
+                                    if !protect.contains(&victim) {
+                                        protect.push(victim);
+                                    }
+                                    continue;
+                                }
+                            }
                         }
+                        // Durable：先保内容下沉宿主（可回灌），失败才回退真丢。
+                        Some(SnapDurability::Durable) => {
+                            self.engine
+                                .displace_snap_for_admit(session_id, victim)
+                                .await?;
+                            self.engine.reconcile_idle_session_pairs().await?;
+                            if self.engine.device.snap_used() < used0 {
+                                continue;
+                            }
+                        }
+                        None => {}
                     }
 
                     // **强制腾位**（2026-12-04 用户裁决）：单请求资源够就必须
@@ -615,6 +739,16 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
         if req.blocks.is_empty() {
             return Ok(StoreOutcome::default());
         }
+        // **回灌目标身份 = 会话当前链身份，不一定是内容载体身份**。
+        // leave-gap 删除后会话 `block_hashes` 从删点起重算成新链身份，而宿主
+        // 里的幸存页内容仍挂在旧链身份下（`req.blocks` 的 hash 用于从宿主
+        // 取内容）；`finish_onload` 只搬内容/登记旧载体。写回块表时必须按
+        // **新链身份**校验（`s.block_hashes[idx]`），否则删除起点页从宿主回灌
+        // 会被 store 的 `patch_block_slots` 判「身份不符」而致命退服。
+        let patch_hashes: Vec<owl_store::ChainHash> = {
+            let session_hashes = self.engine.store.session_block_hashes(req.session)?;
+            load_patch_hashes(session_hashes, &req.blocks)?
+        };
         let t_stage = std::time::Instant::now();
         let ledger0 = {
             let k = self.engine.store.kv_stats();
@@ -783,8 +917,9 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
         let patches: Vec<(usize, owl_store::ChainHash, u32)> = req
             .blocks
             .iter()
+            .zip(&patch_hashes)
             .zip(&slots)
-            .map(|((idx, chain), slot)| (*idx, *chain, *slot))
+            .map(|(((idx, _), hash), slot)| (*idx, *hash, *slot))
             .collect();
         self.engine.store.patch_block_slots(req.session, &patches)?;
         self.engine.telemetry.sel.note_stage_in(
@@ -838,10 +973,37 @@ impl<D: DeviceClient> Engine<D> {
         &mut self,
         key: owl_store::SnapKey,
         allow_supersede: bool,
+        capture: Option<owl_store::SnapDurability>,
     ) -> Result<Option<u32>> {
         let out = self
-            .store_hook(StoreHook::state_slot(key, allow_supersede))
+            .store_hook(StoreHook::state_slot(key, allow_supersede, capture))
             .await?;
         Ok(out.state_slot)
+    }
+}
+
+#[cfg(test)]
+mod load_patch_hash_tests {
+    use super::*;
+
+    /// 删除后幸存页：内容旧身份（取宿主）≠ 会话当前新身份（写块表校验）。
+    #[test]
+    fn patch_hashes_follow_current_session_identity_not_host_content() {
+        let old = ChainHash::new(0x6447);
+        let new = ChainHash::new(0x4852);
+        let hashes = load_patch_hashes(&[new], &[(0, old)]).expect("目标身份");
+        assert_eq!(hashes, vec![new], "patch 必须用会话当前链身份");
+        assert_ne!(hashes[0], old, "不得拿宿主内容旧身份回写块表");
+    }
+
+    /// 下标越界必须在 IO 前响亮拒，不许截断/猜测。
+    #[test]
+    fn patch_hashes_reject_out_of_range_index() {
+        let err = load_patch_hashes(&[ChainHash::new(1)], &[(9, ChainHash::new(2))])
+            .expect_err("越界必须拒");
+        assert!(
+            format!("{err}").contains("越界"),
+            "错误须点名下界: {err}"
+        );
     }
 }

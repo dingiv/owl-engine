@@ -577,8 +577,12 @@ impl Store {
 
 /// **turn 起点前缀查询回执**：命中候选 + 复用面裁剪 + 状态域事实同源一次返回。
 pub struct TurnPrefixStartPlan {
-    /// 同会话/内容树命中的候选。
-    pub candidate: crate::SessionPrefixHit,
+    /// 内容树 / session-local 合并后的块命中。
+    pub hit: crate::ChainHit,
+    /// 两个账域召回面（KV + 快照）。
+    pub recall: crate::RecallHit,
+    /// 本次是否走 gapped/session-local 语义。
+    pub positioned: bool,
     /// `reuse_face` 裁剪后的块数（末块对齐 + 快照在场 + 载体校验）。
     pub reuse_blocks: usize,
     /// 其中设备驻留的块数。
@@ -617,7 +621,9 @@ impl Store {
             page.max(1),
         );
         Ok(TurnPrefixStartPlan {
-            candidate,
+            hit: candidate.hit,
+            recall: candidate.recall,
+            positioned: candidate.positioned,
             reuse_blocks,
             reuse_dev_blocks,
             state_free: self.core.state_free(),

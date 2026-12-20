@@ -1485,9 +1485,19 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         // 隔离。留着这两条 = 把刚叠起来的设备并行重新钉死（实测同忙 46→0 ms）。
         if !is_last {
             if !self.device.is_pipeline() {
-                self.device.dev.graphs.session.face_mut().sync().await?;
-                if let Some(p) = self.device.peer.as_mut() {
-                    p.graphs.session.face_mut().sync().await?;
+                // 独占档（唯一活跃且无排队）下一动作必是本 turn 的下一
+                // prefill chunk：持久 FI/GDN 表已 A/B 双缓冲，小表 arena/
+                // 输入段写入与消费都在 COMPUTE 同流 FIFO ⇒ 跳过边界同步，
+                // 让下一 chunk 的 host 备料/向量塔与当前 GPU 计算重叠。
+                // 任何非本 turn 下一 prefill 的动作由 pump 先补同步。
+                if self.ingress.active_len() == 1 && self.ingress.queue_len() == 0 {
+                    self.prefill_live_sync_turn = Some(turn_id);
+                } else {
+                    self.prefill_live_sync_turn = None;
+                    self.device.dev.graphs.session.face_mut().sync().await?;
+                    if let Some(p) = self.device.peer.as_mut() {
+                        p.graphs.session.face_mut().sync().await?;
+                    }
                 }
             }
             // 块落定,无文本产出 —— 不谎报 Idle
@@ -1512,6 +1522,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                 what: "末块缺 logits(采样面与声明不一致)".into(),
             })?)
             .await?;
+        self.prefill_live_sync_turn = None;
         if self.boot.probes.step_profile {
             owl_shared::log_info!(
                 "prefill-prof",

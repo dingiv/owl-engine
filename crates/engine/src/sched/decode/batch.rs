@@ -297,7 +297,15 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                     })?;
                 let mut row_logits = all[i * vocab..(i + 1) * vocab].to_vec();
                 let mut rng = seed ^ step.wrapping_mul(0xBF58476D1CE4E5B9);
-                crate::sampling::sample(&mut row_logits, &eff_sampler, &mut rng, &history)
+                let act = self.ingress.active_turn()?;
+                crate::sampling::sample_with_penalties(
+                    &mut row_logits,
+                    &eff_sampler,
+                    &mut rng,
+                    &act.prompt_ids,
+                    &act.out,
+                    &[],
+                )
             } else if let Some(tok) = tok_dev.as_ref() {
                 // 图臂:设备逐行 argmax(零额外 D2H 面)
                 tok[i] as u32

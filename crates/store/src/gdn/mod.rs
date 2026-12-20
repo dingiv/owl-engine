@@ -896,6 +896,14 @@ impl StateStore {
             .fold((0, 0), |(n, b), s| (n + 1, b + s.bytes))
     }
 
+    /// 指定层 + 耐久档的快照条数（捕获选槽给 Transient 预留设备槽用）。
+    pub fn snaps_in_tier_durability(&self, tier: Tier, durability: SnapDurability) -> usize {
+        self.snaps
+            .values()
+            .filter(|s| s.tier == tier && s.durability == durability)
+            .count()
+    }
+
     /// 定位快照(probe:纯查询)。
     pub fn locate(&self, key: SnapKey) -> Option<Tier> {
         self.snaps.get(&key).map(|s| s.tier)

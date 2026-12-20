@@ -286,6 +286,17 @@ impl Store {
         Ok(())
     }
 
+    /// **清空活跃 turn 最新边界快照**（Transient 捕获替换旧瞬态前调用）。
+    ///
+    /// 旧瞬态即将被零 I/O 丢弃；先清账可保证即使随后 capture 失败，也不会
+    /// 留下指向已删键的 `last_snap`。
+    pub fn clear_turn_active_last_snap(&mut self, turn: u64) -> StoreResult<()> {
+        let a = self.active_turn_mut(turn, "clear_turn_active_last_snap")?;
+        a.last_snap = None;
+        a.last_snap_at = None;
+        Ok(())
+    }
+
     /// **落账重算后的活跃布局**（reconcile 收口；校验后整套替换）。
     pub fn commit_active_turn_snap_layout(
         &mut self,

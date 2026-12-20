@@ -46,7 +46,7 @@ ttft_on_expire = "warn"
 max_context_length = 262144
 max_generation_length = 32768
 max_concurrency = 2
-prefill_chunk = 1024
+prefill_chunk = 2048
 
 [sampling]
 # 以检查点 generation_config 为准（vLLM 未显式传参时也是这套）：
@@ -81,7 +81,7 @@ kv_dtype = "int8"
 
 [store]
 vram_budget = 1.0
-vram_activation_reserve = 1024
+vram_activation_reserve = 714
 ram_pool_size = 13312
 # 盘池关闭：实测对长会话无收益，且 boot 每次同步扫描目录+解码索引重建链
 # （已积累 4 万文件/40GiB：暖缓存 +0.73s，冷缓存更慢）⇒ 不为对齐 27B 档启用。

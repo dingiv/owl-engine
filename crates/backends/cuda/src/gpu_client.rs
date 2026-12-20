@@ -482,6 +482,34 @@ impl DeviceClient for GpuClient {
         self.ledger_report(top).await.ok()
     }
 
+    /// **非阻塞归还**：发 `Command::Free` 后把 ack future 挂进 `pending_writes`，
+    /// 由 `settle_pending_writes` 两代口径统一收并上抛错误。命令已按序进入
+    /// 服务端信箱（同客户端 FIFO ⇒ 后续 alloc/launch 都在 Free 之后），且
+    /// 设备侧复用的新写/发射与旧消费者同 COMPUTE 流保序。
+    #[allow(clippy::manual_async_fn)]
+    fn free_queued(
+        &mut self,
+        ids: &[u64],
+    ) -> impl std::future::Future<Output = Result<(), owl_iface::contract::ModelError>> + Send
+    {
+        let ids = ids.to_vec();
+        let fut = if ids.is_empty() {
+            None
+        } else {
+            Some(self.submit(move |ack| crate::command::Command::Free { ids, ack }))
+        };
+        async move {
+            if let Some(r) = fut {
+                let fut = r?;
+                self.pending_writes
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push(Box::pin(async move { fut.await.map(|_| ()) }));
+            }
+            Ok(())
+        }
+    }
+
     fn write_bytes_on_deferred(
         &mut self,
         stream: owl_iface::contract::UpStream,

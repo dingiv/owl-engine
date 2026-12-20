@@ -77,23 +77,21 @@ impl HostBlock {
     /// ([`Self::hugepage`]),由 [`HostTier::hint_failures`] 汇总上报 ——
     /// 不阻断(提示只影响速度,不影响内容/正确性),但**不静默**。
     pub fn zeroed(len: usize) -> Self {
-        let mut bytes = vec![0u8; len];
-        let hugepage = hint_hugepage(&mut bytes).is_ok();
-        // **立刻把页落实**（2026-12-21 实测）：`vec![0; len]` 只拿零页映射，
-        // 第一次 D2H 往这块里拷贝时才逐页缺页 —— 159 MiB 冷写实测 80 ms，
-        // 内存压力/未对齐时会放大到**秒级**，而快照下沉发生在**单线程泵**里
-        // （`srv.swap.out.put` p50=5.0s / p99=12.4s ⇒ TTFT +5~12s）。
-        //
-        // `MADV_POPULATE_WRITE`(Linux ≥5.14, =23) 批量落实：同机实测
-        // 159 MiB 9 ms(17.7 GB/s) vs memset 首触 80 ms(2.0 GB/s)；落实后
-        // memset 8 ms。内核不支持时回落到逐页触碰（`prefault`）。
+        let bytes = vec![0u8; len];
         let mut me = Self {
             bytes,
-            hugepage,
+            hugepage: false,
             budget: None,
             accounted: false,
         };
-        me.prefault_bulk();
+        // **先并行落实页，再给 THP 提示**（2026-12-19 现场）：
+        // `vec![0; len]` 只拿零页映射，首次 D2H 写会逐页缺页。4 KiB 逐页
+        // 触碰单线程 159 MiB ≈ 78 ms；8 线程并行 ≈ 14 ms。**顺序不能反**：
+        // THP=`madvise` + `defrag=madvise` 的机器上先 `MADV_HUGEPAGE` 再首写，
+        // 缺页会同步触发 compaction，实测 159 MiB 放大到 0.4~1.6 s；
+        // 页已落实后再给提示，后续写只付 ~10 ms memcpy 带宽。
+        me.prefault();
+        me.hugepage = hint_hugepage(&mut me.bytes).is_ok();
         me
     }
 
@@ -101,14 +99,22 @@ impl HostBlock {
     /// 失败回落 `prefault()`（4 KiB 逐页触碰）。
     pub fn prefault_bulk(&mut self) -> usize {
         const MADV_POPULATE_WRITE: libc::c_int = 23;
+        const PAGE: usize = 4096;
         if self.bytes.is_empty() {
             return 0;
         }
-        let lo = self.bytes.as_mut_ptr() as usize;
-        let hi = lo + self.bytes.len();
-        let r = unsafe { libc::madvise(lo as *mut libc::c_void, hi - lo, MADV_POPULATE_WRITE) };
-        if r == 0 {
-            return self.bytes.len().div_ceil(4096);
+        let base = self.bytes.as_mut_ptr() as usize;
+        // `madvise` 要求页对齐区间；Vec 指针只保证对齐到元素，旧代码把
+        // 非对齐区间直接传入 => EINVAL 静默回落。这里向内对齐后再批量落实；
+        // 边缘不足一页的零头由后续 D2H 首写补缺（至多两页）。
+        let lo = (base + PAGE - 1) & !(PAGE - 1);
+        let hi = (base + self.bytes.len()) & !(PAGE - 1);
+        if hi > lo {
+            let r =
+                unsafe { libc::madvise(lo as *mut libc::c_void, hi - lo, MADV_POPULATE_WRITE) };
+            if r == 0 {
+                return self.bytes.len().div_ceil(PAGE);
+            }
         }
         self.prefault()
     }
@@ -134,11 +140,38 @@ impl HostBlock {
     ///
     /// 返回触碰的页数（诊断面；不承诺 4 KiB 是系统页大小，仅按常见粒度）。
     pub fn prefault(&mut self) -> usize {
-        let mut pages = 0usize;
-        for page in self.bytes.chunks_mut(4096) {
-            page[0] = 0;
-            pages += 1;
+        const PAGE: usize = 4096;
+        let pages = self.bytes.len().div_ceil(PAGE);
+        if pages == 0 {
+            return 0;
         }
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 8)
+            .min(pages);
+        if threads <= 1 || self.bytes.len() < (1 << 20) {
+            for page in self.bytes.chunks_mut(PAGE) {
+                page[0] = 0;
+            }
+            return pages;
+        }
+        // 分段长度按页对齐，保证每个 worker 从同一页偏移开始逐页触碰。
+        let chunk = self
+            .bytes
+            .len()
+            .div_ceil(threads)
+            .next_multiple_of(PAGE)
+            .max(PAGE);
+        std::thread::scope(|sc| {
+            for part in self.bytes.chunks_mut(chunk) {
+                sc.spawn(move || {
+                    for page in part.chunks_mut(PAGE) {
+                        page[0] = 0;
+                    }
+                });
+            }
+        });
         pages
     }
 

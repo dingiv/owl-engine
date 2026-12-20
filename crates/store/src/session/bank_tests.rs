@@ -130,14 +130,19 @@ fn bank_of(p: BankPlan) -> Store {
 fn release_turn_table_keeps_history_guard() {
     let mut bank = bank_of(plan(64, 8, true, false));
     let (id, s) = bank.sessions.get_or_create(Some(7)).expect("建会话");
-    let toks = [1u32, 2, 3, 4];
+    // prompt 必须长于 `MATCH_TAIL_TOLERANCE`：guard 允许尾部 4 token 的模板
+    // / BPE 接缝容差，4-token 短串整段都落在容差窗里，分叉不会被拒。
+    let toks = [1u32, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
     let pos: Vec<[i32; 3]> = toks.iter().map(|t| [*t as i32; 3]).collect();
     s.commit_turn(&toks, &[], &pos).expect("收口历史");
     bank.release_turn_table(id).expect("释放设备表");
     let s = bank.sessions.session(id).expect("会话仍在");
     assert!(s.guard(&toks), "历史连续 ⇒ guard 真");
-    assert!(!s.guard(&[1, 9, 3, 4]), "历史分叉 ⇒ guard 假");
-    assert_eq!(s.tokens.len(), 4, "tokens 历史不得被 release 清掉");
+    assert!(
+        !s.guard(&[1, 9, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]),
+        "历史中段分叉（容差窗外）⇒ guard 假"
+    );
+    assert_eq!(s.tokens.len(), 12, "tokens 历史不得被 release 清掉");
 }
 
 /// **段边界同步缺会话必须响亮拒**：不能把空槽集当成“该 turn 没有块”。

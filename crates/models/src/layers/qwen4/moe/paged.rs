@@ -995,6 +995,85 @@ pub fn cpu_publish(
         .with_shape(Dtype::F32, vec![2 * entries])
 }
 
+/// **decode/verify CPU 协同 publish（新 resident 判据）**：不读 plan/page，
+/// 直接按 `res_slot/res_expert` 判命中；miss 交 CPU，写 `stat[16+x]` 热度。
+#[allow(clippy::too_many_arguments)]
+pub fn cpu_publish_decode(
+    bridge: &crate::layers::qwen4::moe::cpu_bridge::CpuBridgeLayer,
+    weights: &TensorOps,
+    ids: &TensorOps,
+    res_slot: &TensorOps,
+    res_expert: &TensorOps,
+    stat: &TensorOps,
+    slots: usize,
+    dep: &TensorOps,
+    x16: &TensorOps,
+    t: usize,
+    k: usize,
+    h: usize,
+    entries: usize,
+) -> TensorOps {
+    let masked = TensorOps::uninit(Dtype::F32, vec![2 * entries]);
+    TensorOps::call_dst(&masked, SemanticKernel::MoeCpuPublish)
+        .arg(ids)
+        .arg(weights)
+        .arg(res_slot)
+        .arg(res_expert)
+        .arg_i32(slots as i32)
+        .arg(dep)
+        .arg(x16)
+        .arg(stat)
+        .arg(&bridge.expert)
+        .arg(&bridge.row)
+        .arg(&bridge.weight)
+        .arg(&bridge.x)
+        .arg(&bridge.n)
+        .arg(&bridge.req)
+        .arg_i32(entries as i32)
+        .arg_i32(k as i32)
+        .arg_i32(t as i32)
+        .arg_i32(h as i32)
+        .arg_i32(bridge.ptrs.experts as i32)
+        .with_shape(Dtype::F32, vec![2 * entries])
+}
+
+/// **decode/verify resident hit 槽映射**：masked route id → resident 槽；
+/// miss/CPU entry 写哨兵 `slots` 且 weight=0。
+#[allow(clippy::too_many_arguments)]
+pub fn hit_slots(
+    ids: &TensorOps,
+    weights: &TensorOps,
+    res_slot: &TensorOps,
+    res_expert: &TensorOps,
+    out_w: &TensorOps,
+    entries: usize,
+    slots: usize,
+    experts: usize,
+) -> TensorOps {
+    let bad = |detail: String| TensorOps::poisoned(Dtype::F32, vec![entries], detail);
+    if ids.shape() != [entries] || weights.shape() != [entries] {
+        return bad(format!(
+            "hit_slots: ids {:?}/weights {:?} 必须是 [{entries}]",
+            ids.shape(),
+            weights.shape()
+        ));
+    }
+    if ids.dtype != Dtype::F32 || weights.dtype != Dtype::F32 {
+        return bad("hit_slots: ids/weights 必须是 F32".into());
+    }
+    TensorOps::call(SemanticKernel::MoePagedHitSlotsF32)
+        .arg(ids)
+        .arg(weights)
+        .arg(res_slot)
+        .arg(res_expert)
+        .arg(out_w)
+        .arg_i32(entries as i32)
+        .arg_i32(slots as i32)
+        .arg_i32(experts as i32)
+        .aux(&[entries, slots])
+        .with_shape(Dtype::F32, vec![entries])
+}
+
 /// **graph 内等 CPU 完成**；`dep` = 已算完的 GPU hit 输出（只建边，不读）。
 /// 返回 `ok` host 块；后续 combine 以它为 `dep` ⇒ 顺序固定。
 pub fn cpu_wait(
@@ -2680,6 +2759,64 @@ fn routed_forward_paged_impl(
         (weights, ids)
     };
 
+    // ── **decode/verify 唯一主路 = CPU 协同**（2026-12-20 用户裁决）──
+    // prefill（t > bridge.max_t=16）仍走下面的 GPU 搬运/plan/copy/ring 路线。
+    if !paged.all_resident()
+        && matches!(paged.quant, PagedQuant::AwqG32 | PagedQuant::AwqG32A8)
+        && t <= crate::layers::qwen4::moe::cpu_bridge::CPU_BRIDGE_MAX_T
+    {
+        if let Some(b) = layer.cpu_bridge.as_ref() {
+            if t <= b.max_t && entries <= b.max_entries {
+                let masked = cpu_publish_decode(
+                    b,
+                    &weights,
+                    &ids,
+                    &layer.state.res_slot,
+                    &layer.state.res_expert,
+                    &layer.state.stat.tensor,
+                    paged.slots,
+                    &layer.state.plan_count,
+                    x16,
+                    t,
+                    k,
+                    spec.hidden,
+                    entries,
+                );
+                if masked.is_poisoned() {
+                    return bad(format!(
+                        "SparseMoe(paged/cpu-bridge): publish 毒化 {:?}",
+                        masked.err
+                    ));
+                }
+                let routed_hit = routed_hit_lane(
+                    &spec, layer, paged, x16, &masked, entries, t, k, fused,
+                );
+                if routed_hit.is_poisoned() {
+                    return routed_hit;
+                }
+                let waited = cpu_wait(b, &routed_hit, 0);
+                let parts = b.parts.slice_view(0, vec![entries, spec.hidden]);
+                let row = b.row.slice_view(0, vec![entries]);
+                let weight = b.weight.slice_view(0, vec![entries]);
+                let routed = combine_cpu_rows_f32(
+                    &routed_hit,
+                    &parts,
+                    &row,
+                    &weight,
+                    &waited,
+                    entries,
+                    t,
+                    spec.hidden,
+                );
+                if routed.is_poisoned() {
+                    return routed;
+                }
+                return routed
+                    .with_tp_role(crate::plan::rules::WeightRule::UniformRow);
+            }
+        }
+    }
+
     // **graph 内 CPU-miss 桥**（2026-12-13）：publish 一条 CTA 把 route/x
     // 写到 host-mapped 账，同时产出 masked route（CPU entry 权重/id = 0）。
     // GPU 只算 resident hit；CPU pool 在 host 上算 miss，等 hit GEMM 之后再
@@ -3707,6 +3844,74 @@ fn routed_forward_ring_awq(
     } else {
         combine(&done, &disp, t, k, spec.hidden)
     }
+}
+
+/// **decode GPU resident hit 车道**：masked route → hit_slots → off → dispatch
+/// → AWQ expert_waves → combine_masked。CPU entry 在 masked route 是 (w=0,id=-1)。
+#[allow(clippy::too_many_arguments)]
+fn routed_hit_lane(
+    spec: &MoeSpec,
+    layer: &PagedExpertLayer,
+    paged: &PagedSpec,
+    x16: &TensorOps,
+    masked: &TensorOps,
+    entries: usize,
+    t: usize,
+    k: usize,
+    fused: bool,
+) -> TensorOps {
+    let bad = |detail: String| TensorOps::poisoned(Dtype::F16, vec![t, spec.hidden], detail);
+    if masked.shape() != [2 * entries] || masked.dtype != Dtype::F32 {
+        return bad(format!(
+            "routed_hit_lane: masked {:?}/{:?} 必须是 [{}] F32",
+            masked.dtype,
+            masked.shape(),
+            2 * entries
+        ));
+    }
+    let w_masked = masked.slice_view(0, vec![entries]);
+    let ids_masked = masked.slice_view(entries, vec![entries]);
+    let out_w = TensorOps::uninit(Dtype::F32, vec![entries]);
+    let out_ids = hit_slots(
+        &ids_masked,
+        &w_masked,
+        &layer.state.res_slot,
+        &layer.state.res_expert,
+        &out_w,
+        entries,
+        paged.slots,
+        paged.experts,
+    );
+    if out_ids.is_poisoned() {
+        return bad(format!("routed_hit_lane/hit_slots: {:?}", out_ids.err));
+    }
+    let off = offsets_skip(&out_ids, paged.slots, entries, paged.slots as i32);
+    if off.is_poisoned() {
+        return bad(format!("routed_hit_lane/offsets: {:?}", off.err));
+    }
+    let inv = TensorOps::uninit(Dtype::U32, vec![entries]);
+    let disp = dispatch(&out_ids, &out_w, &off, &inv, paged.slots, entries, k);
+    let slot_gate = slot_bank_gate(layer);
+    let src_row = disp.slice_view(0, vec![entries]);
+    let ye = expert_waves(
+        spec,
+        layer,
+        paged,
+        x16,
+        &off,
+        None,
+        &slot_gate,
+        t,
+        entries,
+        None,
+        None,
+        Some(&src_row),
+        fused,
+    );
+    if ye.is_poisoned() {
+        return ye;
+    }
+    combine_masked(&ye, &disp, &out_w, t, k, spec.hidden)
 }
 
 /// gate/up → silu·mul → down（每波一次；down 的行并行部分和**不**标 AR）。

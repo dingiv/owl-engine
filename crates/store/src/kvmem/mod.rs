@@ -33,7 +33,7 @@ use crate::utils::id::ChainHash;
 /// 为什么 f16:`k̄` 只用于**排序**,不参与注意力数值 ⇒ 半精度足够,索引体量减半
 /// (论文同款:索引 0.25GiB@256K → 9.5GiB@10M)。
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MeanKEntry {
+pub(crate) struct MeanKEntry {
     /// 层号。
     pub layer: u16,
     /// KV 头号。
@@ -117,7 +117,7 @@ impl MeanKIndex {
 
     /// 登记一块的索引面(**形状校验**:条目数 = 层×头,每向量长 = dim;
     /// 重复登记 = 覆盖 + 触达)。
-    pub fn register(&mut self, block: ChainHash, entries: Vec<MeanKEntry>) -> StoreResult<()> {
+    pub(crate) fn register(&mut self, block: ChainHash, entries: Vec<MeanKEntry>) -> StoreResult<()> {
         if entries.len() != self.entries_per_block() {
             return Err(StoreError::Invariant(format!(
                 "索引条目数不符:{} ≠ 层×头 {}",
@@ -478,27 +478,38 @@ impl MeanKCollector {
         self.count == 0
     }
 
-    /// **收口**:出该块的索引面(逐 (层, KV 头) 一条 f16 均值)。
+    /// **收口为扁平索引段**（`[layer][kv_head][dim]` 连续 f16 位型）。
     ///
     /// 空块(一个 token 都没喂)= 结构性拒(空索引没有意义,静默给零向量 = 假账)。
-    pub fn finish(self) -> StoreResult<Vec<MeanKEntry>> {
+    pub fn finish_flat(self) -> StoreResult<Vec<u16>> {
         if self.count == 0 {
             return Err(StoreError::Invariant("采集器为空:该块没有 K 可索引".into()));
         }
         let n = self.count as f64;
-        let mut out = Vec::with_capacity(self.layers * self.kv_heads);
-        for l in 0..self.layers {
-            for h in 0..self.kv_heads {
-                let base = (l * self.kv_heads + h) * self.dim;
-                let k_bar: Vec<u16> = self.sums[base..base + self.dim]
-                    .iter()
-                    .map(|v| f32_to_f16((*v / n) as f32))
-                    .collect();
+        let mut out = Vec::with_capacity(self.layers * self.kv_heads * self.dim);
+        for v in &self.sums {
+            out.push(f32_to_f16((*v / n) as f32));
+        }
+        Ok(out)
+    }
+
+    /// **收口为逐 (层, KV 头) 条目**（内部/报告面用；公开面走 [`Self::finish_flat`]）。
+    #[cfg(test)]
+    pub(crate) fn finish(self) -> StoreResult<Vec<MeanKEntry>> {
+        let dim = self.dim;
+        let layers = self.layers;
+        let kv_heads = self.kv_heads;
+        let flat = self.finish_flat()?;
+        let mut out = Vec::with_capacity(layers * kv_heads);
+        let mut off = 0usize;
+        for l in 0..layers {
+            for h in 0..kv_heads {
                 out.push(MeanKEntry {
                     layer: l as u16,
                     kv_head: h as u16,
-                    k_bar,
+                    k_bar: flat[off..off + dim].to_vec(),
                 });
+                off += dim;
             }
         }
         Ok(out)

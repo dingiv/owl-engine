@@ -1259,6 +1259,26 @@ pub trait DeviceClient: Send {
         async move { self.exec(Command::Free { ids }).await?.into_done("free") }
     }
 
+    /// **记账式归还（回执挂 `pending_writes`）**：与 [`Self::copy_batch_queued`]
+    /// 同一条纪律——命令按序进服务端信道（同流 FIFO 保证消费方已排在前面），
+    /// 客户端不在发射路径上等 ack；错误由下一个 chunk 边界的
+    /// [`Self::settle_pending_writes`] 统一上抛。
+    ///
+    /// 存在理由：GPU 服务端是单派发线程，`flush` 的 Batch 发射会被设备队列
+    /// 背压节流；其后的任何单条 `Free.exec().await` 都要排在整批 launch 之后
+    /// （GPU 回执落点 = 该流排到此处的全部前序工作），把 chunk 间 host 构建
+    /// 钉成串行空窗。缺省 = 直接 await（非 GPU 后端零改动）。
+    fn free_queued(
+        &mut self,
+        ids: &[u64],
+    ) -> impl Future<Output = Result<(), ModelError>> + Send
+    where
+        Self: Sized,
+    {
+        let ids = ids.to_vec();
+        async move { self.free(&ids).await }
+    }
+
     // ---- 跨卡对等映射(PP/TP 段间 hand-off;2026-12-16 用户裁决上收 trait)----
     //
     // **为什么上 trait**（用户 2026-12-16 裁决）：外部模块（engine 的 PP/TP 装配面）

@@ -114,12 +114,12 @@ impl<D: DeviceClient> Engine<D> {
             .min(todo.len());
         // 原子游标放在 scope **外**:scoped 线程借用它到 scope 结束
         let next = std::sync::atomic::AtomicUsize::new(0);
-        let results: Vec<(usize, Vec<owl_store::MeanKEntry>)> = std::thread::scope(|s| {
+        let results: Vec<(usize, Vec<u16>)> = std::thread::scope(|s| {
             let mut handles = Vec::with_capacity(n_threads);
             for _ in 0..n_threads {
                 let (next, todo, all, ropes, scale_f32) = (&next, &todo, &all, &ropes, &scale_f32);
                 handles.push(s.spawn(
-                    move || -> Result<Vec<(usize, Vec<owl_store::MeanKEntry>)>> {
+                    move || -> Result<Vec<(usize, Vec<u16>)>> {
                         let mut local = Vec::new();
                         loop {
                             let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -150,7 +150,7 @@ impl<D: DeviceClient> Engine<D> {
                                     }
                                 }
                             }
-                            local.push((i, collector.finish()?));
+                            local.push((i, collector.finish_flat()?));
                         }
                         Ok(local)
                     },
@@ -177,14 +177,14 @@ impl<D: DeviceClient> Engine<D> {
             }
         })?;
         // 顺序登记(身份 → 条目),与旧版同序
-        let mut by_idx: Vec<Option<Vec<owl_store::MeanKEntry>>> =
+        let mut by_idx: Vec<Option<Vec<u16>>> =
             (0..todo.len()).map(|_| None).collect();
         for (i, e) in results {
             by_idx[i] = Some(e);
         }
         for (i, entries) in by_idx.into_iter().enumerate() {
             let (hash, _, _) = todo[i];
-            self.store.index_register(
+            self.store.index_register_flat(
                 *hash,
                 entries.ok_or_else(|| {
                     owl_iface::contract::ModelError::Msg(format!("索引采集漏块:第 {i} 块无条目"))

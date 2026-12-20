@@ -56,6 +56,46 @@ async fn handle_forwards_alloc_census_report() {
 /// 同一类洞的入口清单：**契约上带默认实现的、有返回值的**方法必须被转发。
 ///
 /// 新增这类方法时在这里补一行；不补 => 这条测试覆盖不到新洞（显式提醒）。
+/// **`settle_pending_writes` 必须真转发**（2026-12-19）：缺省实现恒 `Ok(())`，
+/// 漏转发 ⇒ 引擎 face 的类型 `DeviceHandle<GpuClient>` 会把 queued free/copy/写
+/// 的 server 错误全部静默吞掉。哨兵后端把它做成 `Err("sentinel.settle")`。
+struct SettleErrFace;
+
+impl DeviceClient for SettleErrFace {
+    async fn settle_pending_writes(&mut self) -> Result<(), ModelError> {
+        Err(ModelError::Msg("sentinel.settle".into()))
+    }
+
+    async fn exec(&mut self, _cmd: Command) -> Result<Outcome, ModelError> {
+        Err(ModelError::Msg("哨兵后端: exec 不该被调用".into()))
+    }
+
+    async fn exec_batch(&mut self, _cmds: Vec<Command>) -> Result<BatchOutcome, ModelError> {
+        Err(ModelError::Msg("哨兵后端: exec_batch 不该被调用".into()))
+    }
+
+    fn queue(&mut self, _cmd: Command) -> Result<usize, ModelError> {
+        Err(ModelError::Msg("哨兵后端: queue 不该被调用".into()))
+    }
+
+    async fn flush(&mut self) -> Result<BatchOutcome, ModelError> {
+        Err(ModelError::Msg("哨兵后端: flush 不该被调用".into()))
+    }
+}
+
+#[tokio::test]
+async fn handle_forwards_settle_pending_writes() {
+    let mut h = DeviceHandle::new(SettleErrFace, None);
+    let e = h
+        .settle_pending_writes()
+        .await
+        .expect_err("DeviceHandle 漏转发 settle_pending_writes ⇒ 默认 Ok(()) 静默吞错");
+    assert!(
+        format!("{e}").contains("sentinel.settle"),
+        "实得错误应透传内层哨兵: {e}"
+    );
+}
+
 #[tokio::test]
 async fn defaulted_value_returning_methods_are_forwarded() {
     let h = DeviceHandle::new(SentinelFace, None);

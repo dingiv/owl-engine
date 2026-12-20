@@ -1295,25 +1295,27 @@ extern "C" __global__ void owl_moe_wait_flag_u32(
     done[0] = ((int)(*p) >= target) ? 1u : 0u;
 }
 
-// ── ⑪ CPU-miss 协同 publish（graph 内，一条 CTA）────────────────────────
-//
-// 输入本轮 route 平面 + x；输出：
-//   masked 设备路（CPU entry 的 weight/id 置 0 ⇒ GPU 只跑 resident hit）
-//   host 数组（expert / row / weight / x）给持久 CPU pool；
-//   最后把 host 序号 req +1。CPU 写 done >= req 后，图内 wait 解开。
-//
-// `weight` 对 CPU entry 保留真实权重（combine 核用），GPU entry 写 0；
-// `parts` 只由 CPU 写，因此 GPU entry 的旧值不会被消费。
+// ── ⑪ decode/verify CPU-miss 协同 publish（graph 内，单 CTA）──────────
+// K<E decode 唯一 CPU 协同：直接读 res_slot/res_expert 判 resident；
+// masked route CPU entry => (w=0,id=-1)，host 数组 expert/row/weight/x；
+// 同时并行累加 stat[16+x] 热度直方图（供 adaptive/profile）。req 最后 ++。
+__device__ __forceinline__ bool owl_paged_is_resident(
+    int ex, const unsigned* res_slot, const unsigned* res_expert, int k) {
+    if (ex < 0) return false;
+    const unsigned s = res_slot[ex];
+    return s < (unsigned)k && res_expert[s] == (unsigned)ex;
+}
+
 extern "C" __global__ void owl_moe_cpu_publish_f32(
     const float* __restrict__ ids,
     const float* __restrict__ weights,
-    const unsigned* __restrict__ page,
     const unsigned* __restrict__ res_slot,
     const unsigned* __restrict__ res_expert,
     const int slots,
     const unsigned* __restrict__ dep,
     const __half* __restrict__ x,
     float* __restrict__ masked,
+    unsigned* __restrict__ stat,
     unsigned* __restrict__ h_expert,
     unsigned* __restrict__ h_row,
     float* __restrict__ h_weight,
@@ -1324,55 +1326,33 @@ extern "C" __global__ void owl_moe_cpu_publish_f32(
     const int k,
     const int t,
     const int h,
-    const int gpu_experts,
-    const int experts,
-    const int max_cpu,
-    const int static_mask) {
+    const int experts) {
     (void)dep;
-    const int tid = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
-    // **零 CPU entry 的整体短路**（2026-12-19）：`used == 0`（本轮全 resident/
-    // PCIe 车道）时 h_x / req 都不必动 —— CPU 侧不会被唤起（req 不涨 ⇒
-    // dispatcher 的 req==done 早退），图内 `wait` 也立刻解开（target==done）。
-    // 之前无条件拷 h_x（t=5 时 40 KB 写 host-mapped ≈ 15 µs/层）+ 结束 fence
-    // + 递增 req，是 K=192 档 22 µs/层里的一半。
-    // 非 0 号块保持旧行为（s_used=-1）：h_x 只是 CPU 的输入，多拷无害；
-    // req 只由 0 号块 thread 0 递增，故短路判据只需 0 号块准确。
+    const int tid = (int)threadIdx.x;
     __shared__ int s_used;
-    __shared__ unsigned s_rowmask;   // bit(row) = 该 token 行有 CPU entry（t <= 32）
-    if (threadIdx.x == 0) {
-        s_used = (blockIdx.x == 0) ? 0 : -1;
-        s_rowmask = (blockIdx.x == 0) ? 0u : 0xFFFFFFFFu;
+    __shared__ unsigned s_rowmask;
+    if (tid == 0) {
+        s_used = 0;
+        s_rowmask = 0u;
     }
     __syncthreads();
-    // **串行 thread 0，写合并**（2026-12-19 负结果）：把 per-entry 段并行到 n 个线程
-    // 实测 publish 12.8 → 3.0 µs，但 `wait` 8.3 → 21.0 µs（净 **+2.8**）：
-    // 32 个线程各写 1 个 4B 到同几个 host cache line ⇒ 打散成 32 次 PCIe 事务，
-    // 串行时反而能合并成几次；而 fence 只保序不等落地，迟到的写只会在 wait 里补上。
-    // 所以这里保留串行（写合并），只拿掉 static 档的两次死读（`res_slot/res_expert`
-    // 在 `static_mask` 下用不到，kind 已由 plan 写进 `page`）。
     if (tid == 0) {
         int used = 0;
         unsigned rowmask = 0u;
         for (int i = 0; i < n; ++i) {
             const int ex = (int)ids[i];
             const bool valid = ex >= 0 && ex < experts;
-            // static_mask（有桥）：plan 已经把 kind 写进 page（0 槽 / 1 PCIe / 2 CPU）。
-            const bool cpu = valid && (static_mask ? (page[ex] >= 2u) : (ex >= gpu_experts));
-            const bool take = cpu && (static_mask || max_cpu <= 0 || used < max_cpu);
+            const bool resident = valid && owl_paged_is_resident(ex, res_slot, res_expert, slots);
+            const bool take = valid && !resident;
             if (take) ++used;
             const int row = (k > 0) ? (i / k) : 0;
-            // 未选中的 CPU entry 把 expert 写 0：CPU 侧按 >= gpu_experts
-            // 过滤，天然跳过；GPU 看到原 id，仍会 copy/GEMM。
-            h_expert[i] = (unsigned)(take ? ex : (valid && !cpu ? ex : 0));
-            // `row`/`x` 只有 CPU entry 用（combine 按 `w != 0` 过滤 ⇒ GPU entry 的
-            // 旧值永不被读）；未选中就不写，省掉每次 4B 的 PCIe 标量写。
+            h_expert[i] = take ? (unsigned)ex : 0u;
             if (take) {
                 h_row[i] = (unsigned)row;
                 if (row < 32) rowmask |= 1u << row;
             }
             h_weight[i] = take ? weights[i] : 0.0f;
             masked[i] = take ? 0.0f : weights[i];
-            // -1 = CPU entry：plan 忽略、slot_ids 映到 K、dispatch 不铺平。
             masked[n + i] = take ? -1.0f : ids[i];
         }
         h_n[0] = (unsigned)n;
@@ -1380,24 +1360,61 @@ extern "C" __global__ void owl_moe_cpu_publish_f32(
         s_rowmask = rowmask;
     }
     __syncthreads();
-    if (s_used == 0) return;   // 本轮没有 CPU entry：不唤起 host，不等
-    // 只拷有 CPU entry 的 token 行（t=5 时通常 1~2 行 ⇒ 40 KB → 8~16 KB）。
+    // heat histogram（host-mapped stat[16+x]；E <= 1024）
+    __shared__ unsigned cnt[1024];
+    for (int ex = tid; ex < experts; ex += (int)blockDim.x) cnt[ex] = 0u;
+    __syncthreads();
+    for (int i = tid; i < n; i += (int)blockDim.x) {
+        const int ex = (int)ids[i];
+        if (ex >= 0 && ex < experts) atomicAdd(&cnt[ex], 1u);
+    }
+    __syncthreads();
+    for (int ex = tid; ex < experts; ex += (int)blockDim.x) {
+        if (cnt[ex] != 0u && stat != nullptr) stat[16 + ex] = stat[16 + ex] + cnt[ex];
+    }
+    if (s_used == 0) return;
     const unsigned rowmask = s_rowmask;
-    for (int i = tid; i < t * h; i += (int)blockDim.x * (int)gridDim.x) {
+    const int total = t * h;
+    for (int i = tid; i < total; i += (int)blockDim.x) {
         const int row = i / h;
         if (row >= 32 || ((rowmask >> row) & 1u) == 0u) continue;
         h_x[i] = __half2float(x[i]);
     }
-    // 每个写者先做系统级 fence，再让 thread 0 递增 req：CPU 看到 req 时
-    // host 数组已完整。单 dispatcher/单 writer ⇒ 不需要 system atomic。
     __threadfence_system();
     __syncthreads();
-    if (threadIdx.x == 0 && blockIdx.x == 0) {
-        h_n[0] = (unsigned)n;
+    if (tid == 0) {
         __threadfence_system();
         volatile unsigned* r = h_req;
         *r = *r + 1u;
     }
+}
+
+// ── decode hit lane：masked route id -> resident 槽；miss=哨兵 k ─────────
+extern "C" __global__ void owl_moe_paged_hit_slots_f32(
+    const float* __restrict__ ids,
+    const float* __restrict__ weights,
+    const unsigned* __restrict__ res_slot,
+    const unsigned* __restrict__ res_expert,
+    float* __restrict__ out_ids,
+    float* __restrict__ out_w,
+    const int n,
+    const int k,
+    const int e) {
+    const int i = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
+    if (i >= n) return;
+    const int ex = (int)ids[i];
+    bool ok = ex >= 0 && ex < e;
+    int s = k;
+    if (ok) {
+        const unsigned rs = res_slot[ex];
+        if (rs < (unsigned)k && res_expert[rs] == (unsigned)ex) {
+            s = (int)rs;
+        } else {
+            ok = false;
+        }
+    }
+    out_ids[i] = ok ? (float)s : (float)k;
+    out_w[i] = ok ? weights[i] : 0.0f;
 }
 
 // ── ⑫ 图内等待动态 target（req/done 都来自 host-mapped 账）──────────────

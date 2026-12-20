@@ -610,9 +610,23 @@ impl Store {
         self.core.snapshot.state.locate(key)
     }
 
-    /// 快照是否还有其他 holder。
-    pub fn snap_has_other_holders(&self, key: crate::SnapKey, holder: crate::SnapHolder) -> bool {
+    /// 快照是否还有其他 holder（crate 内部；engine 用下面两个语义口）。
+    pub(crate) fn snap_has_other_holders(
+        &self,
+        key: crate::SnapKey,
+        holder: crate::SnapHolder,
+    ) -> bool {
         self.core.snapshot.state.snap_has_other_holders(key, holder)
+    }
+
+    /// 除该 turn 外，是否还有其他 holder。
+    pub fn snap_has_other_turn_holders(&self, key: crate::SnapKey, turn: u64) -> bool {
+        self.snap_has_other_holders(key, crate::SnapHolder::Turn(turn))
+    }
+
+    /// 除该会话外，是否还有其他 holder。
+    pub fn snap_has_other_session_holders(&self, key: crate::SnapKey, session: u64) -> bool {
+        self.snap_has_other_holders(key, crate::SnapHolder::Session(session))
     }
 
     /// 快照 holder 数。
@@ -1233,15 +1247,19 @@ impl Store {
         self.core.snapshot.state.promote_snap_durable(key, role)
     }
 
-    /// 快照准入（纯账规则）。
+    /// 快照准入（纯账规则；策略参数由 store 自己的 `SnapPlanCfg` 持有）。
     pub fn admit_snap(
         &self,
         session: u64,
         key: crate::SnapKey,
         durability: crate::SnapDurability,
-        policy: crate::SnapAdmitPolicy,
         protect: &[crate::SnapKey],
     ) -> crate::SnapAdmit {
+        let cfg = self.core.snap_plan;
+        let policy = crate::gdn::SnapAdmitPolicy {
+            session_cap: cfg.session_cap,
+            session_device_cap: cfg.session_device_cap,
+        };
         self.core
             .snapshot
             .state
@@ -1256,15 +1274,6 @@ impl Store {
     /// 选择层索引是否已有该块。
     pub fn index_contains(&self, block: crate::ChainHash) -> bool {
         self.core.index.as_ref().is_some_and(|i| i.contains(block))
-    }
-
-    /// 登记一条索引条目。
-    pub fn index_register(
-        &mut self,
-        block: crate::ChainHash,
-        entries: Vec<crate::MeanKEntry>,
-    ) -> crate::StoreResult<()> {
-        self.core.index_register(block, entries)
     }
 
     /// 登记扁平行索引。
@@ -1380,6 +1389,14 @@ impl Store {
     /// 快照状态账统计。
     pub fn snap_stats(&self) -> crate::gdn::StateStats {
         self.core.snapshot.state.stats()
+    }
+
+    /// 设备层 Durable 快照条数（Durable 捕获为 Transient 预留设备槽）。
+    pub fn snap_gpu_durable_count(&self) -> usize {
+        self.core
+            .snapshot
+            .state
+            .snaps_in_tier_durability(crate::Tier::Gpu, crate::SnapDurability::Durable)
     }
 
     /// 快照淘汰候选（按保护面过滤）。

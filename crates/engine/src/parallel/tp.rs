@@ -361,8 +361,8 @@ impl<D: DeviceClient + 'static> TpEngine<D> {
         // `EngineBuilder::new_with_ledger` 合流):此时 `cell1` 与 `cell0` 是同一个
         // `Arc`,“rank1 自己的单元”就**是**主账 —— 它的在借记录正是两侧装载
         // 刚记下的,不是孤儿账。判据归零由同一性接管。
-        if !std::sync::Arc::ptr_eq(&cell0, &cell1) {
-            let n = owl_store::LedgerBook::lock(&cell1)?.open_count_rank(None);
+        if !cell0.ptr_eq(&cell1) {
+            let n = cell1.open_count_rank(None)?;
             if n != 0 {
                 return loud(format!(
                     "TP rank1 事件账未合流:它自己的单元已有 {n} 条在借记录(孤儿账)—— \
@@ -715,7 +715,7 @@ impl TpEngine<GpuClient> {
         // 未按纪律构造的调用方在这里**响亮拒**。
         face1.set_dev_rank(1);
         face1
-            .adopt_ledger(owl_store::LedgerEntry::cell(&cell0))
+            .adopt_ledger(owl_store::ledger_entry(&cell0))
             .map_err(|e| {
                 ModelError::Msg(format!(
                     "TP rank1 事件账合流失败:{e}\n  ⇒ 修法:rank1 必须**装载前**用 \
@@ -794,7 +794,7 @@ impl TpEngine<GpuClient> {
         let mut face0 = face0;
         face1.set_dev_rank(1);
         face1
-            .adopt_ledger(owl_store::LedgerEntry::cell(&cell0))
+            .adopt_ledger(owl_store::ledger_entry(&cell0))
             .map_err(|e| {
                 ModelError::Msg(format!(
                     "同卡档 rank1 事件账合流失败:{e}\n  ⇒ 修法:rank1 必须**装载前**用 \

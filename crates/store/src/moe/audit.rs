@@ -43,6 +43,17 @@ pub enum MoeMoveKind {
     Unknown(u32),
 }
 
+impl MoeMoveKind {
+    pub(crate) fn from_word(word: u32) -> Self {
+        match word {
+            0 => Self::FreeSlot,
+            1 => Self::Lru,
+            2 => Self::Wave,
+            other => Self::Unknown(other),
+        }
+    }
+}
+
 /// 一次换页（内核事件环解出来的一条）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MoeMove {

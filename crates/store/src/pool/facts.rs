@@ -379,7 +379,7 @@ impl crate::Store {
     /// 在本方法，engine 只负责调用。
     pub fn report_unreturned(&self, turn: u64) -> StoreResult<()> {
         let cell = self.core.ledger_cell();
-        let loans = crate::LedgerBook::lock(&cell)?
+        let loans = crate::tier::book_lock(&cell)?
             .open_loans(|o| o == owl_iface::handle::Owner::Turn(turn));
         if loans.is_empty() {
             return Ok(());

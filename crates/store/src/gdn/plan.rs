@@ -33,6 +33,8 @@ pub struct SnapPlanCfg {
     pub tail_keep: usize,
     /// 每会话总张数护栏（0 = 不限）。
     pub session_cap: usize,
+    /// 单会话 GPU 驻留持久快照上限（0 = 不额外限制）。
+    pub session_device_cap: usize,
     /// 分叉边界钉成 `Fork`（永不被密度选点挤出）。
     pub pin_fork: bool,
 }
@@ -44,6 +46,7 @@ impl Default for SnapPlanCfg {
             device_slots: 0,
             tail_keep: 12,
             session_cap: 30,
+            session_device_cap: 0,
             pin_fork: true,
         }
     }
@@ -106,15 +109,16 @@ pub(crate) fn plan(cfg: &SnapPlanCfg, input: &SnapPlanInput<'_>) -> SnapPlan {
         return SnapPlan::default();
     }
 
-    // **分叉可拍性判据（账本规则）**：匹配点之下的分叉，本轮 prefill 不会
-    // 再经过 —— 只有**账上已有快照**的才留（真历史锚点）；其余丢弃，避免
-    // 永久空槽 + 每轮假告警。
+    // **分叉可拍性判据（账本规则）**：匹配点**及以下**的分叉，本轮 prefill
+    // 不会再经过（从 matched 起跑，第一个可拍边界在 matched 之后）—— 只有
+    // **账上已有快照**的才留（真历史锚点）；其余丢弃，避免永久空槽 + 每轮
+    // 假告警（2026-12-19 压力回放：分叉恰落在 matched 时 2 次假 `分叉锚点缺失`）。
     let matched = input.matched / page * page;
     let have: Vec<usize> = normalize(input.have, page, tail_at);
     let fork_points: Vec<usize> = if cfg.pin_fork {
         normalize(input.forks, page, tail_at)
             .into_iter()
-            .filter(|at| *at >= matched || have.binary_search(at).is_ok())
+            .filter(|at| *at > matched || have.binary_search(at).is_ok())
             .collect()
     } else {
         Vec::new()
@@ -231,7 +235,9 @@ pub(crate) fn plan(cfg: &SnapPlanCfg, input: &SnapPlanInput<'_>) -> SnapPlan {
         }
     }
 
-    // **锚点缺口**（账本对账口径）：本应可拍（>= matched）却失败了的锚点。
+    // **锚点缺口**（账本对账口径）：本应可拍（严格在 matched 之后）却失败了的锚点。
+    // matched 本身是已复用前缀的边界，prefill 从它起跑前不会产生可拍事件；
+    // 除非账上已有键（have），否则不算缺口、也不留空布局点。
     let missing_anchors = if cfg.pin_fork {
         input
             .forks
@@ -239,7 +245,7 @@ pub(crate) fn plan(cfg: &SnapPlanCfg, input: &SnapPlanInput<'_>) -> SnapPlan {
             .copied()
             .filter(|at| {
                 let at = at / page * page;
-                at >= matched && at <= tail_at && have.binary_search(&at).is_err()
+                at > matched && at <= tail_at && have.binary_search(&at).is_err()
             })
             .count()
     } else {
@@ -346,6 +352,7 @@ mod tests {
             device_slots: 0,
             tail_keep,
             session_cap: cap,
+            session_device_cap: 0,
             pin_fork: true,
         }
     }
@@ -586,6 +593,7 @@ mod tests {
     fn forks_below_matched_are_kept_only_when_already_captured() {
         let c = cfg(0, 2, 10);
         let old_fork = 40 * PAGE; // 无键 ⇒ 应丢
+        let at_matched_fork = 100 * PAGE; // 恰在匹配点：无键不可拍 ⇒ 丢/不计缺口
         let keyed_fork = 80 * PAGE; // 有键 ⇒ 保留
         let new_fork = 120 * PAGE; // 匹配点之上 ⇒ 保留（本 turn 能拍到）
         let p = plan(
@@ -595,15 +603,17 @@ mod tests {
                 tail_at: 150 * PAGE,
                 matched: 100 * PAGE,
                 candidates: &[],
-                forks: &[old_fork, keyed_fork, new_fork],
+                forks: &[old_fork, keyed_fork, at_matched_fork, new_fork],
                 have: &[keyed_fork],
                 budget_slots: 0,
             },
         );
         assert!(!p.points.contains(&old_fork), "匹配点下无键分叉必须丢弃");
+        assert!(!p.points.contains(&at_matched_fork), "恰在匹配点的无键分叉不可拍，必须丢弃");
         assert!(p.points.contains(&keyed_fork), "有键的历史锚点必须保留");
         assert!(p.points.contains(&new_fork), "本轮可拍的分叉必须保留");
-        // 缺口只算"本应能拍却没拍到"：old_fork 在匹配点之下 ⇒ 不算；
+        // 缺口只算"本应能拍却没拍到"：old_fork 在匹配点之下、at_matched_fork
+        // 恰等于起跑点（prefill 不会产生该边界事件）⇒ 都不算；
         // new_fork 在匹配点之上且无键 ⇒ 算 1。
         assert_eq!(p.missing_anchors, 1, "{:?}", p.points);
     }
@@ -906,6 +916,7 @@ mod layout_scenarios {
             device_slots: 8,
             tail_keep,
             session_cap: cap,
+            session_device_cap: 0,
             pin_fork: true,
         }
     }

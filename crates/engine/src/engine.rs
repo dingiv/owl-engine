@@ -1231,11 +1231,8 @@ impl<D: DeviceClient + 'static> EngineBuilder<D> {
     /// 必须在**任何设备动作之前**拥有账本;窗口侧 store 的 `StoreCore::open` 拿的是
     /// 同一本(`into_running` 传入)。
     pub fn on(cfg: EngineConfig, face: D) -> Result<Self> {
-        let ledger = owl_store::TierBudget::from_pool_sizes(
-            cfg.knobs.ram_pool_size,
-            cfg.knobs.disk_pool_size,
-        )
-        .into_shared_ledger();
+        let ledger =
+            owl_store::shared_ledger_for_pools(cfg.knobs.ram_pool_size, cfg.knobs.disk_pool_size);
         Self::on_with_ledger(cfg, face, ledger)
     }
 
@@ -1253,7 +1250,7 @@ impl<D: DeviceClient + 'static> EngineBuilder<D> {
             total_bytes: vram.total,
             live_at_new: vram.live,
         };
-        let ledger_cell = owl_store::LedgerEntry::cell(&ledger);
+        let ledger_cell = owl_store::ledger_entry(&ledger);
         // 输出口注入(2026-10-21):`[device-handle]` 的告警/自愈面走统一日志门
         // (level + tag 白黑名单);iface 不依赖 owl-shared ⇒ 在这里显式给。
         let face =
@@ -1276,7 +1273,7 @@ impl<D: DeviceClient + 'static> EngineBuilder<D> {
     ) -> Result<Self> {
         let ledger_cell = face
             .ledger_cell()
-            .unwrap_or_else(|| owl_store::LedgerEntry::cell(&ledger));
+            .unwrap_or_else(|| owl_store::ledger_entry(&ledger));
         Ok(Self {
             face,
             ledger,
@@ -1493,7 +1490,7 @@ pub(crate) async fn into_running<D: DeviceClient>(
     // 摊到每卡;与 `weights_bytes` 的 per-card 口径一致)。
     let rank_count = if peer.is_some() { 2usize } else { 1usize };
     let draft_weights_total =
-        owl_store::LedgerBook::lock(&ledger)?.open_bytes_by_prefixes(crate::DRAFT_WEIGHT_PREFIXES);
+        ledger.open_bytes_by_prefixes(crate::DRAFT_WEIGHT_PREFIXES)?;
     let draft_weights_per_card = draft_weights_total / rank_count;
     let memory_plan = build_memory_plan(
         &boot,
@@ -1651,7 +1648,13 @@ pub(crate) async fn into_running<D: DeviceClient>(
         // 但"多少在显存 / 多少在 host / 下一步换谁"属于账房 —— 和 KV 池、快照池
         // 抢同一张卡，分开记就答不出"换进来还装得下吗"。策略在 `owl_store::moe`。
         if let Some(m) = moe.as_ref() {
-            let c = b.moe_init(m.geom, &m.placement)?;
+            let c = b.moe_init(
+                m.layers,
+                m.experts,
+                m.slots,
+                m.expert_bytes,
+                &m.placement,
+            )?;
             // **开审计账**（`[probes] moe_audit`；只在编了 `moe-audit` 时存在）。
             // 不调用 ⇒ `moe_audit_report()` 恒 None ⇒ turn 末一行都不打（实测踩过）。
             #[cfg(feature = "moe-audit")]
@@ -1661,10 +1664,10 @@ pub(crate) async fn into_running<D: DeviceClient>(
             owl_shared::log_info!(
                 "boot",
                 "[moe-ledger] 层 {} × E{} / K{} · 单专家 {:.2}MiB ‖ 显存 {} 个 = {:.1}MiB · host {} 个 = {:.1}MiB · 槽 {}/{}",
-                m.geom.layers,
-                m.geom.experts,
-                m.geom.slots,
-                m.geom.expert_bytes as f64 / 1048576.0,
+                m.layers,
+                m.experts,
+                m.slots,
+                m.expert_bytes as f64 / 1048576.0,
                 c.device_experts,
                 c.device_bytes as f64 / 1048576.0,
                 c.host_experts,
@@ -1693,6 +1696,28 @@ pub(crate) async fn into_running<D: DeviceClient>(
         // 驱逐策略 + 整枝塌缩：配置交给 store，由 store 内部装配策略对象。
         b.configure_eviction(cfg.knobs.evict_policy, cfg.knobs.bulk_drop_when_tier_full);
         owl_shared::log_info!("store", "驱逐策略 = {}", b.eviction_policy_name());
+        // **快照密度/锚点**：配置注入必须无条件执行（与磁盘层是否开启无关）。
+        // 旧代码把这段放在 `disk_pool_size > 0` 分支里 ⇒ 无盘档永远用
+        // `SnapPlanCfg::default()`（tail_keep=12 / device_slots=0），profile 的
+        // `snap_tail_keep=2` 全被静默忽略：尾部常驻 12 个密集锚点，每个新图轮
+        // 反复拍/沉 8+ 张 Durable 快照，TTFT 2~3s（红线 1.5s）。
+        b.set_snap_plan_cfg(owl_store::SnapPlanCfg {
+            density_pages: cfg.knobs.snap_density_pages,
+            device_slots: cfg.knobs.snap_device_slots,
+            tail_keep: cfg.knobs.snap_tail_keep,
+            session_cap: cfg.knobs.snap_session_cap,
+            session_device_cap: cfg.knobs.snap_session_device_cap,
+            pin_fork: cfg.knobs.snap_pin_fork,
+        });
+        owl_shared::log_info!(
+            "store",
+            "快照规划: density_pages={} device_slots={} tail_keep={} session_cap={} pin_fork={}",
+            cfg.knobs.snap_density_pages,
+            cfg.knobs.snap_device_slots,
+            cfg.knobs.snap_tail_keep,
+            cfg.knobs.snap_session_cap,
+            cfg.knobs.snap_pin_fork
+        );
         if cfg.knobs.index_probe {
             // B 轴索引几何:层 = 全注意力层数,头 = KV 头数,dim = head_dim
             b.attach_index(
@@ -1820,14 +1845,6 @@ pub(crate) async fn into_running<D: DeviceClient>(
             } else {
                 cfg.knobs.disk_pool_dir.clone()
             };
-            // **快照密度/锚点**在接盘前注入（布局规划器读它）。
-            b.set_snap_plan_cfg(owl_store::SnapPlanCfg {
-                density_pages: cfg.knobs.snap_density_pages,
-                device_slots: cfg.knobs.snap_device_slots,
-                tail_keep: cfg.knobs.snap_tail_keep,
-                session_cap: cfg.knobs.snap_session_cap,
-                pin_fork: cfg.knobs.snap_pin_fork,
-            });
             let attach = &mut b.attach_disk(disk_root.clone())?;
             // **S6.1:按盘上链索引重建树**(跨重启复用的真身)。
             //
@@ -2226,6 +2243,7 @@ pub(crate) async fn into_running<D: DeviceClient>(
         pending_out: None,
         pending_unlinks: crate::mem::PendingUnlinks::new(),
         bt_owner: None,
+        prefill_live_sync_turn: None,
         device: match link {
             Some(l) => crate::engine::DeviceSet::new_pipeline(
                 dev,
@@ -2306,6 +2324,9 @@ pub(crate) struct RankDev<D: DeviceClient> {
     pub(crate) phase: owl_models::env::EvalPhase,
     /// 状态块池(KV/GDN/快照;按 dims 分配)
     pub(crate) pool: StatePool,
+    /// **prefill 小表持久 arena**（按最大维度分配一次，跨 chunk/turn 复用，
+    /// 消除每 chunk `alloc_layout` 的服务端分配等待）。
+    pub(crate) prefill_arena: Option<crate::sched::ChunkArenaCache>,
     /// **解释器跨 eval 块池**（2026-12-16 持久化）。
     ///
     /// 旧口径 = 每次 eval 新建（`EvalCtx::Owned`）⇒ 每个 prefill chunk 七十多
@@ -2374,7 +2395,8 @@ pub(crate) struct PendingDflash {
     pub n_tp: usize,
     pub d_model: usize,
     pub dtype: owl_models::Dtype,
-    pub base: usize,
+    /// 本 chunk 的文本 run（含紧凑文本坐标；图片/待删 pad 行不在其中）。
+    pub runs: Vec<crate::spec::DraftTextRun>,
     /// 本会话的 DFlash2 草稿 ring 号（= 活跃 turn 的 GDN 行号；并发隔离）。
     pub ring: usize,
 }
@@ -4002,6 +4024,7 @@ pub(crate) async fn boot_rank<D: DeviceClient + 'static>(
         interp_pool: (boot_env.interp.block_pool_bytes > 0).then(|| {
             owl_models::interpreters::planner::BlockPool::new(boot_env.interp.block_pool_bytes)
         }),
+        prefill_arena: None,
         pending_chunk_arenas: Vec::new(),
         graphs,
     })

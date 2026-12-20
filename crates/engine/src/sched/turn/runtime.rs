@@ -342,6 +342,19 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                     .session_chain_blocks(sid)
                     .map(|blocks| blocks * page)
                     .unwrap_or(0);
+                // **EOS/stop 后 fed 会领先 total（out 不含 EOS；spec 轮还会把接受段之后
+                // 的 token 写进 fed）**（2026-12-19 定谳）：链游标若已跨过实际输出尾部，
+                // 把该边界塞进布局会被 commit_turn_ledger 判「布局点 > 前缀上限」。
+                // 先按实际账 total=prompt+out 挡住；有效轮内边界快照在 execute_spec_round
+                // 里同样按有效发射前缀裁剪（见 `spec.bnd.skip_stop`）。
+                let total = act.prompt_ids.len().saturating_add(act.out.len());
+                if at > total {
+                    owl_shared::log_debug!(
+                        "snap",
+                        "turn 末快照跳过:session={sid:#x} 链边界 {at} > total {total}（fed={}）",
+                        act.fed
+                    );
+                } else {
                 // 同 abort：链游标落后于 fed 时没有同边界的 GDN 态可拍。
                 // 旧代码仍会把 at 塞进布局并 reconcile，既无快照又可能淘汰
                 // 已有合法 Tail；这里只保护**确实存在**的最近生成段边界。
@@ -410,6 +423,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                         "turn 末 Tail 补拍跳过:session={sid:#x} 链边界 {at} ≠ fed {}",
                         act.fed
                     );
+                }
                 }
             }
         }
@@ -662,31 +676,28 @@ impl<D: owl_iface::contract::DeviceClient> crate::engine::Engine<D> {
         for (layer, l) in rt.layers.iter().enumerate() {
             let stat = &l.state.stat;
             // 事件环里 kind 的字面值 → 审计账的种类；未知值保留原字（账里计异常）。
-            let evict_ring: Vec<owl_store::MoeMove> = stat
+            let evict_ring: Vec<(u32, u32, u32, u32, u32)> = stat
                 .evict_records()
                 .into_iter()
-                .map(|r| owl_store::MoeMove {
-                    step: r.step,
-                    in_expert: r.in_expert,
-                    out_expert: r.out_expert,
-                    out_lastuse: r.out_lastuse,
-                    kind: match r.kind {
-                        MoeEvictKind::FreeSlot => owl_store::MoeMoveKind::FreeSlot,
-                        MoeEvictKind::Lru => owl_store::MoeMoveKind::Lru,
-                        MoeEvictKind::Wave => owl_store::MoeMoveKind::Wave,
-                        MoeEvictKind::Unknown(w) => owl_store::MoeMoveKind::Unknown(w),
-                    },
+                .map(|r| {
+                    let kind = match r.kind {
+                        MoeEvictKind::FreeSlot => 0,
+                        MoeEvictKind::Lru => 1,
+                        MoeEvictKind::Wave => 2,
+                        MoeEvictKind::Unknown(w) => w,
+                    };
+                    (r.step, r.in_expert, r.out_expert, r.out_lastuse, kind)
                 })
                 .collect();
-            self.store.moe_audit_record(owl_store::MoeAuditSample {
+            self.store.moe_audit_record(
                 turn,
-                step: 0,
+                0,
                 layer,
-                miss: stat.miss_words().first().copied().unwrap_or(0),
-                hot: stat.hotspots().to_vec(),
-                evict_total: stat.evict_total(),
-                evict_ring,
-            });
+                stat.miss_words().first().copied().unwrap_or(0),
+                stat.hotspots(),
+                stat.evict_total(),
+                &evict_ring,
+            );
         }
         if let Some(rep) = self.store.moe_audit_report() {
             owl_shared::log_info!("moe-audit", "turn {turn}: {rep}");

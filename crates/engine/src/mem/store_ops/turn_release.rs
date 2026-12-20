@@ -94,11 +94,8 @@ impl<D: DeviceClient> Engine<D> {
             None => 0..2u8,
         };
         for rank in ranks {
-            let (ids, bytes) = {
-                let cell = self.store.ledger_cell();
-                let mut b = owl_store::LedgerBook::lock(&cell)?;
-                b.drain_owner_except(owner, Some(rank), &keep)
-            };
+            let cell = self.store.ledger_cell();
+            let (ids, bytes) = cell.drain_owner_except(owner, Some(rank), &keep)?;
             if ids.is_empty() {
                 continue;
             }

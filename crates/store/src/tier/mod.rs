@@ -126,10 +126,12 @@ impl TierBudget {
         tier_budget_of(ram_pool_size, disk_pool_size)
     }
 
-    /// **建共享账本**（对象入口）。
+    /// 测试面便捷构造（生产统一走 `shared_ledger_for_pools`）。
+    #[cfg(test)]
     pub fn into_shared_ledger(self) -> SharedLedger {
         shared_ledger(self)
     }
+
 }
 
 /// **中层预算的唯一算式**(2026-10-19):boot 造账(`Engine::on`)与准入预算入参
@@ -197,6 +199,7 @@ pub struct TierLedger {
     owners: BTreeMap<(Owner, Tier, AssetKind), Cell>,
 }
 
+#[allow(dead_code)] // 内部账本方法：外露面收窄后部分仅测试/诊断使用
 impl TierLedger {
     /// 构造(唯一入口:预算随账走 —— 不设全局态)。
     pub fn new(budget: TierBudget) -> Self {
@@ -841,6 +844,7 @@ pub struct LedgerBook {
     partial_moves: u64,
 }
 
+#[allow(dead_code)] // 内部账本方法：外露面收窄后部分仅测试/诊断使用
 impl LedgerBook {
     /// 构造(唯一入口:预算随账走)。
     pub fn new(budget: TierBudget) -> Self {
@@ -1185,27 +1189,62 @@ impl LedgerBook {
 /// 为什么 `Arc<Mutex>` 而不是 `Rc<RefCell>`(2026-10-19 用户裁决):`DeviceClient`
 /// 的 `Send` 是硬约束,且 `/debug/blocks` 的 `face_clone()` 会把句柄真的送进
 /// HTTP 线程 ⇒ `Rc` 在那条路径上是真的 UB。单线程热路径无争用锁 ≈ ns 级。
-pub type SharedLedger = std::sync::Arc<std::sync::Mutex<LedgerBook>>;
+#[derive(Clone)]
+pub struct SharedLedger(std::sync::Arc<std::sync::Mutex<LedgerBook>>);
+
+impl SharedLedger {
+    #[cfg(test)]
+    pub fn is_poisoned(&self) -> bool {
+        self.0.is_poisoned()
+    }
+
+    /// 两本句柄是否指向同一本账（TP 合流幂等检查）。
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// 按块名前缀统计在借字节（只读快照；供 boot 实测权重分项）。
+    pub fn open_bytes_by_prefixes(&self, prefixes: &[&str]) -> crate::StoreResult<usize> {
+        Ok(book_lock(self)?.open_bytes_by_prefixes(prefixes))
+    }
+
+    /// 指定 rank（None=全部）的在借条目数（TP 合流自证）。
+    pub fn open_count_rank(&self, rank: Option<u8>) -> crate::StoreResult<usize> {
+        Ok(book_lock(self)?.open_count_rank(rank))
+    }
+
+    /// 按 owner 清点并摘除在借登记，返回 `(ids, bytes)`（engine 执行真 free）。
+    pub fn drain_owner_except(
+        &self,
+        owner: Owner,
+        rank: Option<u8>,
+        keep: &[u64],
+    ) -> crate::StoreResult<(Vec<u64>, usize)> {
+        let mut b = book_lock(self)?;
+        Ok(b.drain_owner_except(owner, rank, keep))
+    }
+}
 
 /// **建账**(boot 唯一入口;预算只能给一次 —— 池上限随账走)。
 pub fn shared_ledger(budget: TierBudget) -> SharedLedger {
-    std::sync::Arc::new(std::sync::Mutex::new(LedgerBook::new(budget)))
+    SharedLedger(std::sync::Arc::new(std::sync::Mutex::new(LedgerBook::new(budget))))
+}
+
+/// **按 host/disk 池配置建共享账本**（engine 唯一入口；不暴露 `TierBudget`）。
+pub fn shared_ledger_for_pools(ram_pool_size: usize, disk_pool_size: usize) -> SharedLedger {
+    shared_ledger(tier_budget_of(ram_pool_size, disk_pool_size))
 }
 
 /// **加锁取账**:锁中毒 = 有 panic 发生在持账期间(设计上不应发生)。
 ///
 /// 这是**账本数据**本身：中毒后不再 `into_inner()` 续用（那等于把可能半写的
 /// 账当权威）。一律 `Invariant` 上抛，由调用方决定拒服务/收摊。
-pub fn book_lock(cell: &SharedLedger) -> crate::StoreResult<std::sync::MutexGuard<'_, LedgerBook>> {
-    cell.lock()
+pub(crate) fn book_lock(
+    cell: &SharedLedger,
+) -> crate::StoreResult<std::sync::MutexGuard<'_, LedgerBook>> {
+    cell.0
+        .lock()
         .map_err(|_| crate::StoreError::Invariant("账本锁中毒(持账期间发生 panic)".into()))
-}
-
-impl LedgerBook {
-    /// **加锁取账**（对象入口；锁中毒 = `Invariant`）。
-    pub fn lock(cell: &SharedLedger) -> crate::StoreResult<std::sync::MutexGuard<'_, LedgerBook>> {
-        book_lock(cell)
-    }
 }
 
 /// **事件入口**(`DeviceHandle` 的账本面):薄转发到 [`LedgerBook`]。
@@ -1215,13 +1254,6 @@ impl LedgerBook {
 /// 两层都只在同步段里短暂持有,绝不跨 await;内层锁持有时不回调任何外部代码。
 pub struct LedgerEntry {
     book: SharedLedger,
-}
-
-impl LedgerEntry {
-    /// **构造账本事件入口**（对象入口）。
-    pub fn cell(cell: &SharedLedger) -> owl_iface::handle::LedgerCell {
-        ledger_entry(cell)
-    }
 }
 
 impl owl_iface::handle::AllocLedger for LedgerEntry {
@@ -1262,7 +1294,7 @@ impl owl_iface::handle::AllocLedger for LedgerEntry {
     /// `ledger_entry()` 每次新建的是"cell 包装",所以比 cell 指针没用 ——
     /// 必须往里看一层,这是 TP 幂等接管的唯一判据)。
     fn book_token(&self) -> usize {
-        std::sync::Arc::as_ptr(&self.book) as usize
+        std::sync::Arc::as_ptr(&self.book.0) as usize
     }
 }
 

@@ -87,8 +87,12 @@ impl ComponentId {
 }
 
 /// 数字来源(报告面必须能区分"实测"与"保守上界")。
+///
+/// 枚举保留完整分类给报告/未来保守项；当前生产构造点全为 `Measured`，
+/// 其它变体只在构造校验测试里出现。
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PlanSource {
+pub(crate) enum PlanSource {
     /// 分配后实测(或由实测账直接读出)。
     Measured,
     /// 由已实测的几何/配置推导。
@@ -101,7 +105,7 @@ pub enum PlanSource {
 
 impl PlanSource {
     /// 日志/报告标签。
-    pub fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Measured => "measured",
             Self::Derived => "derived",
@@ -118,8 +122,8 @@ pub struct MemComponent {
     pub id: ComponentId,
     /// 字节数。
     pub bytes: usize,
-    /// 数字来源。
-    pub source: PlanSource,
+    /// 数字来源（内部；公开报告走 [`Self::source_label`] / [`Self::is_measured`]）。
+    pub(crate) source: PlanSource,
     /// 所在层(当前固定项全在设备层;留字段给未来的权重分层)。
     pub tier: Tier,
     /// 归属主体(报告/对账口径)。
@@ -127,8 +131,18 @@ pub struct MemComponent {
 }
 
 impl MemComponent {
-    /// 构造一项(字段全显式;没有默认来源)。
-    pub fn new(
+    /// 数字来源标签（稳定字符串）。
+    pub fn source_label(&self) -> &'static str {
+        self.source.label()
+    }
+
+    /// 数字是否来自分配后实测。
+    pub fn is_measured(&self) -> bool {
+        matches!(self.source, PlanSource::Measured)
+    }
+
+    /// 构造一项(字段全显式;没有默认来源；crate 内装配用)。
+    pub(crate) fn new(
         id: ComponentId,
         bytes: usize,
         source: PlanSource,

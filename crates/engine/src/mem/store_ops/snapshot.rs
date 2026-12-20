@@ -158,13 +158,9 @@ impl<D: DeviceClient> Engine<D> {
     }
 
     /// A5：若本次释放是最后一个 holder 且 key 在设备层，先校验池槽存在。
-    fn preflight_last_snap_slot(
-        &self,
-        key: owl_store::SnapKey,
-        holder: owl_store::SnapHolder,
-    ) -> Result<()> {
+    fn preflight_last_snap_slot(&self, key: owl_store::SnapKey, has_other: bool) -> Result<()> {
         if self.store.snap_locate(key) == Some(owl_store::Tier::Gpu)
-            && !self.store.snap_has_other_holders(key, holder)
+            && !has_other
             && self.device.dev.pool.snap_slot_of(key).is_none()
         {
             return Err(ModelError::Msg(format!(
@@ -180,7 +176,8 @@ impl<D: DeviceClient> Engine<D> {
         turn: u64,
         key: owl_store::SnapKey,
     ) -> Result<()> {
-        self.preflight_last_snap_slot(key, owl_store::SnapHolder::Turn(turn))?;
+        let has_other = self.store.snap_has_other_turn_holders(key, turn);
+        self.preflight_last_snap_slot(key, has_other)?;
         let release = match self.store.release_snap_for_turn(turn, key) {
             Ok(r) => r,
             Err(owl_store::StoreError::Unknown(_)) => {
@@ -383,7 +380,8 @@ impl<D: DeviceClient> Engine<D> {
         session_id: u64,
         key: owl_store::SnapKey,
     ) -> Result<()> {
-        self.preflight_last_snap_slot(key, owl_store::SnapHolder::Session(session_id))?;
+        let has_other = self.store.snap_has_other_session_holders(key, session_id);
+        self.preflight_last_snap_slot(key, has_other)?;
         let release = match self.store.release_snap_for_session(session_id, key) {
             Ok(r) => r,
             Err(owl_store::StoreError::Unknown(_)) => {
@@ -698,20 +696,22 @@ impl<D: DeviceClient> Engine<D> {
         Ok(dropped)
     }
 
-    /// **准入替换/选槽腾位**：`allow_offload` 为真（restore）时优先保内容，
-    /// 把 Durable 快照下沉宿主/盘；为假（capture 请求路径）时**零 I/O**，
-    /// 只释放 holder/出账并清设备槽，绝不触发 159MiB D2H。
+    /// **准入替换时优先保内容**（2026-11-27 ABA 修复）。
     ///
-    /// `admit_snap` 的 `Replace` 只描述“设备槽要腾一个”；restore 路径内容
-    /// 有回灌价值（ABA 修复），capture 路径按 TTFT 红线只丢可重算旧快照。
+    /// `admit_snap` 的 `Replace` 只描述“设备槽要腾一个”，不代表内容该丢。
+    /// Durable 快照必须先去宿主/磁盘；只有 offload 失败才回退到真丢。
+    /// 旧实现直接 `drop_snap_asset_for_admit`，B 进场时会把 A 的 tail 快照
+    /// 逐掉 ⇒ A 的 KV 单独留在设备/宿主也无法复用，ABA 回到 A 必然 miss。
+    /// 必须保留 capture 路径的 Durable 下沉：否则 4 槽档布局锚点会被后续
+    /// capture 逐空（30 点只剩 2），leave-gap 尾部切点早于最后快照时
+    /// 直接退回 0 页全量重算。Transient 仍直接丢弃（零 I/O）。
     pub(crate) async fn displace_snap_for_admit(
         &mut self,
         session_id: u64,
         key: owl_store::SnapKey,
-        allow_offload: bool,
     ) -> Result<()> {
         let durable = self.store.snap_durability(key) == Some(owl_store::SnapDurability::Durable);
-        if durable && allow_offload {
+        if durable {
             if let Some(slot) = self.device.dev.pool.snap_slot_of(key) {
                 // **账说 Host/Disk、池里却还绑着设备槽 = 镜像残留**。
                 // 内容已经在更冷层，直接释放设备槽即可；再调 `snap_offload`

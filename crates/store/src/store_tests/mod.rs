@@ -3,6 +3,7 @@
 #![allow(clippy::unwrap_used)]
 
 mod cascade_100k;
+mod identity_tags;
 mod snap_state;
 mod store_e2e;
 mod store_scenarios;

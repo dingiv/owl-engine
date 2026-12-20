@@ -622,6 +622,8 @@ mod tests {
             topk: 32,
             topp: 1.0,
             rep_penalty: 1.0,
+            frequency_penalty: 0.0,
+            presence_penalty: 0.0,
         }
     }
 
@@ -741,6 +743,8 @@ mod tests {
             topk: 20,
             topp: 1.0,
             rep_penalty: 1.0,
+            frequency_penalty: 0.0,
+            presence_penalty: 0.0,
         };
         let mk = |alpha: f32, floor: f32| {
             DraftQ::from_scores(QInput {
@@ -798,6 +802,8 @@ mod tests {
             topk: 20,
             topp: 0.95,
             rep_penalty: 1.0,
+            frequency_penalty: 0.0,
+            presence_penalty: 0.0,
         };
         let q = DraftQ::from_scores(QInput {
             scores: &sc,
@@ -856,6 +862,8 @@ mod tests {
             topk: 16,
             topp: 1.0, // ← 关键：不截断 ⇒ 保留集含零质量尾项
             rep_penalty: 1.0,
+            frequency_penalty: 0.0,
+            presence_penalty: 0.0,
         };
         for seed in 0..2000u64 {
             let q = DraftQ::from_scores(qi(&sc, &cand, depth, &cfg, seed, seed as usize * 7))
@@ -938,6 +946,8 @@ mod tests {
             topk: 16,
             topp: 1.0,
             rep_penalty: 1.0,
+            frequency_penalty: 0.0,
+            presence_penalty: 0.0,
         };
         let mut cnt = [0usize; 4];
         let n = 20_000usize;
@@ -984,6 +994,8 @@ mod tests {
             topk: 4,
             topp: 1.0,
             rep_penalty: 1.0,
+            frequency_penalty: 0.0,
+            presence_penalty: 0.0,
         };
         let q = DraftQ::from_scores(qi(&scores(depth), &cand, depth, &cfg, 5, 0)).unwrap();
         for e in 0..depth {
@@ -1022,6 +1034,8 @@ mod tests {
             topk: 20,
             topp: 0.95,
             rep_penalty: 1.0,
+            frequency_penalty: 0.0,
+            presence_penalty: 0.0,
         };
         let q = DraftQ::from_scores(qi(&sc, &cand, depth, &cfg, 9, 0)).unwrap();
         // 第 0 步 argmax(row0)
@@ -1054,6 +1068,8 @@ mod tests {
             topk: 6,
             topp: 0.9,
             rep_penalty: 1.0,
+            frequency_penalty: 0.0,
+            presence_penalty: 0.0,
         };
         let q = DraftQ::from_scores(qi(&sc, &cand, depth, &cfg, 3, 0)).unwrap();
         let row_cands: Vec<(f32, u32)> = sc[..CAND]
@@ -1193,6 +1209,8 @@ mod sparse_equivalence {
             topk: 20,
             topp: 0.95,
             rep_penalty: 1.0,
+            frequency_penalty: 0.0,
+            presence_penalty: 0.0,
         }
     }
 

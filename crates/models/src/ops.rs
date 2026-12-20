@@ -272,6 +272,8 @@ pub enum SemanticKernel {
     MoeCombineF16,
     /// 单波 paged 的 CPU-miss 掩码 combine（跳过 route_w==0，不读未初始化 pos）
     MoePagedCombineMaskedF16,
+    /// decode masked route id → resident 槽（miss=哨兵 k）
+    MoePagedHitSlotsF32,
     /// **Paged Experts：设备端落户**（单波 LRU / 多波 rank 分波）
     MoePagedPlanF32,
     MoeWaitFlagU32,
@@ -809,6 +811,7 @@ impl SemanticKernel {
             SemanticKernel::MoeCombineF32 => "elems.moe_combine_f32",
             SemanticKernel::MoeCombineF16 => "elems.moe_combine_f16",
             SemanticKernel::MoePagedCombineMaskedF16 => "elems.moe_combine_masked_f16",
+            SemanticKernel::MoePagedHitSlotsF32 => "elems.moe_paged_hit_slots_f32",
             SemanticKernel::MoePagedPlanF32 => "elems.moe_paged_plan_f32",
             SemanticKernel::MoeWaitFlagU32 => "elems.moe_wait_flag_u32",
             SemanticKernel::MoeCpuPublish => "elems.moe_cpu_publish_f32",

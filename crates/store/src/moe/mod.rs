@@ -15,13 +15,12 @@
 //! 账只有"全在显存"一行）。
 
 pub(crate) mod audit;
-pub use audit::{MoeAuditSample, MoeMove, MoeMoveKind};
 
 use crate::{StoreError, StoreResult};
 
 /// 几何（一层一套槽；E = 该层专家总数，K = 显存槽数）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MoeGeom {
+pub(crate) struct MoeGeom {
     /// decoder 层数（只数**有 MoE 的**层，与 engine 建 bank 的层区间一致）。
     pub layers: usize,
     /// 每层 routed experts 数（E）。
@@ -81,7 +80,7 @@ pub struct MoeResidency {
 
 impl MoeResidency {
     /// 装配：初始**全部在 host**（engine 随后 `admit` 报告实际放置）。
-    pub fn new(geom: MoeGeom) -> StoreResult<Self> {
+    pub(crate) fn new(geom: MoeGeom) -> StoreResult<Self> {
         geom.validate()?;
         Ok(Self {
             geom,
@@ -90,7 +89,7 @@ impl MoeResidency {
         })
     }
 
-    pub fn geom(&self) -> MoeGeom {
+    pub(crate) fn geom(&self) -> MoeGeom {
         self.geom
     }
 

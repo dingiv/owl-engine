@@ -1631,6 +1631,38 @@ async fn mock_engine_with(
     engine.run(loaded).await.expect("装配")
 }
 
+/// **快照规划配置必须无条件注入**（与磁盘层开否无关）：无盘档丢配置会回落到
+/// `SnapPlanCfg::default()`（tail_keep=12 / device_slots=0），尾部 12 个密集
+/// 锚点让每个新图轮多拍/多沉快照，图片无感删除 TTFT 超 1.5s 红线。
+#[cfg(test)]
+#[tokio::test]
+async fn snap_plan_cfg_is_installed_without_disk_tier() {
+    let mut knobs = EngineKnobs {
+        sampler_enabled: false,
+        max_batch: 1,
+        gdn_slots: 2,
+        raw_completion: true,
+        prefix_cache: true,
+        snap_device_slots: 2,
+        snap_tail_keep: 2,
+        snap_session_cap: 30,
+        snap_density_pages: 128,
+        snap_pin_fork: true,
+        disk_pool_size: 0,
+        disk_pool_dir: String::new(),
+        ..Default::default()
+    };
+    knobs.pool_tokens = Some(256);
+    knobs.ram_pool_size = 512;
+    let running = mock_engine_with(knobs).await;
+    let cfg = running.store.snap_plan_cfg();
+    assert_eq!(cfg.device_slots, 2, "device_slots 丢了: {cfg:?}");
+    assert_eq!(cfg.tail_keep, 2, "tail_keep 丢了(退了默认12): {cfg:?}");
+    assert_eq!(cfg.session_cap, 30, "session_cap 丢了: {cfg:?}");
+    assert_eq!(cfg.density_pages, 128, "density_pages 丢了: {cfg:?}");
+    assert!(cfg.pin_fork, "pin_fork 丢了: {cfg:?}");
+}
+
 /// **P2-2 图 slab 实测回填门**：GraphFleet 捕获后，MemoryPlan 的 GraphSlab
 /// 必须标为 `Measured`。warmup 已并入 `vram_activation_reserve`，不再是 fixed 项。
 #[cfg(test)]
@@ -1641,16 +1673,11 @@ async fn memory_plan_uses_measured_graph_slab_after_capture() {
     let slab = plan
         .component(owl_store::ComponentId::GraphSlab)
         .expect("GraphSlab 项");
-    assert_eq!(
-        slab.source,
-        owl_store::PlanSource::Measured,
-        "捕获后 GraphSlab 应回填实测"
-    );
+    assert!(slab.is_measured(), "捕获后 GraphSlab 应回填实测");
     assert!(
         plan.fixed
             .iter()
-            .all(|c| c.id != owl_store::ComponentId::GraphSlab
-                || c.source == owl_store::PlanSource::Measured),
+            .all(|c| c.id != owl_store::ComponentId::GraphSlab || c.is_measured()),
         "图 slab 项必须实测"
     );
 }
@@ -1685,7 +1712,7 @@ async fn restore_slot_under_pressure_evicts_instead_of_rejecting() {
     );
 
     let slot = running
-        .try_snap_ensure_slot(k_restore, true)
+        .try_snap_ensure_slot(k_restore, true, None)
         .await
         .expect("槽位挤兑不是错误")
         .expect("恢复路径必须腾出槽");
@@ -1697,11 +1724,14 @@ async fn restore_slot_under_pressure_evicts_instead_of_rejecting() {
     );
 }
 
-/// **capture 槽位挤兑零 I/O**（2026-12-21 TTFT 红线）：capture 路径不得
-/// 下沉/写盘 Durable 旧快照，只丢可重算旧快照并腾槽（restore 才允许搬）。
+/// **capture 槽位挤兑不得直接丢 Durable**（2026-12-19 现场回归）：4 槽档
+/// 下若 capture 逐挤兑时强丢 Durable，30 个布局锚点会被后续 capture 逐空，
+/// leave-gap 目标切点早于尾部快照时就退回 0 页全量重算（实测 60s）。
+/// Durable 必须下沉宿主保内容（`HostBlock::zeroed` 已 prefault）；Transient
+/// 仍逐出即丢（零 I/O）。
 #[cfg(test)] // 单元档专属(dev-dep tokio/macros);e2e 档不编该用例
 #[tokio::test]
-async fn capture_slot_pressure_drops_durable_without_offload() {
+async fn capture_slot_pressure_offloads_durable_instead_of_dropping() {
     let mut running = mock_snap_engine(1).await;
     let bytes = running.store.snap_bytes();
     assert!(bytes > 0, "状态快照域布局应在 boot 注册");
@@ -1716,22 +1746,102 @@ async fn capture_slot_pressure_drops_durable_without_offload() {
 
     let k_new = owl_store::SnapKey::at_boundary(owl_store::ChainHash::new(0xE22));
     let slot = running
-        .try_snap_ensure_slot(k_new, true)
+        .try_snap_ensure_slot(k_new, true, Some(owl_store::SnapDurability::Durable))
         .await
         .expect("槽位挤兑不是错误")
-        .expect("丢旧快照后应腾出槽");
+        .expect("Durable 下沉后应腾出槽");
     assert_eq!(slot, 0);
     assert_eq!(
         running.store.snap_locate(k_old),
-        None,
-        "capture 零 I/O：旧快照应直接出账"
+        Some(owl_store::Tier::Host),
+        "Durable 旧快照必须下沉宿主而不是被强丢"
     );
-    assert!(!running.store.snap_host_contains(k_old), "capture 不得下沉宿主");
+    assert!(running.store.snap_host_contains(k_old), "宿主必须真有内容");
+}
+
+/// **Transient 捕获绝不 offload/drop Durable**：单槽被 Durable 占满时，
+/// Transient 捕获必须跳过（保留 Durable 锚点），而不是把它沉宿主/强丢。
+#[cfg(test)]
+#[tokio::test]
+async fn transient_capture_skips_without_touching_durable() {
+    let mut running = mock_snap_engine(1).await;
+    let bytes = running.store.snap_bytes();
+    assert!(bytes > 0, "状态快照域布局应在 boot 注册");
+    let k_old = owl_store::SnapKey::at_boundary(owl_store::ChainHash::new(0xD21));
+    running.store.register_snap(
+        k_old,
+        bytes,
+        owl_store::Tier::Gpu,
+        owl_store::SnapDurability::Durable,
+    );
+    running.device.dev.pool.snap_place(0, k_old);
+
+    let k_new = owl_store::SnapKey::at_boundary(owl_store::ChainHash::new(0xE22));
+    let slot = running
+        .try_snap_ensure_slot(
+            k_new,
+            false,
+            Some(owl_store::SnapDurability::Transient),
+        )
+        .await
+        .expect("Transient 捕获跳过不是错误");
+    assert!(slot.is_none(), "无空 Transient 槽时应跳过捕获");
     assert_eq!(
-        running.store.snap_disk_resident_count(),
-        0,
-        "capture 不得写盘"
+        running.store.snap_locate(k_old),
+        Some(owl_store::Tier::Gpu),
+        "Durable 旧快照必须留在设备槽"
     );
+    assert!(!running.store.snap_host_contains(k_old), "不得下沉 Durable");
+    assert_eq!(running.device.snap_used(), 1, "Durable 仍占唯一槽");
+}
+
+/// **Transient 捕获优先替换旧瞬态（零 I/O）**：Durable 锚点不动，瞬态槽可复用。
+#[cfg(test)]
+#[tokio::test]
+async fn transient_capture_replaces_old_transient_only() {
+    let mut running = mock_snap_engine(2).await;
+    let bytes = running.store.snap_bytes();
+    assert!(bytes > 0);
+    let k_durable = owl_store::SnapKey::at_boundary(owl_store::ChainHash::new(0xD31));
+    let k_transient = owl_store::SnapKey::at_boundary(owl_store::ChainHash::new(0xD32));
+    running.store.register_snap(
+        k_durable,
+        bytes,
+        owl_store::Tier::Gpu,
+        owl_store::SnapDurability::Durable,
+    );
+    running.store.register_snap(
+        k_transient,
+        bytes,
+        owl_store::Tier::Gpu,
+        owl_store::SnapDurability::Transient,
+    );
+    running.device.dev.pool.snap_place(0, k_durable);
+    running.device.dev.pool.snap_place(1, k_transient);
+    assert_eq!(running.device.snap_used(), 2);
+
+    let k_new = owl_store::SnapKey::at_boundary(owl_store::ChainHash::new(0xD33));
+    let slot = running
+        .try_snap_ensure_slot(
+            k_new,
+            false,
+            Some(owl_store::SnapDurability::Transient),
+        )
+        .await
+        .expect("Transient 捕获")
+        .expect("应复用旧瞬态槽");
+    assert_eq!(slot, 1, "应拿旧瞬态占用的槽");
+    assert_eq!(
+        running.store.snap_locate(k_durable),
+        Some(owl_store::Tier::Gpu),
+        "Durable 锚点不得被动"
+    );
+    assert_eq!(
+        running.store.snap_locate(k_transient),
+        None,
+        "旧瞬态应零 I/O 出账"
+    );
+    assert!(!running.store.snap_host_contains(k_transient));
 }
 
 /// **idle 锚点按最近使用排序且给 capture 留槽**：会话表是 HashMap，
@@ -1937,8 +2047,8 @@ async fn idle_node_offloads_device_snapshot_via_store_plan() {
     assert_eq!(running.device.snap_used(), 0, "设备槽应释放");
 }
 
-/// **Phase 3 状态钩子门**：`Acquire(State::Slot)`（capture）零 I/O 丢旧
-/// 快照腾槽；`Maintain::Idle` 把设备快照沉宿主；`Recall` 再把它回灌设备。
+/// **Phase 3 状态钩子门**：`Acquire(State::Slot)`（capture）把 Durable 旧
+/// 快照下沉宿主腾槽（不丢内容）；`Recall` 再把它从宿主回灌设备。
 #[cfg(test)]
 #[tokio::test]
 async fn state_hook_slot_offload_and_resident_roundtrip() {
@@ -1960,51 +2070,22 @@ async fn state_hook_slot_offload_and_resident_roundtrip() {
     running.device.dev.pool.snap_place(1, k_b);
     assert_eq!(running.device.snap_used(), 2, "两槽已满");
 
-    // Slot hook（capture）：零 I/O 直接丢一张可重算旧快照腾槽。
+    // Slot hook：为 k_new 选槽 ⇒ 按 store 序逐一条到宿主（内容留）
     let slot = running.snap_ensure_slot(k_new).await.expect("State::Slot");
-    let dropped = [k_a, k_b]
+    let victim = [k_a, k_b]
         .into_iter()
-        .find(|k| running.store.snap_locate(*k).is_none())
-        .expect("应丢一条旧快照");
-    let survivor = if dropped == k_a { k_b } else { k_a };
-    assert_eq!(
-        running.store.snap_locate(survivor),
-        Some(owl_store::Tier::Gpu),
-        "另一条旧快照保持原层"
-    );
-    assert!(!running.store.snap_host_contains(dropped), "capture 不得下沉宿主");
-    assert_eq!(
-        running.store.snap_disk_resident_count(),
-        0,
-        "capture 不得写盘"
-    );
-    assert_eq!(running.device.snap_used(), 1, "丢一张后释放一个设备槽");
-    assert_eq!(
-        running.device.dev.pool.snap_slot_of(dropped),
-        None,
-        "被丢快照设备槽应清"
-    );
-    eprintln!("[state-hook] slot={slot} dropped={dropped:?}");
-
-    // Idle hook：把剩余设备快照沉到宿主（保留内容）。
-    running
-        .store_hook(crate::mem::StoreHook::idle(0))
-        .await
-        .expect("Idle");
-    assert_eq!(
-        running.store.snap_locate(survivor),
-        Some(owl_store::Tier::Host),
-        "Idle 应把设备快照沉宿主"
-    );
-    assert!(running.store.snap_host_contains(survivor), "宿主应有内容");
-    assert_eq!(running.device.snap_used(), 0, "Idle 后设备槽释放");
+        .find(|k| running.store.snap_locate(*k) == Some(owl_store::Tier::Host))
+        .expect("应有一条被沉到宿主");
+    assert!(running.store.snap_host_contains(victim), "宿主应有内容");
+    assert_eq!(running.device.snap_used(), 1, "受害者设备槽已释放");
+    eprintln!("[state-hook] slot={slot} victim={victim:?}");
 
     // Resident hook：Host → Device，槽号经 StoreOutcome.state_slot 返回
     let resident = running
         .store_hook(crate::mem::StoreHook::recall_session(
             0,
             0,
-            Some(survivor),
+            Some(victim),
             vec![],
         ))
         .await
@@ -2012,17 +2093,17 @@ async fn state_hook_slot_offload_and_resident_roundtrip() {
         .state_slot
         .expect("State::Resident");
     assert_eq!(
-        running.store.snap_locate(survivor),
+        running.store.snap_locate(victim),
         Some(owl_store::Tier::Gpu),
         "回灌后层账应回设备"
     );
     assert_eq!(
-        running.device.dev.pool.snap_slot_of(survivor),
+        running.device.dev.pool.snap_slot_of(victim),
         Some(resident),
         "槽索引应记上"
     );
-    assert!(!running.store.snap_host_contains(survivor), "宿主副本已取走");
-    assert_eq!(running.device.snap_used(), 1, "回灌后占回一槽");
+    assert!(!running.store.snap_host_contains(victim), "宿主副本已取走");
+    assert_eq!(running.device.snap_used(), 2, "两槽重新占满");
 }
 
 /// **孤儿快照收口门**（2026-12-21 用户裁决：不许只降噪，要真收）：
@@ -2469,13 +2550,9 @@ async fn snapshot_spill_does_not_evict_kv_when_disk_full() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// **状态快照域槽位门（2026-12-21 改口径）**：`Acquire(State::Slot)` = **capture**
-/// 路径 —— 它**不允许**在请求路径上做 159 MiB 的 device→host / host→disk 搬运
-/// （实测 `srv.swap.out.put` p50=5.0s / p99=12.4s ⇒ TTFT +5~12s）。
-/// 腾不出空槽时直接丢一张可重算的旧快照（零 I/O）。
-/// 设计里“先溢写再丢”的能力仍在 **restore** 路径（`store_state_resident`，
-/// `allow_offload=true`），并由 `snapshot_spill_does_not_evict_kv_when_disk_full`
-/// 覆盖。
+/// **P0-2 状态腿磁盘门**：`Acquire(State::Slot)` 在宿主满时不能直接丢 Durable
+/// 快照；必须先经三层策略把宿主冷快照溢写到磁盘、再把受害者从设备沉到宿主，
+/// 最后腾出设备槽（capture 也不能把长会话的布局锚点逐空）。
 #[cfg(test)]
 #[tokio::test]
 async fn state_slot_spills_host_snapshot_to_disk_before_drop() {
@@ -2541,36 +2618,37 @@ async fn state_slot_spills_host_snapshot_to_disk_before_drop() {
     );
     let st1 = running.store.snap_stats();
     let disk1 = running.store.snap_disk_resident_count();
-    // capture 不搬内容：受害者被**丢弃**（不是沉 Host/盘）。
     assert_eq!(
         (st1.snap_gpu.0, st1.snap_host.0, disk1),
-        (2, 0, 0),
-        "{st1:?}"
+        (2, 1, 0),
+        "第一次选槽：受害者应沉 Host: {st1:?}"
     );
 
-    // 第二次选槽：设备满、宿主空、盘有位 —— capture 仍然只做**零 I/O**：
-    // 丢一张旧快照取槽，不写盘、不下沉。
+    // 第二次选槽：宿主满 + 设备满，但盘有位。
+    // store 必须先出 Disk 票（Host→Disk），再出 Host 票（GPU→Host），最后取槽；
+    // 旧旁路会直接 drop 一条。
     let _slot_d = running
         .snap_ensure_slot(k_d)
         .await
         .expect("第二次 State::Slot");
     let st2 = running.store.snap_stats();
     let disk2 = running.store.snap_disk_resident_count();
-    // 判据 = **零搬运**：宿主/盘都不该出现新内容；代价是账上少一条旧快照。
     assert_eq!(
-        (st2.snap_host.0, disk2),
-        (0, 0),
-        "capture 不许搬内容（TTFT 红线）: {st2:?}"
+        (st2.snap_gpu.0, st2.snap_host.0, disk2),
+        (1, 1, 1),
+        "必须 spill 到盘而不是 drop: {st2:?}"
     );
-    assert!(
-        st2.snaps < st1.snaps,
-        "腾槽必须靠丢一条可重算的旧快照: {st1:?} → {st2:?}"
-    );
-    // capture 腾槽的代价 = 丢旧快照（可重算），盘上不该多出文件。
+    // 三条旧快照都还在账（没有内容被丢）。
+    for k in [k_a, k_b, k_c] {
+        assert!(
+            running.store.snap_locate(k).is_some(),
+            "快照 {k:?} 被丢了"
+        );
+    }
     assert_eq!(
         running.store.snap_disk_resident_count(),
-        0,
-        "capture 不许写盘（TTFT 红线）"
+        1,
+        "盘上应有一条"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -567,7 +567,7 @@ pub fn vram_json(snap: &owl_engine::DiagSnapshot) -> Value {
                     "id": x.id.label(),
                     "bytes": x.bytes,
                     "mib": (x.bytes as f64) / 1048576.0,
-                    "source": x.source.label(),
+                    "source": x.source_label(),
                     "tier": format!("{:?}", x.tier),
                     "owner": x.owner.label(),
                 })).collect::<Vec<_>>(),

@@ -76,6 +76,7 @@ pub(crate) struct ChunkInputs {
 // 不用它们时不建叶子、不写字节（段在账上存在，但没人读）。
 /// **本 chunk 的段声明维度**（全部随 chunk 变 ⇒ 不能用 `arena_layout!` 的
 /// 编译期字段形态；这里把"字段 ↔ 段号"的映射**只写一处**）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ChunkArenaDims {
     pub t: usize,
     pub n_swa: usize,
@@ -84,6 +85,7 @@ pub(crate) struct ChunkArenaDims {
     pub n_vlm: usize,
 }
 
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct ChunkTableArena {
     pub slots: owl_iface::contract_vocab::Segment,
     pub slots_swa: owl_iface::contract_vocab::Segment,
@@ -96,6 +98,18 @@ pub(crate) struct ChunkTableArena {
     pub ple_slot: owl_iface::contract_vocab::Segment,
     pub vlm_idx: owl_iface::contract_vocab::Segment,
     pub vlm_pos: owl_iface::contract_vocab::Segment,
+}
+
+/// 持久化 prefill 小表 arena（按最大需求分配一次，跨 chunk/turn 复用）。
+///
+/// 旧实现每 chunk `alloc_layout` + `free_layout`：服务端默认池分配在深上下文/
+/// 内存紧张时会把主机扣到流追上（实测 145k 档 **~150 ms/chunk**，5 chunk 就是
+/// ~0.75s TTFT）。小表 arena 只有几十 KB，且写入与消费都在 COMPUTE 同流 FIFO
+/// ⇒ 固定一块最大尺寸 arena，写同位置覆盖，流序天然安全。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ChunkArenaCache {
+    pub dims: ChunkArenaDims,
+    pub arena: ChunkTableArena,
 }
 
 impl ChunkTableArena {
@@ -820,11 +834,40 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             },
             n_vlm: if host.vlm.is_some() { t } else { 1 },
         };
-        let a = {
-            let face = self.graphs.session.face_mut();
-            ChunkTableArena::alloc(face, "prefill-chunk", &dims).await?
+        let fits = self.prefill_arena.is_some_and(|c| {
+            c.dims.t >= dims.t
+                && c.dims.n_swa >= dims.n_swa
+                && c.dims.n_cu >= dims.n_cu
+                && c.dims.n_bt >= dims.n_bt
+                && c.dims.n_vlm >= dims.n_vlm
+        });
+        let a = if fits {
+            self.prefill_arena
+                .map(|c| c.arena)
+                .expect("fits 已判 Some")
+        } else {
+            // 一次分到本 prompt 可能需要的上限（t 按整条 prompt、bt 按池页宽），
+            // 后续 chunk/轮次不再 alloc_layout；旧 cache 仅换新时才归还。
+            let t_cap = host.prompt_ids.len().max(dims.t).max(1);
+            let cap_dims = ChunkArenaDims {
+                t: t_cap,
+                n_swa: if has_swa { t_cap } else { 1 },
+                n_cu: dims.n_cu.max(2),
+                n_bt: self.pool.geom.nb.max(dims.n_bt),
+                n_vlm: if host.vlm.is_some() { t_cap } else { 1 },
+            };
+            let arena = {
+                let face = self.graphs.session.face_mut();
+                ChunkTableArena::alloc(face, "prefill-chunk-cache", &cap_dims).await?
+            };
+            if let Some(old) = self
+                .prefill_arena
+                .replace(ChunkArenaCache { dims: cap_dims, arena })
+            {
+                self.pending_chunk_arenas.push(old.arena.slots.arena);
+            }
+            arena
         };
-        self.pending_chunk_arenas.push(a.slots.arena);
         let pack = ChunkInputs::pack(&self.pool, &tb, t);
         {
             let face = self.graphs.session.face_mut();
@@ -1025,7 +1068,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         };
         let ple_run = match (ple_emb, ple_state, ple_slots) {
             (Some(emb), Some(state), Some(slots)) => {
-                Some(owl_models::layers::qwen4::ple::PleRun { emb, state, slots })
+                Some(owl_models::layers::qwen4::ple::PleRun { emb, state, slots, state_cand: None })
             }
             _ => None,
         };
@@ -1451,24 +1494,27 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             if let Some(tp) = &prefill_taps {
                 let ts = std::time::Instant::now();
                 let n_tp = tp.len();
-                // 图片 turn 不走整 chunk 延迟：延迟账只存 target base，compact
-                // 文本 base 与它不同；文本 run 可能有多段。
-                let defer = !host.draft_compact
-                    && !host.probes.dflash_probe
+                // **含图片 turn 也可延迟**：延迟账带 text runs（含紧凑坐标）⇒
+                // 首 token 前不再等大 chunk 的草稿编码；草稿 KV 只服务后续
+                // spec propose，放首 token 后统一 drain 等价且不占 TTFT。
+                let defer = !host.probes.dflash_probe
                     && self.defer_dflash_encode(
                         hfb.clone(),
                         t,
                         n_tp,
                         d_model,
                         d.dtype,
-                        base,
+                        host.draft_runs,
                         host.gdn_slot,
+                        base,
+                        host.prompt_ids.len(),
                     );
                 if defer {
                     keep_hfb = true;
                     owl_shared::log_debug!(
                         "dflash",
-                        "prefill encode 延迟到首 token 后:t={t} base={base} n_tp={n_tp}"
+                        "prefill encode 延迟到首 token 后:t={t} base={base} n_tp={n_tp} compact={}",
+                        host.draft_compact
                     );
                 } else {
                     let t_de = std::time::Instant::now();
@@ -1745,8 +1791,8 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             {
                 let face = self.graphs.session.face_mut();
                 // multi_scoped 只留根块(logits / token);中间块已内部抽干
-                face.free(&[blks[0].id]).await?; // logits 根(已发布进槽)
-                face.free(&arena2).await?;
+                face.free_queued(&[blks[0].id]).await?; // logits 根(已发布进槽)
+                face.free_queued(&arena2).await?;
                 // 只有 MTP 的 `propose_first` 消费 `spec_seed_hidden`；
                 // DFlash2 的 propose 自带 anchor hidden，不读 prefill 末行。
                 // 旧实现按 `drafter.is_some()` 保留 ⇒ DFlash2 每轮漏一块
@@ -1755,7 +1801,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 if is_mtp {
                     seed_keep = Some(hb);
                 } else {
-                    face.free(&[hb.id]).await?;
+                    face.free_queued(&[hb.id]).await?;
                 }
                 // Qwen4 MTP 的种子 = 本 chunk 的 **mtp_h 整块**（`[T, hc*H]`）：
                 // `propose_first` 取它的**末行**（`h@(pos-1)`）配对 anchor。
@@ -1765,18 +1811,18 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 }
                 // tap 根（诊断面）没人消费：当场还（不还就每 chunk 漏一块）
                 if let Some(tb) = mtp_tap_blk.as_ref() {
-                    face.free(&[tb.id]).await?;
+                    face.free_queued(&[tb.id]).await?;
                 }
                 if !keep_hfb {
-                    face.free(&[hfb.id]).await?;
+                    face.free_queued(&[hfb.id]).await?;
                 }
-                face.free(&arena1).await?; // E2a:中间块归池(每 chunk 零净增)
+                face.free_queued(&arena1).await?; // E2a:中间块归池(每 chunk 零净增)
                                            // **PLE 查表结果本 chunk 用毕即还**（C 线移植）：`PleTable::emb`
                                            // 每次 `face.alloc` 一块 `[T, E]` f16（1024 tok ≈ 4 MiB），旧实现
                                            // 只把它塞进 `ctx.ple` 就再没人还 ⇒ N4 实测**每 turn 漏 1 块**。
                                            // 归还的是**设备块 id**（`emb()` 的第二个返回值），不是声明节点号。
                 if let Some(blk) = ple_emb_blk {
-                    face.free(&[blk]).await?;
+                    face.free_queued(&[blk]).await?;
                 }
             }
 
@@ -2031,22 +2077,24 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 let mut keep_b = false;
                 if let Some((tp, dd)) = &prefill_taps {
                     let n_tp = tp.len();
-                    let defer = !host.draft_compact
-                        && !host.probes.dflash_probe
+                    let defer = !host.probes.dflash_probe
                         && self.defer_dflash_encode(
                             b.clone(),
                             t,
                             n_tp,
                             *dd,
                             d.dtype,
-                            base,
+                            host.draft_runs,
                             host.gdn_slot,
+                            base,
+                            host.prompt_ids.len(),
                         );
                     if defer {
                         keep_b = true;
                         owl_shared::log_debug!(
                             "dflash",
-                            "prefill encode 延迟到首 token 后:t={t} base={base} n_tp={n_tp}"
+                            "prefill encode 延迟到首 token 后:t={t} base={base} n_tp={n_tp} compact={}",
+                        host.draft_compact
                         );
                     } else {
                         let t_de = std::time::Instant::now();
@@ -2088,21 +2136,21 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 }
                 let face = self.graphs.session.face_mut();
                 if !keep_b {
-                    face.free(&[b.id]).await?;
+                    face.free_queued(&[b.id]).await?;
                 }
                 // `mtp_h` 是第二根（multi_scoped 不回收根）⇒ 显式还
                 if let Some(mh) = mtp_h_blk.as_ref() {
-                    face.free(&[mh.id]).await?;
+                    face.free_queued(&[mh.id]).await?;
                 }
                 // tap 根（诊断面）没人消费：当场还（不还就每 chunk 漏一块）
                 if let Some(tb) = mtp_tap_blk.as_ref() {
-                    face.free(&[tb.id]).await?;
+                    face.free_queued(&[tb.id]).await?;
                 }
-                face.free(&arena).await?; // E2a:中间块归池(每 chunk 零净增)
+                face.free_queued(&arena).await?; // E2a:中间块归池(每 chunk 零净增)
                                           // 同上：PLE 查表结果（`ple.emb`，1024 tok ≈ 4 MiB）本 chunk 用毕即还
                                           // 同上：PLE 查表结果（`ple.emb`，1024 tok ≈ 4 MiB）本 chunk 用毕即还
                 if let Some(blk) = ple_emb_blk {
-                    face.free(&[blk]).await?;
+                    face.free_queued(&[blk]).await?;
                 }
             }
             mrec("prefill.chunk", t_chunk.elapsed());

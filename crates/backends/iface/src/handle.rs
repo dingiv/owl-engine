@@ -1709,6 +1709,29 @@ impl<D: DeviceClient> DeviceClient for DeviceHandle<D> {
         }
     }
 
+    /// 记账校验/事件/untrack 与 [`Self::free`] 同源；底层走非阻塞 `free_queued`
+    /// （不在此刻等 server ack；回执由 `settle_pending_writes` 统一收）。
+    #[allow(clippy::manual_async_fn)]
+    fn free_queued(&mut self, ids: &[u64]) -> impl Future<Output = Result<(), ModelError>> + Send {
+        async move {
+            let ids = ids.to_vec();
+            if ids.is_empty() {
+                return Ok(());
+            }
+            self.validate_free_ids(&ids)?;
+            self.inner.free_queued(&ids).await?;
+            let frees: Vec<FreeEvent> = ids
+                .iter()
+                .map(|id| FreeEvent { id: *id, bytes: 0 })
+                .collect();
+            self.send_events(&[], &frees, &[])?;
+            for id in ids {
+                self.untrack(id);
+            }
+            Ok(())
+        }
+    }
+
     fn htod_f32(
         &mut self,
         shape: &Shape,
@@ -1885,6 +1908,15 @@ impl<D: DeviceClient> DeviceClient for DeviceHandle<D> {
     ) -> impl Future<Output = Result<(), ModelError>> + Send {
         self.note_node();
         self.inner.copy_batch_queued(copies)
+    }
+
+    /// **在飞写/归还回执收口必须显式转发**（2026-12-19 立案；缺省实现是
+    /// `Ok(())`）。引擎的 face 类型就是 `DeviceHandle<GpuClient>` ⇒ 漏转发时
+    /// `free_queued` / `write_bytes_on_queued` / `copy_batch_queued` 的 server
+    /// 侧错误会被默认实现**静默吞掉**（且两代账永远不排空）。本口无节点、
+    /// 无账，只把内层 `pending_prev/pending_writes` 的两代收口真正接出来。
+    fn settle_pending_writes(&mut self) -> impl Future<Output = Result<(), ModelError>> + Send {
+        self.inner.settle_pending_writes()
     }
 
     fn memset_zero_at(

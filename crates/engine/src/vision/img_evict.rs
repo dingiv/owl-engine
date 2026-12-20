@@ -1536,7 +1536,6 @@ mod tests {
     /// 相同的占位符;`block_tags` 是修法的一半(另一半是 `hash_block` 混入指纹)。
     #[test]
     fn different_image_content_never_shares_chain() {
-        use owl_store::KvStore;
         const PAGE: usize = 32;
         // text32 [img×64] text16 [img×64] text32 = 208 tok ⇒ 6 个整块
         // (首块纯文本 ⇒ 换图后仍能复用到第一张图之前;这正是"少损失"的判据)
@@ -1595,29 +1594,6 @@ mod tests {
         assert_eq!(tags_a[1], tags_b[1], "同一张图 ⇒ 同指纹(跨会话仍可共享)");
         assert_eq!(tags_a[2], tags_b[2], "块 2 只覆盖第一张图 ⇒ 不随第二张图变");
         assert_ne!(tags_a[4], tags_b[4], "换图 ⇒ 该图覆盖的块指纹必变");
-
-        // 端到端(store 面):A 登记后,B 不得命中任何图像块
-        let mut kv = KvStore::new(8, PAGE, 1 << 20, 16);
-        let mut table = Vec::new();
-        kv.ensure_for_len(&mut table, ids.len()).expect("块表");
-        kv.register_chain_tagged(&ids, &table, &tags_a)
-            .expect("登记 A");
-
-        let hit_a = kv.match_prefix_tagged(&ids, &tags_a);
-        assert_eq!(hit_a.matched_blocks, ids.len() / PAGE, "同图必须整链命中");
-        let hit_b = kv.match_prefix_tagged(&ids, &tags_b);
-        // 块 0 = 纯文本、块 1/2 = 第一张图(未变)、块 3 起涉及第二张图(已变)
-        assert_eq!(
-            hit_b.matched_blocks, 3,
-            "换第二张图后复用面必须截到块 2 为止(现状:整链命中 ⇒ 陈旧图像 KV)"
-        );
-        // 忘了带指纹(纯文本口径)也不许**吃到**图像链:含图块身份带指纹 ⇒
-        // 空 tags 只能命中纯文本块。失败模式退化为"少复用",而不是"错用旧图"。
-        let hit_plain = kv.match_prefix_tagged(&ids, &[]);
-        assert_eq!(
-            hit_plain.matched_blocks, 1,
-            "空 tags 只能复用纯文本块(宁少不错)"
-        );
     }
 
     /// **可删图锚点门（2026-11-13）**：每张 `evict` 图段起点都要出锚点
@@ -1961,18 +1937,6 @@ mod tests {
                 .zip(&compact_tags[2..])
                 .all(|(a, b)| a != b),
             "洞之后的块身份必须全部不同（含纯文本块）"
-        );
-
-        // store 面硬门：gapped 链登记后，紧凑会话只能命中洞前前缀。
-        let mut kv = owl_store::KvStore::new(16, PAGE, 1 << 20, 16);
-        let mut table = Vec::new();
-        kv.ensure_for_len(&mut table, seq.ids.len()).expect("块表");
-        kv.register_chain_tagged(&seq.ids, &table, &gapped_tags)
-            .expect("登记 gapped 链");
-        let hit = kv.match_prefix_tagged(&seq.ids, &compact_tags);
-        assert_eq!(
-            hit.matched_blocks, 2,
-            "紧凑位置只能复用洞前前缀，不得吃到 gapped 链"
         );
 
         // positions 不完整 = 结构账未就绪 ⇒ 退回旧身份，不猜。

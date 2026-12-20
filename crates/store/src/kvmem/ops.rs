@@ -13,7 +13,7 @@ impl StoreCore {
     }
 
     /// **登记一块的索引面**(B 轴):形状校验在 `MeanKIndex` 内;入账到 host 层。
-    pub fn index_register(
+    pub(crate) fn index_register(
         &mut self,
         block: ChainHash,
         entries: Vec<crate::kvmem::MeanKEntry>,

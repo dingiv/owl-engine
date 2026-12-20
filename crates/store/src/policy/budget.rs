@@ -571,7 +571,7 @@ impl PoolTokenTerms {
 
 /// 治理器之后的固定分配项输入。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PoolFixedInputs {
+pub(crate) struct PoolFixedInputs {
     /// GDN 层数。
     pub gdn_layers: usize,
     /// 活跃 turn 格数。
@@ -588,6 +588,30 @@ pub struct PoolFixedInputs {
     pub spec_snapshot: bool,
     /// 是否分配 query replay 回滚快照。
     pub replay_snapshot: bool,
+}
+
+/// 编译治理器之后的固定分配项（公开唯一入口；不再暴露裸输入包）。
+#[allow(clippy::too_many_arguments)]
+pub fn pool_fixed_terms(
+    gdn_layers: usize,
+    gdn_slots: usize,
+    gdn_slot_elems: usize,
+    gdn_elem_bytes: usize,
+    snap_device_slots: usize,
+    draft_ring_bytes: usize,
+    spec_snapshot: bool,
+    replay_snapshot: bool,
+) -> PoolFixedTerms {
+    PoolFixedTerms::from_inputs(PoolFixedInputs {
+        gdn_layers,
+        gdn_slots,
+        gdn_slot_elems,
+        gdn_elem_bytes,
+        snap_device_slots,
+        draft_ring_bytes,
+        spec_snapshot,
+        replay_snapshot,
+    })
 }
 
 /// 治理器之后的固定分配项(全部是真实分配,不含图 slab / warmup)。
@@ -607,7 +631,7 @@ pub struct PoolFixedTerms {
 
 impl PoolFixedTerms {
     /// 从几何事实编译固定项(唯一公式)。
-    pub fn from_inputs(i: PoolFixedInputs) -> Self {
+    pub(crate) fn from_inputs(i: PoolFixedInputs) -> Self {
         let grid = i
             .gdn_layers
             .saturating_mul(i.gdn_slots)
@@ -653,7 +677,7 @@ impl PoolFixedTerms {
 
 /// 池容量算式的输入(全部为显式事实)。
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PoolCapInputs {
+pub(crate) struct PoolCapInputs {
     /// 卡标称总字节(驱动 `total`)。
     pub card_total_bytes: u64,
     /// 池前驱动 `free`(字节;0 = 无设备读数,走旧口径)。
@@ -685,18 +709,35 @@ pub struct PoolCap {
     pub live_baseline_bytes: u64,
 }
 
-impl PoolCapInputs {
-    /// 计算池 token 上限（对象入口；转调同模块纯函数）。
-    pub fn cap_tokens(self) -> StoreResult<Option<PoolCap>> {
-        pool_cap_tokens(self)
-    }
+/// **池容量上限（公开唯一入口）**：收集显式事实，返回 `None` = 治理禁用。
+///
+/// 口径与内部 `pool_cap_tokens` 同源；engine 只报实测数字，不再持有输入包。
+#[allow(clippy::too_many_arguments)]
+pub fn pool_cap(
+    card_total_bytes: u64,
+    card_free_bytes: u64,
+    live_baseline_bytes: u64,
+    vram_budget: f64,
+    reserve_bytes: u64,
+    fixed_after_bytes: usize,
+    per_token_bytes: usize,
+) -> StoreResult<Option<PoolCap>> {
+    pool_cap_tokens(PoolCapInputs {
+        card_total_bytes,
+        card_free_bytes,
+        live_baseline_bytes,
+        vram_budget,
+        reserve_bytes,
+        fixed_after_bytes,
+        per_token_bytes,
+    })
 }
 
 /// 计算池 token 上限;返回 `None` = 治理禁用。
 ///
 /// 这是 `StatePool::alloc` 与报告面共用的**唯一**容量公式。调用方只负责
 /// 收集 `PoolCapInputs` 并打印结果,不再在 engine 里复制算式。
-pub fn pool_cap_tokens(inputs: PoolCapInputs) -> StoreResult<Option<PoolCap>> {
+pub(crate) fn pool_cap_tokens(inputs: PoolCapInputs) -> StoreResult<Option<PoolCap>> {
     if inputs.per_token_bytes == 0 {
         return Err(StoreError::Budget(
             "pool_cap: per_token_bytes = 0(池容量算式无分母)".into(),

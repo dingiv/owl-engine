@@ -14,6 +14,17 @@ use owl_models::module::ForwardCtx;
 use crate::spec::DraftHead as _;
 use crate::Result;
 
+/// 是否落在 prompt 尾部、可以延迟到首 token 之后再 encode 的区间。
+///
+/// **只能延迟尾部**：DFlash ring 按逻辑位置取模寻址（约 2048 滑动窗口 +
+/// 自块 + 输出预留）。长冷 prefill 若先挂起开头 4k、后面 chunk 立即 encode，
+/// 等首 token 后再 drain 开头 4k 会把已经写好的近期 ring 槽覆盖成旧位置，
+/// 而 `draft_cover` 仍会把两段合并成连续区间。延迟尾部则 drain 只写最新
+/// 位置，顺序与 ring 复用语义都正确；总挂起量仍受 4096 上限约束。
+fn in_defer_tail(base: usize, prompt_len: usize, limit: usize) -> bool {
+    base >= prompt_len.saturating_sub(limit)
+}
+
 /// **两段式 propose 的现场**（发射 → 收割之间携带的最小事实集）。
 ///
 /// 全是 `Copy` 标量：跨 `fold`/边界快照的 await 也不持任何借用。
@@ -34,8 +45,8 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
     /// **DFlash2 encode 的延迟上限**（token；2026-11-13）。
     ///
     /// tap 根块 = `(n_tp+1) * t * hidden * 2B`（27B / 5 taps ≈ 67MiB / 1.3k tok）。
-    /// 4096 覆盖单图/短 append 的全部 chunk；长冷 prefill 只挂起前 4k，
-    /// 后面的 chunk 仍即时 encode（首 token 前的一小段尾巴不会把根块攒爆）。
+    /// 4096 覆盖单图/短 append 的全部 chunk；长冷 prefill 只挂起**尾部** 4k，
+    /// 其余 chunk 即时 encode（首 token 前不会把根块攒爆；尾部 drain 不回写旧槽）。
     const PENDING_DFLASH_MAX_TOKENS: usize = 4096;
 
     /// 挂起一条 DFlash2 tap 根块（true = 已挂起，调用方**不要 free 根块**）。
@@ -48,10 +59,17 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         n_tp: usize,
         d_model: usize,
         dtype: owl_models::Dtype,
-        base: usize,
+        runs: &[crate::spec::DraftTextRun],
         ring: usize,
+        base: usize,
+        prompt_len: usize,
     ) -> bool {
-        if n_tp == 0 || t == 0 {
+        if n_tp == 0 || t == 0 || runs.is_empty() {
+            return false;
+        }
+        // 只允许延迟 prompt 尾部的 chunk：早段 immediate encode 之后不得
+        // 再回头写旧 ring 槽（见 `in_defer_tail`）。
+        if !in_defer_tail(base, prompt_len, Self::PENDING_DFLASH_MAX_TOKENS) {
             return false;
         }
         if self.pending_dflash_tokens + t > Self::PENDING_DFLASH_MAX_TOKENS {
@@ -64,7 +82,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             n_tp,
             d_model,
             dtype,
-            base,
+            runs: runs.to_vec(),
             ring,
         });
         true
@@ -90,19 +108,39 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         self.pending_dflash_tokens = 0;
         let mut first_err: Option<ModelError> = None;
         for p in pending {
-            let root = TensorOps::of_block(p.root.id, p.dtype, vec![(p.n_tp + 1) * p.t, p.d_model]);
-            let tap_views: Vec<TensorOps> = (0..p.n_tp)
-                .map(|i| root.slice_view((i + 1) * p.t * p.d_model, vec![p.t, p.d_model]))
-                .collect();
             let root_id = p.root.id;
-            let enc = self
-                .prefill_dflash_encode(
-                    crate::engine::StepProbes::default(),
-                    &tap_views,
-                    p.base,
-                    p.ring,
-                )
-                .await;
+            let mut enc: Result<()> = Ok(());
+            for run in &p.runs {
+                let rows = run.row1.saturating_sub(run.row0);
+                if rows == 0 {
+                    continue;
+                }
+                let root = TensorOps::of_block(
+                    p.root.id,
+                    p.dtype,
+                    vec![(p.n_tp + 1) * p.t, p.d_model],
+                );
+                let tap_views: Vec<TensorOps> = (0..p.n_tp)
+                    .map(|i| {
+                        root.slice_view(
+                            ((i + 1) * p.t + run.row0) * p.d_model,
+                            vec![rows, p.d_model],
+                        )
+                    })
+                    .collect();
+                if let Err(e) = self
+                    .prefill_dflash_encode(
+                        crate::engine::StepProbes::default(),
+                        &tap_views,
+                        run.text_base,
+                        p.ring,
+                    )
+                    .await
+                {
+                    enc = Err(e);
+                    break;
+                }
+            }
             // 根块在 encode 之后才可回收；encode 失败也必须尝试回收，
             // 且不能因为一个 root 失败就跳过后面所有 root。
             let free = self.graphs.session.face_mut().free(&[root_id]).await;
@@ -274,4 +312,46 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
     // 取证探针(P1.5:仪表从 execute_decode 抽出;全部 probes 门控,
     // 正常路径零开销。TS 探针在声明层,见 model.rs last_hidden)
     // ====================================================================
+}
+
+#[cfg(test)]
+mod tests {
+    use super::in_defer_tail;
+
+    /// 长冷 prefill 的尾部延迟必须保持「先 immediate、后 deferred」，
+    /// 不允许出现 deferred 之后又 immediate（否则首 token 后 drain 会用
+    /// 旧位置覆盖近期 ring 槽）。同时挂起总量不得越过 4096 上限。
+    #[test]
+    fn defer_only_tail_and_never_out_of_order() {
+        const LIMIT: usize = 4096;
+        for prompt_len in [1usize, 4095, 4096, 4097, 8_000, 29_000, 100_000, 145_000] {
+            let mut seen_deferred = false;
+            let mut deferred = 0usize;
+            let mut base = 0usize;
+            while base < prompt_len {
+                let t = (prompt_len - base).min(1024);
+                if in_defer_tail(base, prompt_len, LIMIT) {
+                    seen_deferred = true;
+                    deferred += t;
+                } else {
+                    assert!(
+                        !seen_deferred,
+                        "prompt={prompt_len} base={base} immediate after deferred"
+                    );
+                }
+                base += t;
+            }
+            assert!(
+                deferred <= LIMIT,
+                "prompt={prompt_len} deferred={deferred} > {LIMIT}"
+            );
+            assert!(seen_deferred, "prompt={prompt_len} 尾部应可延迟");
+        }
+        // 典型 145k 冷前缀：前段必须 immediate，尾部才允许延迟。
+        assert!(!in_defer_tail(0, 145_000, LIMIT));
+        assert!(!in_defer_tail(4096, 145_000, LIMIT));
+        assert!(in_defer_tail(145_000 - LIMIT, 145_000, LIMIT));
+        // 长前缀缓存命中后只剩尾部新增：整段可延迟。
+        assert!(in_defer_tail(140_904, 145_000, LIMIT));
+    }
 }

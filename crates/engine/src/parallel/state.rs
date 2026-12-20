@@ -207,6 +207,11 @@ pub struct Engine<D: DeviceClient> {
     pub(crate) pending_unlinks: PendingUnlinks,
     /// 共享持久块表归属 turn（原 `memory.host.bt_owner`）。
     pub(crate) bt_owner: Option<u64>,
+    /// **推迟的 prefill 末尾整流**：上一次非末 chunk 跳过同步的 turn。
+    /// 同一 turn 的下一 prefill chunk 与其同流 FIFO 有序，可继续重叠
+    /// host 备料；一旦下一个动作不是该 turn 的下一 prefill（decode/
+    /// 其他 turn/取消/Idle），由 pump 先补两 rank 同步再执行。
+    pub(crate) prefill_live_sync_turn: Option<u64>,
     /// 执行设备域（rank0 / peer / VLM merged 缓存）。
     pub device: DeviceSet<D>,
     /// 观测域（B 轴 / 保洁 / 删除观测）。

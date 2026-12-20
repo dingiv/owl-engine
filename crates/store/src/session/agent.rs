@@ -7,7 +7,7 @@
 use owl_iface::contract::ModelError;
 
 use super::Result;
-use crate::ChainCursor;
+use crate::kv::ChainCursor;
 
 /// 一段图像占位(**含** `<|vision_start|>` / `<|vision_end|>` 标记)的坐标账。
 ///

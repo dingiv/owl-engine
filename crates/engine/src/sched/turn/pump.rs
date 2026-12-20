@@ -11,14 +11,34 @@ impl<D: DeviceClient> Engine<D> {
         self.pending_unlinks.flush().await;
         // **DFlash2 草稿 KV 延迟 encode**（2026-11-26）：首 token 的 Token
         // 事件已在上一拍返回；本拍调度前补跑。空队列是零开销 no-op。
-        let t_dflash = std::time::Instant::now();
-        self.device.dev.drain_pending_dflash().await?;
-        if let Some(p) = self.device.peer.as_mut() {
-            p.drain_pending_dflash().await?;
+        // **prefill 未完成前不 drain**：多 chunk prefill 里挂起的 tap 根块
+        // 若在下一 chunk 前补 encode，会把草稿模型整段计算重新塞回首 token
+        // 之前的 GPU 队列（实测 1k 文本 ≈ +0.35s，小尾块被拖成 0.6s）。
+        // 留到末 chunk 产出首 token 后的下一次 pump 再统一补，TTFT 不含它。
+        let prefill_in_progress = self
+            .ingress
+            .active()
+            .ok()
+            .is_some_and(|a| a.fed < a.prompt_ids.len());
+        let same_live_prefill = prefill_in_progress
+            && self
+                .ingress
+                .active()
+                .ok()
+                .is_some_and(|a| self.prefill_live_sync_turn == Some(a.id));
+        if !same_live_prefill {
+            self.sync_pending_prefill_live().await?;
         }
-        let d_dflash = t_dflash.elapsed();
-        if !d_dflash.is_zero() {
-            crate::utils::mrec("dflash.drain", d_dflash);
+        if !prefill_in_progress {
+            let t_dflash = std::time::Instant::now();
+            self.device.dev.drain_pending_dflash().await?;
+            if let Some(p) = self.device.peer.as_mut() {
+                p.drain_pending_dflash().await?;
+            }
+            let d_dflash = t_dflash.elapsed();
+            if !d_dflash.is_zero() {
+                crate::utils::mrec("dflash.drain", d_dflash);
+            }
         }
         // E5-M2:spec 轮多 token 事件队列优先排空(schedule 前 —— 事件序
         // 不可与下一轮调度交织)
@@ -180,6 +200,20 @@ impl<D: DeviceClient> Engine<D> {
                 }
             }
             SchedulerOutput::Step { begin, action } => {
+                // 上一次非末 prefill 若为同一 turn 跳过了末尾同步，只有
+                // “同 turn 的下一 prefill chunk”可以继续同流重叠；任何
+                // begin / 其他 turn / decode / spec 动作先补同步。
+                let live_continue = begin.is_none()
+                    && self.prefill_live_sync_turn.is_some()
+                    && matches!(action, StepAction::Prefill { .. })
+                    && self
+                        .ingress
+                        .active()
+                        .ok()
+                        .is_some_and(|a| Some(a.id) == self.prefill_live_sync_turn);
+                if !live_continue {
+                    self.sync_pending_prefill_live().await?;
+                }
                 if let Some(b) = begin {
                     self.execute_begin(b).await?;
                 }
@@ -294,6 +328,20 @@ impl<D: DeviceClient> Engine<D> {
                 }
             }
         }
+    }
+
+    /// 把推迟的 prefill 末尾整流补上（两 rank；幂等 no-op）。
+    pub(crate) async fn sync_pending_prefill_live(&mut self) -> Result<()> {
+        if self.prefill_live_sync_turn.take().is_none() {
+            return Ok(());
+        }
+        if !self.device.is_pipeline() {
+            self.device.dev.graphs.session.face_mut().sync().await?;
+            if let Some(p) = self.device.peer.as_mut() {
+                p.graphs.session.face_mut().sync().await?;
+            }
+        }
+        Ok(())
     }
 
     /// 便捷入口:提交一个 turn 并泵到其完成,返回全文

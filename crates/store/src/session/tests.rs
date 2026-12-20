@@ -116,3 +116,24 @@ fn session_lru_victim_and_reuse() {
     st.close(v).expect("close");
     st.get_or_create(Some(999)).expect("逐出后可建");
 }
+
+/// **整链身份→载体槽表**：缺块 = cache miss（`None`），不能升级成错误。
+#[test]
+fn full_chain_slots_missing_block_is_cache_miss() {
+    let missing = crate::ChainHash::new(0xDEAD_BEEF_DEAD_BEEF);
+    let got = full_chain_slots(0, &[missing], |_| {
+        Err(crate::StoreError::Unknown("missing".into()))
+    })
+    .expect("缺块不是存储错误");
+    assert!(got.is_none(), "缺块时整链 hit 必须不可用");
+}
+
+/// Host/Disk 是可回灌载体，必须映射成占位槽而不是“不可用”。
+#[test]
+fn full_chain_slots_host_and_disk_are_pending() {
+    let h = crate::ChainHash::new(7);
+    for carrier in [crate::Carrier::Host, crate::Carrier::Disk] {
+        let got = full_chain_slots(0, &[h], |_| Ok(carrier)).expect("载体查询");
+        assert_eq!(got, Some(vec![None]), "carrier={carrier:?}");
+    }
+}

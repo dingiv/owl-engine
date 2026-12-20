@@ -118,8 +118,7 @@ mod tests {
     use super::*;
     use owl_cpu::CpuFace;
     use owl_iface::contract::{DeviceClient, Dtype};
-    use owl_store::ChainHash;
-    use owl_store::{HostBlock, HostTier};
+    use owl_store::HostBlock;
 
     /// 造一个设备块并写入可辨识图样（全程走契约面：alloc → pinned 租约 → upload_pinned）。
     /// ⚠️ CPU 面值块恒 f32 ⇒ `elems` 按 f32 记账（块字节 = elems × 4）。
@@ -142,8 +141,7 @@ mod tests {
         let mut face = CpuFace::default();
         let (dev, n) = device_block(&mut face, 8 << 10).await; // 8KiB 块
 
-        let mut tier = HostTier::new(n, 1 << 20).expect("宿主层");
-        let mut buf = tier.acquire().expect("宿主缓冲");
+        let mut buf = HostBlock::zeroed(n);
         offload_to_host(&mut face, &dev, n, &mut buf)
             .await
             .expect("卸载");
@@ -167,7 +165,6 @@ mod tests {
             (0..n).map(|i| (i % 251) as u8).collect::<Vec<_>>(),
             "图样"
         );
-        tier.put(ChainHash::new(0), buf).expect("驻留");
     }
 
     #[tokio::test]

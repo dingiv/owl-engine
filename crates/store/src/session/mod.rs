@@ -181,7 +181,7 @@ pub struct BankPlan {
 ///
 /// `positioned` 是查询时的会话事实：gapped 链或本 turn 带位置洞。调用方据此
 /// 决定是否采用 session-local 快路；`common` 只用于诊断日志，不参与复用面。
-pub struct SessionPrefixHit {
+pub(crate) struct SessionPrefixHit {
     /// 内容树 / session-local 合并后的块命中。
     pub hit: crate::ChainHit,
     /// 两个账域召回面（KV + 快照）。
@@ -448,6 +448,33 @@ fn check_stage_accounting(plan: &BankPlan) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// **把历史块身份映射成载体槽表**（缺块 = cache miss ⇒ `None`）。
+///
+/// `Host` / `Disk` 都是可回灌载体，槽位留 `None`；只有 `Unknown` 表示旧账
+/// 已不接内容树，整条旧链不可复用。其余错误上抛。
+fn full_chain_slots(
+    session: u64,
+    hashes: &[crate::ChainHash],
+    mut carrier: impl FnMut(crate::ChainHash) -> crate::StoreResult<crate::Carrier>,
+) -> Result<Option<Vec<Option<u32>>>> {
+    let mut slots: Vec<Option<u32>> = Vec::with_capacity(hashes.len());
+    for (i, h) in hashes.iter().enumerate() {
+        match carrier(*h) {
+            Ok(crate::Carrier::Device(slot)) => slots.push(Some(slot)),
+            Ok(crate::Carrier::Host) | Ok(crate::Carrier::Disk) => slots.push(None),
+            Err(crate::StoreError::Unknown(_)) => {
+                owl_shared::log_warn!(
+                    "img-evict",
+                    "full-chain 缺块:session={session:#x} block={i} hash={h:?} ⇒ None（回退前缀复用/重算）"
+                );
+                return Ok(None);
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(Some(slots))
 }
 
 impl Store {
@@ -1459,6 +1486,85 @@ impl Store {
         Ok(self.sessions.session(sid)?.first_divergence(prompt))
     }
 
+    /// **旧会话整链命中**（image-gap 专用）：把会话 `block_hashes[..old_blocks]`
+    /// 逐块映射成载体槽表；`Host`/`Disk` 留 `None` 交给回灌，缺块/会话不在账
+    /// 返回 `None`（调用方回退普通前缀或重算）。
+    pub fn full_session_chain_hit(
+        &self,
+        session: u64,
+        old_blocks: usize,
+    ) -> Result<Option<crate::ChainHit>> {
+        let Some(s) = self.sessions.get(session) else {
+            return Ok(None);
+        };
+        if s.block_hashes.len() < old_blocks {
+            owl_shared::log_warn!(
+                "img-evict",
+                "full-chain 不足:session={session:#x} old_blocks={old_blocks} block_hashes={} ⇒ None",
+                s.block_hashes.len()
+            );
+            return Ok(None);
+        }
+        let hashes = &s.block_hashes[..old_blocks];
+        let Some(slots) = full_chain_slots(session, hashes, |h| self.core.carrier_of(h))? else {
+            return Ok(None);
+        };
+        Ok(Some(crate::ChainHit {
+            matched_blocks: old_blocks,
+            slots,
+            hashes: hashes.to_vec(),
+        }))
+    }
+
+    /// **按新 prompt 重算链身份**（image leave-gap 专用）。
+    ///
+    /// 从 `prefix_pages` 个旧链身份（`prefix_tail` = 其尾哈希）起步，对
+    /// `recompute` 范围内每一页按 `prompt_ids` / 逐块 `tags` 推进身份链；
+    /// 返回按页号升序的新身份。范围必须从 `prefix_pages` 起且不越过 prompt。
+    pub fn recompute_chain_hashes(
+        &self,
+        prefix_pages: usize,
+        prefix_tail: crate::ChainHash,
+        page: usize,
+        prompt_ids: &[u32],
+        tags: &[crate::BlockTag],
+        recompute: std::ops::Range<usize>,
+    ) -> crate::StoreResult<Vec<crate::ChainHash>> {
+        if page == 0
+            || recompute.start != prefix_pages
+            || recompute.start > recompute.end
+            || recompute.end.saturating_mul(page) > prompt_ids.len()
+        {
+            return Err(crate::StoreError::Invariant(format!(
+                "recompute_chain_hashes: 非法范围 prefix={prefix_pages} range={recompute:?} page={page} tokens={}",
+                prompt_ids.len()
+            )));
+        }
+        let mut cur = crate::kv::ChainCursor::new();
+        if prefix_pages > 0 {
+            cur.seed(prefix_pages, prefix_tail);
+        }
+        let mut out = Vec::with_capacity(recompute.end - recompute.start);
+        for idx in recompute {
+            let lo = idx * page;
+            let h = cur
+                .advance(
+                    page,
+                    &prompt_ids[lo..lo + page],
+                    idx + 1,
+                    tags.get(idx..).unwrap_or(&[]),
+                )
+                .ok_or_else(|| {
+                    crate::StoreError::Invariant(format!(
+                        "recompute_chain_hashes: 游标推进失败(idx={idx}, page={page}, tokens={})",
+                        prompt_ids.len()
+                    ))
+                })?;
+            out.push(h);
+        }
+        Ok(out)
+    }
+
     /// 同会话本地链命中（只读；身份账不齐 = None）。
     pub fn session_local_chain_hit(
         &self,
@@ -1627,13 +1733,22 @@ impl Store {
 
     /// **MoE 专家账初始化**（boot；engine 建完 bank 后如实上报）。
     ///
-    /// `geom` = 层数/每层 E/显存槽 K/单专家字节；`placement[l]` = 该层槽 i 上的专家。
-    /// 账本供 MoE 审计对账使用。
+    /// 几何由实测事实给出（层数 / 每层 E / 显存槽 K / 单专家字节）；
+    /// `placement[l]` = 该层槽 i 上的专家。账本供 MoE 审计对账使用。
     pub fn moe_init(
         &mut self,
-        geom: crate::moe::MoeGeom,
+        layers: usize,
+        experts: usize,
+        slots: usize,
+        expert_bytes: usize,
         placement: &[Vec<u32>],
     ) -> Result<crate::moe::MoeCensus> {
+        let geom = crate::moe::MoeGeom {
+            layers,
+            experts,
+            slots,
+            expert_bytes,
+        };
         let mut m = crate::moe::MoeResidency::new(geom)?;
         if placement.len() != geom.layers {
             return Err(ModelError::EngineInvariant {
@@ -1659,10 +1774,45 @@ impl Store {
     }
 
     /// 喂一次采样（engine 从 host-mapped `stat` 读出来；**零 D2H**）。
-    pub fn moe_audit_record(&mut self, s: crate::moe::audit::MoeAuditSample) {
-        if let Some(a) = self.moe_audit.as_mut() {
-            a.record(s);
-        }
+    ///
+    /// `evict_ring` = 内核事件环原字 `(step, in_expert, out_expert,
+    /// out_lastuse, kind)`；`kind` 字面值 0/1/2 = 空闲槽改嫁 / LRU / 多波覆盖，
+    /// 其它值按未知种类保留（不静默归并）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_audit_record(
+        &mut self,
+        turn: u64,
+        step: u64,
+        layer: usize,
+        miss: u32,
+        hot: &[u32],
+        evict_total: u32,
+        evict_ring: &[(u32, u32, u32, u32, u32)],
+    ) {
+        let Some(a) = self.moe_audit.as_mut() else {
+            return;
+        };
+        let ring = evict_ring
+            .iter()
+            .map(|&(step, in_expert, out_expert, out_lastuse, word)| {
+                crate::moe::audit::MoeMove {
+                    step,
+                    in_expert,
+                    out_expert,
+                    out_lastuse,
+                    kind: crate::moe::audit::MoeMoveKind::from_word(word),
+                }
+            })
+            .collect();
+        a.record(crate::moe::audit::MoeAuditSample {
+            turn,
+            step,
+            layer,
+            miss,
+            hot: hot.to_vec(),
+            evict_total,
+            evict_ring: ring,
+        });
     }
 
     /// 摘要 + 判定一行（审计面唯一出口）。

@@ -689,6 +689,7 @@ pub fn resolve(req: OpReq) -> KernelPick {
         "elems.moe_wait_flag_u32" => elems::moe_wait_flag_u32(),
         "elems.moe_cpu_publish_f32" => elems::moe_cpu_publish(),
         "elems.moe_cpu_wait_u32" => elems::moe_cpu_wait(),
+        "elems.moe_paged_hit_slots_f32" => elems::moe_paged_hit_slots(ax(0)),
         "elems.moe_paged_prefill_publish_f32" => elems::moe_paged_prefill_publish(),
         "elems.moe_paged_select_cpu_f32" => elems::moe_paged_select_cpu(),
         "elems.moe_quant_act_i8_row_host_f16" => elems::moe_quant_act_i8_row_host(ax(0), ax(1)),
@@ -5816,6 +5817,16 @@ pub mod elems {
         KernelPick::of::<crate::ops::elems::MoePagedSlotIdsF32>(Shape {
             grid: (if single { 1 } else { n.div_ceil(256) as u32 }, 1, 1),
             block: (if single { 1024 } else { 256 }, 1, 1),
+            smem: 0,
+        })
+    }
+
+    /// `owl_moe_paged_hit_slots_f32`：masked route id → resident 槽；miss=哨兵 k。
+    pub fn moe_paged_hit_slots(n: usize) -> KernelPick {
+        assert!(n >= 1, "MoE paged hit_slots 要求 n>=1");
+        KernelPick::of::<crate::ops::elems::MoePagedHitSlotsF32>(Shape {
+            grid: (n.div_ceil(256) as u32, 1, 1),
+            block: (256, 1, 1),
             smem: 0,
         })
     }

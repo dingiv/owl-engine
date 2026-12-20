@@ -2456,13 +2456,13 @@ impl KernelSpec for MoeCpuPublish {
     const PARAMS: &'static [Param] = &[
         Param::t_in("ids", Dtype::F32, 1),
         Param::t_in("weights", Dtype::F32, 1),
-        Param::t_in("page", Dtype::U32, 1),
         Param::t_in("res_slot", Dtype::U32, 1),
         Param::t_in("res_expert", Dtype::U32, 1),
         Param::i32("slots"),
         Param::t_in("dep", Dtype::U32, 1),
         Param::t_in("x", Dtype::F16, 2),
         Param::t_out("masked", Dtype::F32, 1),
+        Param::t_inout("stat", Dtype::U32, 1),
         Param::t_inout("h_expert", Dtype::U32, 1),
         Param::t_inout("h_row", Dtype::U32, 1),
         Param::t_inout("h_weight", Dtype::F32, 1),
@@ -2473,16 +2473,37 @@ impl KernelSpec for MoeCpuPublish {
         Param::i32("k"),
         Param::i32("t"),
         Param::i32("h"),
-        Param::i32("gpu_experts"),
         Param::i32("experts"),
-        Param::i32("max_cpu"),
-        Param::i32("static_mask"),
     ];
     const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
     const DETERMINISM: Determinism = Determinism::Deterministic;
 }
 
 pub static MOE_CPU_PUBLISH: KernelMeta = meta_of::<MoeCpuPublish>();
+
+/// `owl_moe_paged_hit_slots_f32` —— decode masked route id → resident 槽；
+/// miss/CPU entry 写哨兵 `k` 且 weight=0。
+pub struct MoePagedHitSlotsF32;
+
+#[kernel_tags("dom.elem", "role.elem", "phase.decode")]
+impl KernelSpec for MoePagedHitSlotsF32 {
+    const ENTRY: &'static str = "owl_moe_paged_hit_slots_f32";
+    const SRC: &'static str = "cu/elems/moe_paged.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("ids", Dtype::F32, 1),
+        Param::t_in("weights", Dtype::F32, 1),
+        Param::t_in("res_slot", Dtype::U32, 1),
+        Param::t_in("res_expert", Dtype::U32, 1),
+        Param::t_out("out_ids", Dtype::F32, 1),
+        Param::t_inout("out_w", Dtype::F32, 1),
+        Param::i32("n"),
+        Param::i32("k"),
+        Param::i32("e"),
+    ];
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+
+pub static MOE_PAGED_HIT_SLOTS_F32: KernelMeta = meta_of::<MoePagedHitSlotsF32>();
 
 /// `owl_moe_cpu_wait_u32` —— graph 内等 host-mapped `done >= req`。
 /// `dep` 只建立执行边（hit GEMM 之后再等），不读。

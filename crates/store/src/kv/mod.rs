@@ -38,7 +38,8 @@ pub(crate) mod slot;
 pub(crate) mod store;
 pub(crate) mod tree;
 
-pub use chain::{BlockTag, ChainCursor};
+pub use chain::BlockTag;
+pub(crate) use chain::ChainCursor;
 pub(crate) use chain::hash_block;
 pub use store::KvStore;
 pub(crate) use store::{CacheUpdate, KvDiag, KvStats, TreeAccount};

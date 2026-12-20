@@ -27,11 +27,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         // - `Touch` ⇒ 同键已在账:照常重拍(内容刷新),不占新格;
         // - `Transient` / 无会话归属 / `session_cap=0` ⇒ `Add`(旧行为)。
         //
-        // 快照准入只按角色优先级，不按活跃会话点名保护。
-        let policy = owl_store::SnapAdmitPolicy {
-            session_cap: self.boot.cfg.knobs.snap_session_cap,
-            session_device_cap: self.boot.cfg.knobs.snap_session_device_cap,
-        };
+        // 快照准入策略由 store 自己的 SnapPlanCfg 持有；这里只传保护面。
         // 活跃 turn 的最新恢复点不能被同会话的 Replace 顶掉。
         let mut protect_admit: Vec<owl_store::SnapKey> = Vec::new();
         if let Ok(act) = self.ingress.active_turn() {
@@ -41,7 +37,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         }
         match self
             .store
-            .admit_snap(sid, key, durability, policy, &protect_admit)
+            .admit_snap(sid, key, durability, &protect_admit)
         {
             owl_store::SnapAdmit::Add => {
                 owl_shared::metrics::with_metrics_store(|m| {
@@ -64,15 +60,30 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                 return Ok(false);
             }
             owl_store::SnapAdmit::Replace(victim) => {
+                // **Transient 捕获绝不为腾准入位下沉/丢弃 Durable**：
+                // 瞬态只是 rollback 加速面，宁可跳过本次捕获。
+                if durability == owl_store::SnapDurability::Transient
+                    && self.store.snap_durability(victim)
+                        == Some(owl_store::SnapDurability::Durable)
+                {
+                    owl_shared::metrics::with_metrics_store(|m| {
+                        m.counter_add("snap.admit.transient.skip_durable", 1, file!(), line!());
+                    });
+                    return Ok(false);
+                }
                 owl_shared::metrics::with_metrics_store(|m| {
                     m.counter_add("snap.admit.replace", 1, file!(), line!());
                 });
-                // capture 在请求关键路径上：只出账腾位，不做 D2H/写盘（TTFT 红线）。
-                self.displace_snap_for_admit(sid, victim, false).await?;
+                // Durable 必须先下沉保内容（4 槽档布局锚点不能逐空）；Transient 直接丢。
+                self.displace_snap_for_admit(sid, victim).await?;
             }
         }
         let slot = match self
-            .try_snap_ensure_slot(key, role == owl_store::SnapRole::Tail)
+            .try_snap_ensure_slot(
+                key,
+                role == owl_store::SnapRole::Tail,
+                Some(durability),
+            )
             .await?
         {
             Some(slot) => slot,
@@ -214,7 +225,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
     #[cfg(test)]
     pub(crate) async fn snap_ensure_slot(&mut self, key: owl_store::SnapKey) -> Result<u32> {
         let out = self
-            .store_hook(crate::mem::StoreHook::state_slot(key, false))
+            .store_hook(crate::mem::StoreHook::state_slot(key, false, None))
             .await?;
         out.state_slot.ok_or_else(|| ModelError::EngineInvariant {
             what: format!("Acquire(State::Slot) 未返回快照槽: {key:?}"),

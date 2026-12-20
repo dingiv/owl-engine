@@ -401,6 +401,23 @@ impl CpuFace {
         Ok(())
     }
 
+    /// **块内字节写落地**（声明 dtype 解码；`write_bytes_on` / deferred 共用）。
+    fn write_bytes_at(
+        &mut self,
+        dst: &Bytes,
+        offset_bytes: usize,
+        data: &[u8],
+    ) -> Result<(), ModelError> {
+        self.capture_guard("write_bytes_on")?;
+        let dtype = self.decl_dtype(dst.id);
+        let range = self.slots_at(dst.id, offset_bytes, data.len(), "write_bytes_on")?;
+        let v = self
+            .blocks
+            .get_mut(&dst.id)
+            .ok_or(ModelError::DeadBlock { id: dst.id })?;
+        decode_into(dtype, data, &mut v.f32[range])
+    }
+
     /// 捕获窗守卫:窗内只放行 `alloc` + `launch`(与 GPU server 的 reject 表
     /// **同一条契约** —— mock 不放宽捕获语义,否则测不出引擎的窗内违规)。
     fn capture_guard(&self, what: &str) -> Result<(), ModelError> {
@@ -1285,6 +1302,34 @@ impl DeviceClient for CpuFace {
         }
         v.f32[offset_elems..end].copy_from_slice(data);
         Ok(())
+    }
+
+    /// **块内字节写**（CPU 面 = 按声明 dtype 解码落地；无流，直接完成）。
+    ///
+    /// 对应 GPU 的 `HtodChunk`：GDN/FI 序列表按 chunk 覆写持久槽走这里。
+    /// 缺省 trait 实现会响亮拒（而非降级成 `write_block_f32`，后者对
+    /// `Dtype::F32` 账块会把 U32 位型当数值写反）。
+    fn write_bytes_on(
+        &mut self,
+        _stream: UpStream,
+        dst: &Bytes,
+        offset_bytes: usize,
+        data: Vec<u8>,
+    ) -> impl std::future::Future<Output = Result<(), ModelError>> + Send {
+        let res = self.write_bytes_at(dst, offset_bytes, &data);
+        async move { res }
+    }
+
+    /// **延迟 ack 写**（CPU 面同步完成 ⇒ ready future；语义等价 `write_bytes_on`）。
+    fn write_bytes_on_deferred(
+        &mut self,
+        _stream: UpStream,
+        dst: &Bytes,
+        offset_bytes: usize,
+        data: Vec<u8>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ModelError>> + Send>> {
+        let res = self.write_bytes_at(dst, offset_bytes, &data);
+        Box::pin(async move { res })
     }
 
     /// 块清零(按**声明 dtype** 口径折算元素;越界/非整除 = 响亮拒)

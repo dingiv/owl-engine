@@ -36,7 +36,7 @@
 //! 准入走 `StoreCore::plan_admission → commit_admission`，增长复用 `ActiveTurn.grant`。
 //! `Capacity` 只做保洁/腾位，不碰票。
 
-use owl_store::{Applied, ChainHash, Need, Protected, SnapKey};
+use owl_store::{Applied, ChainHash, Need, Protected, SnapDurability, SnapKey};
 
 /// 顶层三钩子。
 #[derive(Clone, Debug)]
@@ -79,6 +79,9 @@ pub(crate) enum StateAcquire {
         key: SnapKey,
         /// 是否允许替换当前 turn 的旧 last_snap（仅 capture 路径为 true）。
         allow_supersede: bool,
+        /// `Some` = capture 及本次拍摄的耐久档；`None` = restore/就位。
+        /// capture 必须按档位选受害者：Transient 捕获绝不下沉/丢弃 Durable。
+        capture: Option<SnapDurability>,
     },
 }
 
@@ -205,10 +208,15 @@ impl StoreHook {
         })
     }
 
-    pub(crate) fn state_slot(key: SnapKey, allow_supersede: bool) -> Self {
+    pub(crate) fn state_slot(
+        key: SnapKey,
+        allow_supersede: bool,
+        capture: Option<SnapDurability>,
+    ) -> Self {
         Self::Acquire(Acquire::State(StateAcquire::Slot {
             key,
             allow_supersede,
+            capture,
         }))
     }
 
@@ -295,7 +303,7 @@ mod label_tests {
         );
         let key = SnapKey::at_boundary(ChainHash::new(0xA1));
         assert_eq!(
-            StoreHook::state_slot(key, true).label(),
+            StoreHook::state_slot(key, true, None).label(),
             "acquire.state.slot"
         );
         assert_eq!(

@@ -42,36 +42,6 @@ pub(crate) fn prefill_tail_merge_for(chunk_cfg: usize) -> usize {
 
 type Result<T> = std::result::Result<T, ModelError>;
 
-/// **把会话的整链身份映射成 carrier 槽表**（image leave-gap 专用）。
-///
-/// `block_hashes` 是历史身份快照，块可能已被淘汰 / 重启丢账：
-/// - 缺块（`Unknown`）= **cache miss**，返回 `None` 让调用方回退普通前缀
-///   复用或 fresh 重算 —— 绝不把“缓存没命中”升级成 turn 失败；
-/// - `Host` / `Disk` 都是可回灌载体（`store_load` 先盘→宿主再上设备），
-///   槽位留 `None`，由 `pending_loads` 在 begin 统一召回。
-fn full_chain_slots(
-    session: u64,
-    hashes: &[owl_store::ChainHash],
-    mut carrier: impl FnMut(owl_store::ChainHash) -> owl_store::StoreResult<owl_store::Carrier>,
-) -> Result<Option<Vec<Option<u32>>>> {
-    let mut slots: Vec<Option<u32>> = Vec::with_capacity(hashes.len());
-    for (i, h) in hashes.iter().enumerate() {
-        match carrier(*h) {
-            Ok(owl_store::Carrier::Device(slot)) => slots.push(Some(slot)),
-            Ok(owl_store::Carrier::Host) | Ok(owl_store::Carrier::Disk) => slots.push(None),
-            Err(owl_store::StoreError::Unknown(_)) => {
-                owl_shared::log_warn!(
-                    "img-evict",
-                    "full-chain 缺块:session={session:#x} block={i} hash={h:?} ⇒ None（回退前缀复用/重算）"
-                );
-                return Ok(None);
-            }
-            Err(e) => return Err(e.into()),
-        }
-    }
-    Ok(Some(slots))
-}
-
 /// **合批候选**（本拍可批的一路）。
 ///
 /// - `idx` = `turns.active` 下标（`spec_row_of` 的入参）；
@@ -427,7 +397,21 @@ pub(crate) fn prefill_step_chunk_msg(
     // `prompt_end` 拍快照；有界小尾巴跳过对齐时本轮本来就不拍尾快照，
     // 留到累计 >4 页再对齐。否则 42 tok 的 append 会被强切成 32+10。
     let end = fed + step;
-    if let Some(&b) = hard_snaps.iter().find(|&&b| b > fed && b < end) {
+    if let Some(b) = hard_snaps.iter().enumerate().find_map(|(i, &b)| {
+        if b <= fed || b >= end {
+            return None;
+        }
+        // 图锚点成对出现（[起点, 前一页]）：两点相距一页且都在同一块内时，
+        // 精确起点优先；先切前一页只会多一个 32-token 小 chunk（深上下文
+        // 每小 chunk ~0.3-0.6s）。只有起点跨出本块时才保留前一页兜底。
+        if hard_snaps
+            .get(i + 1)
+            .is_some_and(|&next| next > b && next <= end && next - b <= page)
+        {
+            return None;
+        }
+        Some(b)
+    }) {
         return Some(b - fed);
     }
     // 消息边界：只在**正常步长内部**提前切，不扩大 step。
@@ -442,12 +426,22 @@ pub(crate) fn prefill_step_chunk_msg(
     if !msg_snaps.is_empty() && !skip_tail_align {
         let lower = fed.saturating_add(min_span);
         let end = fed + step;
+        // **尾页守护带**：离链尾页边界 < 512 tok 的布局点不再单独切块。
+        // 交付尾快照只需要链尾页边界那一张；agent 尾部常连续多个消息边界
+        // （助手/工具/新图），逐个切会把 1k 级后缀打成 4~5 个小 chunk，
+        // 在 145k 深度上下文下每块固定税 ~0.2-0.3s ⇒ TTFT 2.6-3.0s。
+        // 中间点跳过捕获只留空布局位，后续轮次清账/重选可自愈；
+        // 硬快照点（可删图锚点）不受此限制（下方优先匹配）。
+        const TAIL_SNAP_GUARD: usize = 512;
+        let tail_page = if page > 0 { prompt_len / page * page } else { 0 };
         // `b > fed` 是硬条件：上一块恰好在消息边界结束时，本块 fed 就等于
         // 该点；再切一次会得到 step=0（零元素 prefill ⇒ 算子准入失败）。
-        if let Some(&b) = msg_snaps
-            .iter()
-            .find(|&&b| b > fed && b >= lower && b < end)
-        {
+        if let Some(&b) = msg_snaps.iter().find(|&&b| {
+            b > fed
+                && b >= lower
+                && b < end
+                && !(tail_page > b && tail_page - b <= TAIL_SNAP_GUARD)
+        }) {
             step = b - fed;
         }
     }
@@ -903,10 +897,17 @@ impl<D: DeviceClient> Engine<D> {
         };
         // **位置压实判定**（图片 leave-gap 的位置空洞用尽；2026-11-08）。
         //
-        // 只看位置高水位：`pos_hi + max_new >= pos_cap` ⇒ 本 turn 不再走
-        // leave-gap（这次不秒回），而是**重置位置账 + 冷灌**。`pos_cap =
-        // max_context_length + gap 预留`；正常（非 gap）会话 pos_hi = n_tokens ≤ max_context_length，
-        // 永远不会触发。
+        // 只看位置高水位：`pos_hi + max_new >= max_context_length` ⇒ 本 turn
+        // **重置位置账 + 冷灌紧凑位置**，而不是带着历史 gap 继续跑。
+        //
+        // **上限必须是模型原生上下文（max_context_length），不能是 rope 表长
+        // (max_context + gap 预留)**（2026-12-18 8135 定谳）：gap 预留的位置
+        // 已经超出模型 max_position_embeddings（262144），喂进 attention 会让
+        // 模型在长思考中途退化成乱码（同模型 vLLM 每请求固定 0..N 位置则正常）；
+        // 原实现按 393216 判，turn7 pos_hi≈357k 仍放行 ⇒ 模型乱语；turn9/10
+        // 到 360960 才撞 rope 越界被拒。正常紧凑会话（含无洞图像）pos_hi ≤
+        // n_tokens−1 且 token 预算保证 pos_hi+max_new < max_context_length ⇒
+        // `needs_consolidation` 恒 false，行为不变。
         let consolidate = {
             let pos_hi = turn
                 .positions
@@ -915,13 +916,15 @@ impl<D: DeviceClient> Engine<D> {
                 .copied()
                 .max()
                 .unwrap_or(-1);
-            let pos_cap = self
-                .boot
-                .cfg
-                .max_context_length_tokens
-                .saturating_add(self.boot.cfg.knobs.gap_reserve);
-            turn.positions_gap
-                && crate::sched::turn::needs_consolidation(pos_hi, turn.spec.max_new, pos_cap)
+            let pos_cap = self.boot.cfg.max_context_length_tokens;
+            // **只看高水位，不依赖 positions_gap 标记**：leave-gap 会话在
+            // “纯追加”轮会丢掉 per-turn gap 标志（`positions_after_splice`
+            // 只在分歧/删除时置 true），但旧位置洞仍留在会话 positions 里；
+            // 若按标志门控，高水位到顶也不会压实 ⇒ 下一 turn 直接撞 rope 表长
+            // （2026-12-18 8135 turn9/10 实测 pos_hi=360960 + max_new=32768 ≥
+            // 393216）。正常紧凑文本（含无洞图像序列）pos_hi 远低于 pos_cap，
+            // `needs_consolidation` 恒 false，行为不变。
+            crate::sched::turn::needs_consolidation(pos_hi, turn.spec.max_new, pos_cap)
         };
         let mut turn = turn;
         if consolidate {
@@ -949,18 +952,24 @@ impl<D: DeviceClient> Engine<D> {
                 turn.session_id,
                 turn.positions.iter().flat_map(|p| p.iter()).copied().max().unwrap_or(-1),
                 turn.prompt_ids.len(),
-                self.boot.cfg.max_context_length_tokens.saturating_add(self.boot.cfg.knobs.gap_reserve)
+                self.boot.cfg.max_context_length_tokens
             );
             owl_shared::metrics::with_metrics_store(|m| {
                 m.counter_add("img_evict.consolidate", 1, file!(), line!());
             });
         }
 
-        // **硬护栏**：本 turn 用到的位置必须落在 rope 表内（核里对 pos 无边界
-        // 检查 —— `rope_f32.cu` 直接 `cos_t[p*half]`）。表长 = max(模型原生,
-        // max_context_length + gap 预留)；压实后 pos_hi 是紧凑坐标，正常远低于表长。
+        // **硬护栏**：本 turn 用到的位置必须落在模型原生上下文内（同时也是
+        // rope 表合法域）。压实后 pos_hi 是紧凑坐标；用 max_context_length 而非
+        // 扩展表长，防止再次把超训练位置喂给模型。
         {
-            let table = self.device.dev.boot.rope.max_pos();
+            let table = self
+                .device
+                .dev
+                .boot
+                .rope
+                .max_pos()
+                .min(self.boot.cfg.max_context_length_tokens);
             let pos_hi = turn
                 .positions
                 .iter()
@@ -1524,37 +1533,6 @@ impl<D: DeviceClient> Engine<D> {
     /// **leave-gap 删除计划**(纯 host):摘掉被删图像页,保留前缀/后缀页,
     /// **不转 K、不移动幸存 token 的 position**。快照只换边界身份(元数据),
     /// 内容仍是同一份 GDN 状态/K。
-    /// **旧会话整链 hit**（image-gap 专用）：共享树命中只到第一张图之前，
-    /// 但会话 `block_hashes` 仍是整条旧链；用 carrier 把后缀槽一并取回。
-    fn full_session_chain_hit(
-        &self,
-        session: u64,
-        old_blocks: usize,
-    ) -> Result<Option<owl_store::ChainHit>> {
-        let Ok(block_hashes) = self.store.session_block_hashes(session) else {
-            return Ok(None);
-        };
-        if block_hashes.len() < old_blocks {
-            owl_shared::log_warn!(
-                "img-evict",
-                "full-chain 不足:session={:#x} old_blocks={} block_hashes={} ⇒ None",
-                session,
-                old_blocks,
-                block_hashes.len()
-            );
-            return Ok(None);
-        }
-        let hashes = &block_hashes[..old_blocks];
-        let Some(slots) = full_chain_slots(session, hashes, |h| self.store.carrier_of(h))? else {
-            return Ok(None);
-        };
-        Ok(Some(owl_store::ChainHit {
-            matched_blocks: old_blocks,
-            slots,
-            hashes: hashes.to_vec(),
-        }))
-    }
-
     fn plan_image_leave_gap(
         &mut self,
         turn: &crate::sched::turn::Turn,
@@ -1672,7 +1650,7 @@ impl<D: DeviceClient> Engine<D> {
             }
         };
         if hit.matched_blocks < old.len() / page {
-            if let Some(full) = self.full_session_chain_hit(turn.session_id, old.len() / page)? {
+            if let Some(full) = self.store.full_session_chain_hit(turn.session_id, old.len() / page)? {
                 hit = full;
             }
         }
@@ -1736,28 +1714,28 @@ impl<D: DeviceClient> Engine<D> {
             &turn.img_spans,
             &turn.positions,
         );
-        let mut cur = owl_store::ChainCursor::new();
-        if a_blocks > 0 {
-            cur.seed(a_blocks, hit.hashes[a_blocks - 1]);
-        }
+        let seed_tail = if a_blocks > 0 {
+            hit.hashes[a_blocks - 1]
+        } else {
+            owl_store::ChainHash::new(0)
+        };
         let mut new_hashes: Vec<owl_store::ChainHash> = hit.hashes[..a_blocks].to_vec();
+        new_hashes.extend(self.store.recompute_chain_hashes(
+            a_blocks,
+            seed_tail,
+            page,
+            &turn.prompt_ids,
+            &new_tags,
+            a_blocks..a_blocks + keep,
+        )?);
+        let tail_hash = *new_hashes.last().unwrap_or(&seed_tail);
         let mut boundary_new: Option<owl_store::SnapKey> = None;
         let mut rekeyed = 0usize;
         let mut disk_ops: Vec<SnapDiskOp> = Vec::new();
         let mut snap_rekeys: Vec<ImageSnapRekey> = Vec::new();
         let mut drop_keys: Vec<owl_store::SnapKey> = Vec::new();
         for i in 0..keep {
-            let lo = (a_blocks + i) * page;
-            let h = cur
-                .advance(
-                    page,
-                    &turn.prompt_ids[lo..],
-                    a_blocks + i + 1,
-                    new_tags.get(a_blocks + i..).unwrap_or(&[]),
-                )
-                .ok_or_else(|| ModelError::EngineInvariant {
-                    what: format!("leave-gap:新链哈希推进失败(块 {})", a_blocks + i),
-                })?;
+            let h = new_hashes[a_blocks + i];
             let k_old = owl_store::SnapKey::at_boundary(hit.hashes[b_blocks + i]);
             let k_new = owl_store::SnapKey::at_boundary(h);
             new_hashes.push(h);
@@ -1896,7 +1874,7 @@ impl<D: DeviceClient> Engine<D> {
             b: del.b,
             rekeyed,
             cached_len,
-            tail_hash: cur.tail(),
+            tail_hash,
             restore_key: Some(restore_key),
             snap_disk: disk_ops,
             snap_rekeys,
@@ -2018,7 +1996,7 @@ impl<D: DeviceClient> Engine<D> {
         // 用旧会话身份 + carrier 重建**整条旧链**的 hit，PageMap 才能把
         // 删除点之后的后缀映射到新链；否则只剩 66k 可复用，TTFT 10s。
         if hit.matched_blocks < old_blocks {
-            if let Some(full) = self.full_session_chain_hit(turn.session_id, old_blocks)? {
+            if let Some(full) = self.store.full_session_chain_hit(turn.session_id, old_blocks)? {
                 hit = full;
             }
         }
@@ -2095,25 +2073,20 @@ impl<D: DeviceClient> Engine<D> {
         );
         // 新链身份：第一段删除之前沿用旧 hash；之后按新 prompt 页重算。
         let prefix_pages = layout.hash_prefix_pages();
+        let seed_tail = if prefix_pages > 0 {
+            hit.hashes[prefix_pages - 1]
+        } else {
+            owl_store::ChainHash::new(0)
+        };
         let mut hashes: Vec<owl_store::ChainHash> = hit.hashes[..prefix_pages].to_vec();
-        let mut cur = owl_store::ChainCursor::new();
-        if prefix_pages > 0 {
-            cur.seed(prefix_pages, hit.hashes[prefix_pages - 1]);
-        }
-        for new_idx in layout.hash_recompute_pages() {
-            let lo = new_idx * page;
-            let h = cur
-                .advance(
-                    page,
-                    &turn.prompt_ids[lo..],
-                    new_idx + 1,
-                    new_tags.get(new_idx..).unwrap_or(&[]),
-                )
-                .ok_or_else(|| ModelError::EngineInvariant {
-                    what: format!("多段 leave-gap:新链哈希推进失败(块 {new_idx})"),
-                })?;
-            hashes.push(h);
-        }
+        hashes.extend(self.store.recompute_chain_hashes(
+            prefix_pages,
+            seed_tail,
+            page,
+            &turn.prompt_ids,
+            &new_tags,
+            layout.hash_recompute_pages(),
+        )?);
         debug_assert_eq!(hashes.len(), used_len, "PageMap:hashes 必须与表等长");
 
         // 表 + 快照重挂：只处理 used_len 以内的幸存页；旧链尾在 release_chains。
@@ -2709,13 +2682,9 @@ impl<D: DeviceClient> Engine<D> {
         }
         // 前缀缓存匹配 + 复用面裁剪一次完成（store 唯一产地）。
         let owl_store::TurnPrefixStartPlan {
-            candidate:
-                owl_store::SessionPrefixHit {
-                    hit,
-                    recall,
-                    positioned,
-                    common: _,
-                },
+            hit,
+            recall,
+            positioned,
             reuse_blocks: m_raw,
             reuse_dev_blocks: _,
             state_free,
@@ -3939,10 +3908,25 @@ mod prefill_tail_merge_tests {
             prefill_step_chunk_msg(7680, 8244, 512, 1024, page, &[8192], &[], 0),
             Some(544)
         );
-        // 尾块 > 1024 时仍按消息边界切（大段尾块的快照收益值得多一块）。
+        // 尾块 > 1024 时仍按消息边界切（大段尾块的快照收益值得多一块）；
+        // 但离链尾页边界 < 512 的布局点由尾页守护带跳过（下图同形）。
         assert_eq!(
-            prefill_step_chunk_msg(1024, 2400, 512, 1024, page, &[2200], &[], 0),
-            Some(1176)
+            prefill_step_chunk_msg(1024, 2400, 512, 1024, page, &[1824], &[], 0),
+            Some(800)
+        );
+        assert_eq!(
+            prefill_step_chunk_msg(
+                145344,
+                146604,
+                1024,
+                128,
+                page,
+                &[146240, 146560],
+                &[],
+                0
+            ),
+            Some(1024),
+            "离尾页 <512 的 146240/146560 不得把后缀打成小 chunk"
         );
         // 空点集 = 旧行为。
         assert_eq!(
@@ -3975,6 +3959,11 @@ mod prefill_tail_merge_tests {
         assert_eq!(
             prefill_step_chunk_msg(9728, 12000, 512, 0, page, &[9920], &[9792], 0),
             Some(64)
+        );
+        // 成对硬点（prev-page, 起点）相距 ≤1 页：取精确起点，不先切前一页。
+        assert_eq!(
+            prefill_step_chunk_msg(0, 300, 1024, 0, page, &[], &[64, 96], 0),
+            Some(96)
         );
         // 已过 / 等于 fed / 超出 step 的硬点都忽略（不产生 step=0）。
         assert_eq!(
@@ -4017,28 +4006,3 @@ mod prefill_tail_merge_tests {
     }
 }
 
-#[cfg(test)]
-mod full_chain_slots_tests {
-    use super::*;
-
-    /// 缺块 = cache miss，不能把 `Unknown` 上抛成 turn 失败。
-    #[test]
-    fn missing_block_is_cache_miss() {
-        let missing = owl_store::ChainHash::new(0xDEAD_BEEF_DEAD_BEEF);
-        let got = full_chain_slots(0, &[missing], |_| {
-            Err(owl_store::StoreError::Unknown("missing".into()))
-        })
-        .expect("缺块不是 Engine 错误");
-        assert!(got.is_none(), "缺块时整链 hit 必须不可用");
-    }
-
-    /// Host/Disk 是可回灌载体，必须映射成占位槽而不是“不可用”。
-    #[test]
-    fn host_and_disk_are_pending_slots() {
-        let h = owl_store::ChainHash::new(7);
-        for carrier in [owl_store::Carrier::Host, owl_store::Carrier::Disk] {
-            let got = full_chain_slots(0, &[h], |_| Ok(carrier)).expect("载体查询");
-            assert_eq!(got, Some(vec![None]), "carrier={carrier:?}");
-        }
-    }
-}

@@ -429,8 +429,8 @@ struct AdaptiveState {
 /// 缓存策略常数：新换入的 hot expert 至少钉住 32 个 decode/verify 轮
 ///（约一个 128-token turn）；换出的冷 expert 16 轮内不再回换。
 /// 保护期/冷却期都按 `AdaptiveState::round`（每轮自增）计，而不是按重排次数。
-const ADAPT_PROTECT_ROUNDS: u32 = 32;
-const ADAPT_COOLDOWN_ROUNDS: u32 = 16;
+const ADAPT_PROTECT_ROUNDS: u32 = 64;
+const ADAPT_COOLDOWN_ROUNDS: u32 = 32;
 
 /// 一层在 turn 末读回的驻留快照。
 struct AdaptiveSnap {
@@ -849,8 +849,8 @@ impl Qwen4Model {
     pub async fn rebalance_expert_cache<D: DeviceClient>(
         &self,
         face: &mut D,
-        env: EnvProvider,
-        tp: Option<&TpCtx>,
+        _env: EnvProvider,
+        _tp: Option<&TpCtx>,
     ) -> Result<usize, ModelError> {
         let Some(pr) = self.paged.as_ref() else {
             return Ok(0);
@@ -874,18 +874,14 @@ impl Qwen4Model {
         //   0.40..0.70 ⇒ 温和（4× 间隔、1/4 预算 ⇒ every=8 / 24 个）
         //   ≥ 0.70     ⇒ 不做（K=192 实测：温和档也会掉 2.6 点命中 / +0.6 ms）
         let cov = pr.spec.slots as f32 / pr.spec.experts.max(1) as f32;
-        if cov >= 0.70 {
-            return Ok(0);
-        }
+        // CPU 协同主路下：驻留集错了会让 miss 全部压到 CPU 腿，因此高覆盖档
+        // 也必须允许自适应（原来 ≥0.70 直接返回是给 GPU copy 档的省事判据）。
         let (every, total) = if cov < 0.40 {
             (cfg.every, cfg.swaps_total)
+        } else if cov < 0.70 {
+            (cfg.every.saturating_mul(8).max(8), (cfg.swaps_total / 32).max(1))
         } else {
-            // 温和档实测：every=8/total=24 会让 K=128 **+1.37 ms、−4.6 点**；
-            // every=16/total=2 是 −1.06 ms。所以 4×→8×、1/4→1/32 预算。
-            (
-                cfg.every.saturating_mul(8).max(8),
-                (cfg.swaps_total / 32).max(1),
-            )
+            (cfg.every, cfg.swaps_total)
         };
         // **节奏闸**（`every > 0`）：每 `every` 次调用才真重排一次。
         // 调用方每个 decode/verify 轮后都打一拍（`Engine::moe_adapt_round`）⇒
@@ -1000,7 +996,9 @@ impl Qwen4Model {
         // route）才允许重排；否则让 CPU bridge 承接 miss，避免在 2 轮噪声上
         // 换槽。hist 是跨轮累计量（verify 窗口计数），长请求/多 turn 自然
         // 越过门槛；一条短请求通常不触发任何搬页（稳态即 0 swap）。
-        let evidence_rows = (e as u64).saturating_mul((moe.top_k.max(1)) as u64);
+        // 每层路由证据：E×2 条（E=256 ⇒ 512 条 ≈ verify 6 轮的条目量）。
+        // 旧值 E×top_k=2048 太慢（128-token turn ~50 轮，前 43 轮全在等证据）。
+        let evidence_rows = (e as u64).saturating_mul(4);
         let enough: Vec<bool> = hist
             .iter()
             .map(|h| h.iter().map(|&x| x as u64).sum::<u64>() >= evidence_rows)
@@ -1025,6 +1023,14 @@ impl Qwen4Model {
                 )
             })
             .collect();
+        // **需求闸（CPU 协同主路）**：只换“明显高于平均热度”的 hot expert，
+        // 否则均匀路由下每个 0 热度冷槽都会被换成随机高频一点点的专家 ⇒
+        // 每 2 轮搬几十个 1.7MiB（实测 116 轮 1571 swaps = ~2 ms/轮 噪声税）。
+        // 阈值 2× 平均 EWMA 热度：均匀路由 → 0 swap；真热点才值得付一次 H2D。
+        for (li, sws) in plans.iter_mut().enumerate() {
+            let avg = (heat[li].iter().sum::<f32>() / e.max(1) as f32).max(1e-6);
+            sws.retain(|sw| heat[li].get(sw.hot as usize).copied().unwrap_or(0.0) >= avg * 2.0);
+        }
         // **全局预算**（`swaps_total > 0`，对标 Strata 的 `--adapt-swaps 96`）：
         // 每层都挑满 `swaps` 会一次搬几百个（1.5 MiB/个）⇒ 一次重排几毫秒。
         // 按增益（hot−cold 的 decayed heat 差）全局排队，只取前 `swaps_total`。
@@ -1052,7 +1058,6 @@ impl Qwen4Model {
         }
         let mut swapped = 0usize;
         let mut writes: Vec<(Bytes, usize, Vec<u8>)> = Vec::new();
-        let mut roots: Vec<TensorOps> = Vec::new();
         // **DMA 直搬快路**（2026-12-15）：host 九段是 cudaHostAlloc 的 pinned
         // 连续区，`copy_awq` 核用 SM 读 UVA 实测只有 ~4 GB/s（PCIe 6.45GB/s
         // 的 63%）；adaptive 换槽每次 decode 可搬 1~3 GiB ⇒ copy 核占解码墙钟
@@ -1069,14 +1074,17 @@ impl Qwen4Model {
                     paged::PagedHost::Awq(h) if h.cpu.is_some()
                 ) && matches!(&pr.layers[li].slot, paged::PagedSlot::Awq(_))
             });
+        if !use_dma {
+            return Err(ModelError::Msg(
+                "adaptive: 旧 GPU copy 换槽已删除；只剩 AWQ pinned host → H2D DMA 快路".into(),
+            ));
+        }
         let mut dma_srcs: Vec<(Bytes, usize, usize, usize)> = Vec::new();
-        let dep = TensorOps::from_host(Dtype::F16, vec![1, 1], &[0u8; 2]);
         for (li, sws) in plans.iter().enumerate() {
             if sws.is_empty() {
                 continue;
             }
             let snap = &mut snaps[li];
-            let mut plan_u32: Vec<u32> = Vec::with_capacity(sws.len() * 2);
             let mut layer_pairs: Vec<(usize, usize)> = Vec::with_capacity(sws.len());
             for sw in sws {
                 let slot = sw.slot as usize;
@@ -1097,61 +1105,43 @@ impl Qwen4Model {
                 snap.res_slot[hot] = sw.slot;
                 snap.res_slot[cold] = u32::MAX;
                 snap.res_expert[slot] = sw.hot;
-                plan_u32.push(sw.hot);
-                plan_u32.push(sw.slot);
                 layer_pairs.push((hot, slot));
             }
             writes.push((snap.res_slot_b.clone(), 0, encode_u32(&snap.res_slot)));
             writes.push((snap.res_expert_b.clone(), 0, encode_u32(&snap.res_expert)));
-            if use_dma {
-                let (paged::PagedHost::Awq(h), paged::PagedSlot::Awq(s)) =
-                    (&pr.layers[li].host, &pr.layers[li].slot)
-                else {
-                    return Err(ModelError::Msg(format!(
-                        "adaptive DMA: 层 {li} 不是 AWQ host/slot（use_dma 判据失守）"
-                    )));
-                };
-                let cpu = h
-                    .cpu
-                    .ok_or_else(|| ModelError::Msg(format!("adaptive DMA: 层 {li} 缺 cpu 视图")))?;
-                let handles = [
-                    block_handle(&s.gate)?,
-                    block_handle(&s.up)?,
-                    block_handle(&s.down)?,
-                    block_handle(&s.gate_scale)?,
-                    block_handle(&s.up_scale)?,
-                    block_handle(&s.down_scale)?,
-                    block_handle(&s.gate_zp)?,
-                    block_handle(&s.up_zp)?,
-                    block_handle(&s.down_zp)?,
-                ];
-                for (hot, slot) in layer_pairs {
-                    let segs = cpu.expert_segments(hot).map_err(|err| {
-                        ModelError::Msg(format!("adaptive DMA: 层 {li} expert {hot}: {err}"))
-                    })?;
-                    for (ix, seg) in segs.iter().enumerate() {
-                        dma_srcs.push((
-                            handles[ix].clone(),
-                            slot * seg.len(),
-                            seg.as_ptr() as usize,
-                            seg.len(),
-                        ));
-                    }
+            let (paged::PagedHost::Awq(h), paged::PagedSlot::Awq(s)) =
+                (&pr.layers[li].host, &pr.layers[li].slot)
+            else {
+                return Err(ModelError::Msg(format!(
+                    "adaptive DMA: 层 {li} 不是 AWQ host/slot（use_dma 判据失守）"
+                )));
+            };
+            let cpu = h
+                .cpu
+                .ok_or_else(|| ModelError::Msg(format!("adaptive DMA: 层 {li} 缺 cpu 视图")))?;
+            let handles = [
+                block_handle(&s.gate)?,
+                block_handle(&s.up)?,
+                block_handle(&s.down)?,
+                block_handle(&s.gate_scale)?,
+                block_handle(&s.up_scale)?,
+                block_handle(&s.down_scale)?,
+                block_handle(&s.gate_zp)?,
+                block_handle(&s.up_zp)?,
+                block_handle(&s.down_zp)?,
+            ];
+            for (hot, slot) in layer_pairs {
+                let segs = cpu.expert_segments(hot).map_err(|err| {
+                    ModelError::Msg(format!("adaptive DMA: 层 {li} expert {hot}: {err}"))
+                })?;
+                for (ix, seg) in segs.iter().enumerate() {
+                    dma_srcs.push((
+                        handles[ix].clone(),
+                        slot * seg.len(),
+                        seg.as_ptr() as usize,
+                        seg.len(),
+                    ));
                 }
-            } else {
-                let plan_b = encode_u32(&plan_u32);
-                let plan_t = TensorOps::from_host(Dtype::U32, vec![plan_u32.len()], &plan_b);
-                let cnt_t =
-                    TensorOps::from_host(Dtype::U32, vec![1], &(sws.len() as u32).to_le_bytes());
-                roots.push(paged::copy_awq_from_plan(
-                    &pr.spec,
-                    &moe,
-                    &pr.layers[li],
-                    &plan_t,
-                    &cnt_t,
-                    &dep,
-                    sws.len(),
-                ));
             }
             swapped += sws.len();
         }
@@ -1172,22 +1162,17 @@ impl Qwen4Model {
             .map(|(b, o, d)| (b, *o, d.as_slice()))
             .collect();
         face.htod_batch(&wrefs).await?;
-        if use_dma {
-            // SAFETY：ptr 指向本模型 pinned host bank（`AwqHostPtrs` 契约：
-            // 进程/模型生命周期常驻），且 `htod_borrowed_batch` 只把指针交给
-            // 服务端在 STREAM_COMPUTE 上 memcpyHtoD；下一次 sync 前始终有效。
-            let drefs: Vec<(&Bytes, usize, &[u8])> = dma_srcs
-                .iter()
-                .map(|(b, off, ptr, len)| {
-                    let src = unsafe { std::slice::from_raw_parts(*ptr as *const u8, *len) };
-                    (b, *off, src)
-                })
-                .collect();
-            face.htod_borrowed_batch(&drefs).await?;
-        } else {
-            let rrefs: Vec<&TensorOps> = roots.iter().collect();
-            crate::interpreters::eval_ops_multi_scoped_env(&rrefs, face, env, tp).await?;
-        }
+        // SAFETY：ptr 指向本模型 pinned host bank（`AwqHostPtrs` 契约：
+        // 进程/模型生命周期常驻），且 `htod_borrowed_batch` 只把指针交给
+        // 服务端在 STREAM_COMPUTE 上 memcpyHtoD；下一次 sync 前始终有效。
+        let drefs: Vec<(&Bytes, usize, &[u8])> = dma_srcs
+            .iter()
+            .map(|(b, off, ptr, len)| {
+                let src = unsafe { std::slice::from_raw_parts(*ptr as *const u8, *len) };
+                (b, *off, src)
+            })
+            .collect();
+        face.htod_borrowed_batch(&drefs).await?;
         // **实时镜刷新 + 保护/冷却账更新**（槽表已落）。
         if let Ok(mut st) = self.adaptive.lock() {
             st.live = snaps.iter().map(|s| s.res_expert.clone()).collect();
