@@ -1865,7 +1865,12 @@ mod gguf_gpu {
             res_slot: TensorOps::zeros(Dtype::U32, vec![e]),
             res_expert: TensorOps::zeros(Dtype::U32, vec![e]),
             lastuse: TensorOps::zeros(Dtype::U32, vec![e]),
+            step: TensorOps::zeros(Dtype::U32, vec![1]),
+            waves: TensorOps::zeros(Dtype::U32, vec![e]),
+            step_slot: TensorOps::zeros(Dtype::U32, vec![e]),
+            plan: TensorOps::zeros(Dtype::U32, vec![2 * e]),
             plan_count: TensorOps::zeros(Dtype::U32, vec![1]),
+            hits: TensorOps::zeros(Dtype::U32, vec![e]),
             page: TensorOps::zeros(Dtype::U32, vec![e]),
             stat: PagedStat {
                 tensor: TensorOps::zeros(Dtype::U32, vec![PagedStat::host_words(e)]),
@@ -1881,6 +1886,8 @@ mod gguf_gpu {
             }),
             slot: crate::layers::qwen4::moe::paged::PagedSlot::Gguf(bank),
             state,
+            ring: None,
+            cpu_share: None,
             cpu_bridge: None,
         };
         // CPU 参考：4 个专家的三投影 f32（同一份 GGUF 字节，走源的元素通道）

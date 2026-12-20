@@ -946,55 +946,6 @@ pub fn wait_flag(flag: &TensorOps, target: u32, max_spins: usize) -> TensorOps {
         .with_shape(Dtype::U32, vec![1])
 }
 
-/// **graph 内发布 CPU-miss 请求**：masked route（设备） + host 数组 + req++。
-///
-/// `bridge` 的 host 段必须已由 loader `host_alloc` 并清零。输出
-/// `[2·entries]` F32 =（masked weights ‖ masked ids）；CPU entry 的权重/id
-/// 均置 0，GPU 只跑 resident hit。
-#[allow(clippy::too_many_arguments)]
-pub fn cpu_publish(
-    bridge: &crate::layers::qwen4::moe::cpu_bridge::CpuBridgeLayer,
-    weights: &TensorOps,
-    ids: &TensorOps,
-    page: &TensorOps,
-    res_slot: &TensorOps,
-    res_expert: &TensorOps,
-    slots: usize,
-    dep: &TensorOps,
-    x16: &TensorOps,
-    t: usize,
-    k: usize,
-    h: usize,
-    entries: usize,
-    static_mask: bool,
-) -> TensorOps {
-    let masked = TensorOps::uninit(Dtype::F32, vec![2 * entries]);
-    TensorOps::call_dst(&masked, SemanticKernel::MoeCpuPublish)
-        .arg(ids)
-        .arg(weights)
-        .arg(page)
-        .arg(res_slot)
-        .arg(res_expert)
-        .arg_i32(slots as i32)
-        .arg(dep)
-        .arg(x16)
-        .arg(&bridge.expert)
-        .arg(&bridge.row)
-        .arg(&bridge.weight)
-        .arg(&bridge.x)
-        .arg(&bridge.n)
-        .arg(&bridge.req)
-        .arg_i32(entries as i32)
-        .arg_i32(k as i32)
-        .arg_i32(t as i32)
-        .arg_i32(h as i32)
-        .arg_i32(bridge.gpu_experts as i32)
-        .arg_i32(bridge.ptrs.experts as i32)
-        .arg_i32(bridge.max_cpu as i32)
-        .arg_i32(if static_mask { 1 } else { 0 })
-        .with_shape(Dtype::F32, vec![2 * entries])
-}
-
 /// **decode/verify CPU 协同 publish（新 resident 判据）**：不读 plan/page，
 /// 直接按 `res_slot/res_expert` 判命中；miss 交 CPU，写 `stat[16+x]` 热度。
 #[allow(clippy::too_many_arguments)]
@@ -2861,13 +2812,13 @@ fn routed_forward_paged_impl(
         } else {
             &layer.state.plan_count
         };
-        let masked = cpu_publish(
+        let masked = cpu_publish_decode(
             b,
             &weights,
             &ids,
-            &layer.state.page,
             &layer.state.res_slot,
             &layer.state.res_expert,
+            &layer.state.stat.tensor,
             paged.slots,
             plan_dep,
             x16,
@@ -2875,7 +2826,6 @@ fn routed_forward_paged_impl(
             k,
             spec.hidden,
             entries,
-            paged.evict == EvictPolicy::Static,
         );
         if masked.is_poisoned() {
             return bad(format!(

@@ -144,6 +144,11 @@ enabled = true
 residency = 1.0
 host = "pinned"
 evict = "lru"
+# CPU 协同主路：自适应换槽会改变专家在 GPU（W4A16）与 CPU（A8 i8）之间的
+# 切分 ⇒ 长上下文 marker 的尾位随轮次/缓存命中漂移（2026-12-20 实测 64K/100K
+# cold/cached 翻脸）。默认关，保证 64K/100K marker 可复现；短测自适应每 8 轮
+# 曾快 ~1.5ms（round 17.1→15.9），待 CPU 数值与 GPU 对齐后再开。
+adaptive = false
 # K = E 全驻留 ⇒ 不搬页
 profile = ""
 disk_dir = ""
