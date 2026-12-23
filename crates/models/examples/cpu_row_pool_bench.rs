@@ -14,10 +14,9 @@
 //! ```
 
 use owl_models::layers::qwen4::moe::cpu_row_pool::{
-    CpuRowPool, ExpertDesc, RowBatch, RowSlot, RowTask,
+    CpuRowPool, ExpertDesc, ExpertMlpDesc, RowBatch, RowSlot, RowTask,
 };
 use owl_models::layers::qwen4::moe::paged_cpu::{AwqExpert, QuantAct};
-use std::sync::Arc;
 use std::time::Instant;
 
 fn nibbles(n: usize, seed: usize) -> Vec<u8> {
@@ -125,23 +124,23 @@ fn build_batch(
         });
     }
     let mut tasks = Vec::new();
+    let mut groups = Vec::with_capacity(works.len());
     let (rows, chunk) = if phase == 0 {
         (inter, chunk_gu)
     } else {
         (hidden, chunk_d)
     };
     for (wi, w) in works.iter().enumerate() {
-        let gate = ExpertDesc::new(&w.gate);
-        let up = ExpertDesc::new(&w.up);
-        let down = ExpertDesc::new(&w.down);
+        groups.push(ExpertMlpDesc {
+            gate: ExpertDesc::new(&w.gate),
+            up: ExpertDesc::new(&w.up),
+            down: ExpertDesc::new(&w.down),
+        });
         for r0 in (0..rows).step_by(chunk) {
             let r1 = (r0 + chunk).min(rows);
             tasks.push(RowTask {
                 phase,
-                expert: wi,
-                gate,
-                up,
-                down,
+                group: wi,
                 r0,
                 r1,
                 slot0: wi,
@@ -149,7 +148,7 @@ fn build_batch(
             });
         }
     }
-    RowBatch::new(tasks, slots)
+    RowBatch::new(tasks, slots, groups)
 }
 
 /// **verify 形状台子**（2026-12-19）：4 个 expert × 5 个激活行，真几何
@@ -160,7 +159,18 @@ fn build_batch(
 ///
 /// 跑法：`cargo run --release -p owl-models --example cpu_row_pool_bench -- verify`
 fn verify_shape_bench(threads: usize, reps: usize) {
-    let (hidden, inter, nexpert, m) = (2048usize, 512usize, 4usize, 5usize);
+    shape_bench(threads, reps, 4, 5, 32, 128);
+}
+
+fn shape_bench(
+    threads: usize,
+    reps: usize,
+    nexpert: usize,
+    m: usize,
+    chunk_gu: usize,
+    chunk_d: usize,
+) {
+    let (hidden, inter) = (2048usize, 512usize);
     let owners: Vec<Expert> = (0..nexpert)
         .map(|e| Expert::new(e * 31 + 7, inter, hidden))
         .collect();
@@ -225,22 +235,23 @@ fn verify_shape_bench(threads: usize, reps: usize) {
             });
         }
     }
+    let groups: Vec<ExpertMlpDesc> = works
+        .iter()
+        .take(nexpert)
+        .map(|w| ExpertMlpDesc {
+            gate: ExpertDesc::new(&w.gate),
+            up: ExpertDesc::new(&w.up),
+            down: ExpertDesc::new(&w.down),
+        })
+        .collect();
     let build = |phase: u8, chunk: usize| -> Vec<RowTask> {
         let rows = if phase == 0 { inter } else { hidden };
         let mut tasks = Vec::new();
-        for (e, w) in works.iter().enumerate().take(nexpert) {
-            let descs = (
-                ExpertDesc::new(&w.gate),
-                ExpertDesc::new(&w.up),
-                ExpertDesc::new(&w.down),
-            );
+        for e in 0..nexpert {
             for r0 in (0..rows).step_by(chunk) {
                 tasks.push(RowTask {
                     phase,
-                    expert: e,
-                    gate: descs.0,
-                    up: descs.1,
-                    down: descs.2,
+                    group: e,
                     r0,
                     r1: (r0 + chunk).min(rows),
                     slot0: e * m,
@@ -260,18 +271,18 @@ fn verify_shape_bench(threads: usize, reps: usize) {
         let (mut p0, mut p1) = (0.0f64, 0.0f64);
         for _ in 0..reps {
             let t0 = Instant::now();
-            let b0 = build_batch_verify(&build, 0, &slots);
-            pool.run(Arc::new(b0)).expect("p0");
+            let b0 = build_batch_verify(&build, 0, chunk_gu, &slots, &groups);
+            pool.run(&b0).expect("p0");
             let t1 = Instant::now();
-            let b1 = build_batch_verify(&build, 1, &slots);
-            pool.run(Arc::new(b1)).expect("p1");
+            let b1 = build_batch_verify(&build, 1, chunk_d, &slots, &groups);
+            pool.run(&b1).expect("p1");
             let t2 = Instant::now();
             p0 += (t1 - t0).as_secs_f64();
             p1 += (t2 - t1).as_secs_f64();
         }
         let tot = p0 + p1;
         eprintln!(
-            "[verify-shape] it{it} th={threads} p0={:6.1} p1={:6.1} total={:6.1} µs/层  {:.1} GB/s（权重唯一字节）",
+            "[shape] e={nexpert} m={m} it{it} th={threads} gu={chunk_gu} d={chunk_d} p0={:6.1} p1={:6.1} total={:6.1} µs/层  {:.1} GB/s（权重唯一字节）",
             p0 * 1e6 / reps as f64,
             p1 * 1e6 / reps as f64,
             tot * 1e6 / reps as f64,
@@ -285,10 +296,103 @@ fn verify_shape_bench(threads: usize, reps: usize) {
 fn build_batch_verify(
     build: &dyn Fn(u8, usize) -> Vec<RowTask>,
     phase: u8,
+    chunk: usize,
     slots: &[RowSlot],
+    groups: &[ExpertMlpDesc],
 ) -> RowBatch {
-    let chunk = if phase == 0 { 32 } else { 128 };
-    RowBatch::new(build(phase, chunk), slots.to_vec())
+    RowBatch::new(build(phase, chunk), slots.to_vec(), groups.to_vec())
+}
+
+/// 真实 verify 形状的 dataflow 台子：每层 4 个不同 expert（m=[2,2,1,1] ⇒ entries=6）、
+/// 在 200-expert 池上轮转（>L3，冷 DRAM）；只计时 `pool.run()`（对应生产 p0）。
+/// `order`: 0=现役 tasks0 全段在前 / 1=按组交错（phase0+phase1）/ 2=组相序但 phase1 前置?
+fn flow_bench(threads: usize, reps: usize, pool: usize, order: i32, chunk_d_n1: usize, chunk_d_n2: usize) {
+    let (hidden, inter) = (2048usize, 512usize);
+    let owners: Vec<Expert> = (0..pool)
+        .map(|e| Expert::new(e * 17 + 3, inter, hidden))
+        .collect();
+    let mlps: Vec<ExpertMlpDesc> = owners
+        .iter()
+        .map(|o| ExpertMlpDesc {
+            gate: ExpertDesc::new(&AwqExpert { w: &o.gw, scale: &o.gs, zp: &o.gz, rows: inter, cols: hidden }),
+            up: ExpertDesc::new(&AwqExpert { w: &o.uw, scale: &o.us, zp: &o.uz, rows: inter, cols: hidden }),
+            down: ExpertDesc::new(&AwqExpert { w: &o.dw, scale: &o.ds, zp: &o.dz, rows: hidden, cols: inter }),
+        })
+        .collect();
+    let xr: Vec<f32> = (0..hidden).map(|i| ((i as f32) * 0.013).sin() * 0.1).collect();
+    let xq: Vec<QuantAct> = (0..8)
+        .map(|_| QuantAct::quantize(&[xr.as_slice()], hidden).expect("xq"))
+        .collect();
+    let qa: Vec<QuantAct> = (0..8)
+        .map(|_| QuantAct::zeroed(inter).expect("qa"))
+        .collect();
+    let per = 3 * inter + hidden;
+    let mut buf = vec![0.0f32; 8 * per];
+    let base_ptr = buf.as_mut_ptr() as usize;
+    let mvals = [2usize, 2, 1, 1];
+    let poolp = CpuRowPool::new(threads).expect("pool");
+    let uniq_mb = 4.0 * (3.0 * hidden as f64 * inter as f64 / 2.0) / 1e6;
+    for it in 0..3 {
+        let mut total = 0.0f64;
+        for rep in 0..reps {
+            let base = (rep * 4) % (pool - 4);
+            let mut slots = Vec::new();
+            let mut groups = Vec::new();
+            let mut expect = Vec::new();
+            let mut tasks = Vec::new();
+            let mut slot_base = 0usize;
+            let mut phase1_by_group: Vec<Vec<RowTask>> = Vec::new();
+            for (gi, &m) in mvals.iter().enumerate() {
+                let off = slot_base * per;
+                for a in 0..m {
+                    slots.push(RowSlot {
+                        xq: Some(xq[slot_base + a].desc()),
+                        qa: Some(qa[slot_base + a].desc()),
+                        g: base_ptr + (off + a * per) * 4,
+                        u: base_ptr + (off + a * per + inter) * 4,
+                        act: base_ptr + (off + a * per + 2 * inter) * 4,
+                        y: base_ptr + (off + a * per + 3 * inter) * 4,
+                    });
+                }
+                groups.push(mlps[base + gi]);
+                let mut exp = 0u32;
+                let mut t0 = Vec::new();
+                for r0 in (0..inter).step_by(32) {
+                    t0.push(RowTask { phase: 0, group: gi, r0, r1: (r0 + 32).min(inter), slot0: slot_base, nslots: m });
+                    exp += 1;
+                }
+                expect.push(exp);
+                let chunk = match m { 1 => chunk_d_n1, 2 => chunk_d_n2, _ => 128 };
+                let mut t1 = Vec::new();
+                for r0 in (0..hidden).step_by(chunk) {
+                    t1.push(RowTask { phase: 1, group: gi, r0, r1: (r0 + chunk).min(hidden), slot0: slot_base, nslots: m });
+                }
+                if order == 1 {
+                    tasks.extend(t0);
+                    tasks.extend(t1);
+                } else {
+                    tasks.extend(t0);
+                    phase1_by_group.push(t1);
+                }
+                slot_base += m;
+            }
+            if order != 1 {
+                for t1 in phase1_by_group {
+                    tasks.extend(t1);
+                }
+            }
+            let b = RowBatch::new_flow(tasks, slots, groups, expect);
+            let t0 = Instant::now();
+            poolp.run(&b).expect("flow");
+            total += t0.elapsed().as_secs_f64();
+        }
+        let us = total * 1e6 / reps as f64;
+        eprintln!(
+            "[flow] it{it} th={threads} pool={pool} ord={order} n1_d={chunk_d_n1} n2_d={chunk_d_n2} order={:?} -> {us:6.1} µs/层  {:.1} GB/s（权重唯一）",
+            mvals, uniq_mb / 1e3 / (total / reps as f64)
+        );
+    }
+    let _ = &mut buf;
 }
 
 /// **micro 尺子**（2026-12-19 §29 的下一步）：**无池、无访存噪声**，单线程直接
@@ -392,6 +496,20 @@ fn quant_bench(t: usize, reps: usize) {
 }
 
 fn main() {
+    if std::env::args().any(|a| a == "flow") {
+        let nums: Vec<usize> = std::env::args()
+            .skip(2)
+            .filter_map(|a| a.parse().ok())
+            .collect();
+        let th = nums.first().copied().unwrap_or(22);
+        let reps = nums.get(1).copied().unwrap_or(40);
+        let pool = nums.get(2).copied().unwrap_or(200);
+        let ord = nums.get(3).copied().unwrap_or(0) as i32;
+        let d1 = nums.get(4).copied().unwrap_or(512);
+        let d2 = nums.get(5).copied().unwrap_or(256);
+        flow_bench(th, reps, pool, ord, d1, d2);
+        return;
+    }
     if std::env::args().any(|a| a == "micro") {
         let nums: Vec<usize> = std::env::args()
             .skip(2)
@@ -416,6 +534,20 @@ fn main() {
         let t = nums.first().copied().unwrap_or(5);
         let reps = nums.get(1).copied().unwrap_or(20);
         quant_bench(t, reps);
+        return;
+    }
+    if std::env::args().any(|a| a == "prod") {
+        let nums: Vec<usize> = std::env::args()
+            .skip(2)
+            .filter_map(|a| a.parse().ok())
+            .collect();
+        let th = nums.first().copied().unwrap_or(20);
+        let ne = nums.get(1).copied().unwrap_or(2);
+        let m = nums.get(2).copied().unwrap_or(1);
+        let reps = nums.get(3).copied().unwrap_or(200);
+        let cgu = nums.get(4).copied().unwrap_or(32);
+        let cd = nums.get(5).copied().unwrap_or(128);
+        shape_bench(th, reps, ne, m, cgu, cd);
         return;
     }
     if std::env::args().any(|a| a == "verify") {
@@ -501,7 +633,7 @@ fn main() {
                 let t0 = Instant::now();
                 let xq = QuantAct::quantize(&[&x], hidden).expect("xq");
                 let b0 = build_batch(&mut works, 0, inter, hidden, chunk_gu, chunk_d, &xq, &[]);
-                pool.run(Arc::new(b0)).expect("p0");
+                pool.run(&b0).expect("p0");
                 let t1 = Instant::now();
 
                 let mut qas = Vec::with_capacity(works.len());
@@ -517,7 +649,7 @@ fn main() {
                 let t2 = Instant::now();
 
                 let b1 = build_batch(&mut works, 1, inter, hidden, chunk_gu, chunk_d, &xq, &qas);
-                pool.run(Arc::new(b1)).expect("p1");
+                pool.run(&b1).expect("p1");
                 let t3 = Instant::now();
                 p0 += (t1 - t0).as_secs_f64();
                 quant += (t2 - t1).as_secs_f64();

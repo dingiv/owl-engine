@@ -637,6 +637,10 @@ impl Module for SparseMoe {
             );
         }
         let t: usize = xsh[..xsh.len() - 1].iter().product();
+        // MLP HC 融合核的 q8_1 侧输出（若在 ctx 缓存里命中，直接喂专家 GEMM）
+        let pre_xq = (xs.dtype == Dtype::F16)
+            .then(|| ctx.gguf_q8_get(xs, t, self.spec.hidden, 0))
+            .flatten();
         let x2 = xs.reshape(vec![t, self.spec.hidden]);
         // **一次铸边界**（2026-12-09）：router 与 shared gate 共用 x16/x32。
         let x16 = crate::layers::cast_16(&x2, Dtype::F16);
@@ -661,18 +665,25 @@ impl Module for SparseMoe {
         // 「q/k inout 缓冲被 slab 提前复用」⇒ verify（t>1）只走 COMPUTE；
         // decode（t=1）没有 F8a，保留 shared AUX 重叠。
         //
-        // ⚠ **2026-12-13 合并定谳：本重叠**暂时关闭**（B 卷的这条快路与
-        // 合并后的 route/graph 记账相互踩）。现场：GGUF 4080 档 decode 第一步即
-        // ILLEGAL_ADDRESS；`compute-sanitizer --tool memcheck` 报 **use-after-free**
-        //（2,304 B 块由 `free_blocks` 归还后被 `cuMemcpyDtoHAsync` 读）—— 即
-        // 出口 `join_after_keep` 的寿命契约没盖住 "AUX 支流的 intermediate 块
-        // 被主链复用"。关 `prefix_cache` / 关 spec 都能复现，`B 卷 tip` 前后
-        // 二分锁定在此（C 卷单合干净：8.72 ms/步）。
-        // 重开条件：AUX 支流块的寿命单独立案（不能只靠 join 的祖先链），
-        // 并补一个 decode 的逐位 + sanitizer 门（与 `graph_multistream_repeat_gate`
-        // 同形）。在那之前 decode 走 D 的 COMPUTE 原路（≈ B 之前的行为）。
-        const SHARED_AUX_OVERLAP: bool = false;
-        let overlap = SHARED_AUX_OVERLAP && self.fusion == MoeFusion::Fused && t == 1;
+        // **2026-12-23 重开（照搬 Strata shared-expert 第二流）**：
+        // 1) 解释器 scoped 回收加跨流延迟：AUX fork→join 之间逻辑死亡的块不进
+        //    slab/池（`EvalCtx::aux_active/deferred_release`），到 Join（origin
+        //    等 AUX 尾）再归还；
+        // 2) 家族核流归属修：`GpuRes as DeviceRes::stream()` 旧实现硬编码
+        //    STREAM_COMPUTE，Marlin 等 family 核在 fork 后仍落 COMPUTE，与
+        //    AUX 上的 native silu/down 失去同流 FIFO（实测 shared 输出垃圾）。
+        //    现改走 `ctx.launch_stream()`（捕获=当前路由；图外无路由=COMPUTE）。
+        // 范围保守：仅 Fused + Paged + cpu_bridge + t≤8（K64 verify/decode）。
+        const SHARED_AUX_OVERLAP: bool = true;
+        let paged_bridge_now = matches!(self.bank, BankMode::Paged)
+            && ctx
+                .paged
+                .as_ref()
+                .is_some_and(|l| l.cpu_bridge.is_some());
+        let overlap = SHARED_AUX_OVERLAP
+            && self.fusion == MoeFusion::Fused
+            && t <= 8
+            && paged_bridge_now;
         let mut shared_side: Option<(TensorOps, TensorOps)> = None;
         let x16 = if overlap {
             let aux = x2.route_after(&x16, paged::SID_COMPUTE_AUX);
@@ -695,6 +706,16 @@ impl Module for SparseMoe {
         } else {
             None
         };
+        // **K64 CPU-bridge 重叠（2026-12-23）**：AWQ paged + CPU bridge 档，
+        // 每层 CPU miss consume (~100µs) 与 GPU hit 窗口(~60µs) 差 30~40µs；
+        // 把 shared gate_up（生产 ~27µs/层）在 combine_cpu 等待前发射（hook
+        // 在 paged 内 hit 之后产出 h，join_after(hit) 钉顺序），CPU 计算期间
+        // GPU 不再干等；shared down+add 仍走原 Fused 链（逐位不变）。
+        let has_bridge = paged_bridge_now;
+        let hook_ok = self.fusion == MoeFusion::Fused && has_bridge && t <= 8 && !overlap;
+        let shared_ref = &self.shared;
+        let mut pre_hook = || shared_ref.forward_gate_up(&x2, ctx);
+        let mut pre_shared_h: Option<TensorOps> = None;
         let routed = match (&self.bank, self.paged.as_ref()) {
             (BankMode::Full(b), _) => match &fused {
                 Some(lg) => routed_forward_pre_logits(self.spec, &x16, lg, e + 1, &b.tensors()),
@@ -704,15 +725,22 @@ impl Module for SparseMoe {
             },
             (BankMode::Paged, Some(ps)) => match ctx.paged {
                 Some(layer) => match &fused {
-                    Some(lg) => paged::routed_forward_paged_pre_logits(
-                        self.spec,
-                        &x16,
-                        lg,
-                        e + 1,
-                        layer,
-                        ps,
-                        self.fusion == MoeFusion::Fused,
-                    ),
+                    Some(lg) => {
+                        let hook: Option<&mut dyn FnMut() -> TensorOps> =
+                            if hook_ok { Some(&mut pre_hook) } else { None };
+                        paged::routed_forward_paged_pre_logits(
+                            self.spec,
+                            &x16,
+                            lg,
+                            e + 1,
+                            layer,
+                            ps,
+                            self.fusion == MoeFusion::Fused,
+                            pre_xq.as_ref(),
+                            hook,
+                            &mut pre_shared_h,
+                        )
+                    }
                     None => paged::routed_forward_paged_pre(
                         self.spec,
                         &x16,
@@ -721,6 +749,7 @@ impl Module for SparseMoe {
                         layer,
                         ps,
                         self.fusion == MoeFusion::Fused,
+                        pre_xq.as_ref(),
                     ),
                 },
                 None => TensorOps::poisoned(
@@ -764,6 +793,22 @@ impl Module for SparseMoe {
             add_shared(&routed, &joined, lg, e + 1, e, t, self.spec.hidden)
         } else {
             match self.fusion {
+                MoeFusion::Fused if pre_shared_h.is_some() => {
+                    let h = pre_shared_h.expect("刚判 Some");
+                    let (sg_logits, sg_stride, sg_col) = match &fused {
+                        Some(lg) => (lg.clone(), e + 1, e),
+                        None => (x32.matmul_nt(&self.shared_gate.decl()), 1, 0),
+                    };
+                    add_shared(
+                        &routed,
+                        &self.shared.forward_down(&h, ctx),
+                        &sg_logits,
+                        sg_stride,
+                        sg_col,
+                        t,
+                        self.spec.hidden,
+                    )
+                }
                 MoeFusion::Fused => {
                     // **shared 单链档开关**（2026-12-15）：down 的 A staging 现算 silu
                     // ⇒ `gate_up → down+add_shared` 两个节点（旧链三个）。核/门/接线全通，
@@ -790,25 +835,47 @@ impl Module for SparseMoe {
                     match folded {
                         Some(y) => y,
                         None => {
-                            let h = self.shared.forward_gate_up(&x2, ctx);
-                            let (sg_logits, sg_stride, sg_col) = match &fused {
-                                Some(lg) => (lg.clone(), e + 1, e),
-                                None => (x32.matmul_nt(&self.shared_gate.decl()), 1, 0),
-                            };
-                            match self
+                            if let Some(sd) = self
                                 .shared
-                                .forward_down_add_shared(&h, &routed, &sg_logits, sg_stride, sg_col)
+                                .forward_gate_up_down_gguf_q8_fused(&x2, ctx)
                             {
-                                Some(y) => y,
-                                None => add_shared(
+                                let (sg_logits, sg_stride, sg_col) = match &fused {
+                                    Some(lg) => (lg.clone(), e + 1, e),
+                                    None => (x32.matmul_nt(&self.shared_gate.decl()), 1, 0),
+                                };
+                                add_shared(
                                     &routed,
-                                    &self.shared.forward_down(&h, ctx),
+                                    &sd,
                                     &sg_logits,
                                     sg_stride,
                                     sg_col,
                                     t,
                                     self.spec.hidden,
-                                ),
+                                )
+                            } else {
+                                let h = self.shared.forward_gate_up(&x2, ctx);
+                                let (sg_logits, sg_stride, sg_col) = match &fused {
+                                    Some(lg) => (lg.clone(), e + 1, e),
+                                    None => (x32.matmul_nt(&self.shared_gate.decl()), 1, 0),
+                                };
+                                match self.shared.forward_down_add_shared(
+                                    &h,
+                                    &routed,
+                                    &sg_logits,
+                                    sg_stride,
+                                    sg_col,
+                                ) {
+                                    Some(y) => y,
+                                    None => add_shared(
+                                        &routed,
+                                        &self.shared.forward_down(&h, ctx),
+                                        &sg_logits,
+                                        sg_stride,
+                                        sg_col,
+                                        t,
+                                        self.spec.hidden,
+                                    ),
+                                }
                             }
                         }
                     }
@@ -1151,7 +1218,7 @@ pub fn route_strided(
     top_k: usize,
     norm_topk: bool,
 ) -> TensorOps {
-    let (all, _off) = route_strided_off(logits, tokens, experts, lstride, top_k, norm_topk);
+    let (all, _off) = route_impl(logits, tokens, experts, lstride, top_k, norm_topk, false);
     if all.is_poisoned() {
         return all;
     }
@@ -1167,6 +1234,21 @@ pub fn route_strided_off(
     lstride: usize,
     top_k: usize,
     norm_topk: bool,
+) -> (TensorOps, TensorOps) {
+    route_impl(logits, tokens, experts, lstride, top_k, norm_topk, true)
+}
+
+/// `route_strided`/`route_strided_off` 的共用体。`with_off=false` 时核内
+/// `use_scratch=2` 直接跳过 off 直方图/前缀（paged verify 的 off 由
+/// bridge_front 产出且在调用方本就被丢弃）⇒ 省 ~0.5µs/层。
+fn route_impl(
+    logits: &TensorOps,
+    tokens: usize,
+    experts: usize,
+    lstride: usize,
+    top_k: usize,
+    norm_topk: bool,
+    with_off: bool,
 ) -> (TensorOps, TensorOps) {
     let ls = logits.shape();
     let slots = route_slots(tokens, top_k);
@@ -1213,7 +1295,8 @@ pub fn route_strided_off(
 
     // **单缓冲三段**（2026-12-10）：weights ‖ ids ‖ off 同一节点输出块，
     // off 才是**真输出**（不再用 inout 参数 —— 那样分配器跟踪不到，会被踩）。
-    let total = 2 * slots + experts + 1;
+    // `with_off=false`：只分配/只写 weights ‖ ids（核内 use_scratch=2 提前返回）。
+    let total = if with_off { 2 * slots + experts + 1 } else { 2 * slots };
     let routed = TensorOps::call(SemanticKernel::MoeRouterF32)
         .arg(logits)
         // scratch 只在 use_scratch=1 时读；当前生产=0（用 offsets 那发）。
@@ -1223,10 +1306,18 @@ pub fn route_strided_off(
         .arg_i32(lstride as i32)
         .arg_i32(top_k as i32)
         .arg_i32(if norm_topk { 1 } else { 0 })
-        .arg_i32(0)
+        .arg_i32(if with_off { 0 } else { 2 })
         .aux(&[tokens, experts, top_k])
         .with_shape(Dtype::F32, vec![total]);
-    let off = routed.slice_view(2 * slots, vec![experts + 1]);
+    let off = if with_off {
+        routed.slice_view(2 * slots, vec![experts + 1])
+    } else {
+        TensorOps::poisoned(
+            Dtype::F32,
+            vec![experts + 1],
+            String::from("route: off 未请求（use_scratch=2）"),
+        )
+    };
     (routed, off)
 }
 
@@ -1481,11 +1572,12 @@ pub fn rank_plan_zeroed(
     experts: usize,
     slots: usize,
     k: usize,
-) -> (TensorOps, TensorOps) {
+) -> (TensorOps, TensorOps, TensorOps) {
     let bad = |detail: String| {
         (
             TensorOps::poisoned(Dtype::F32, vec![3 * slots.max(1)], detail.clone()),
-            TensorOps::poisoned(Dtype::F32, vec![experts + 1], detail),
+            TensorOps::poisoned(Dtype::F32, vec![experts + 1], detail.clone()),
+            TensorOps::poisoned(Dtype::F32, vec![slots.max(1)], detail),
         )
     };
     if let Err(detail) = check_route_plane(
@@ -1514,18 +1606,20 @@ pub fn rank_plan_zeroed(
     }
     let disp = TensorOps::zeros(Dtype::F32, vec![3 * slots]);
     let inv = TensorOps::uninit(Dtype::U32, vec![slots]);
+    let route = TensorOps::uninit(Dtype::F32, vec![slots]);
     let off_blk = TensorOps::uninit(Dtype::F32, vec![experts + 1]);
     let off = TensorOps::call_dst(&off_blk, SemanticKernel::MoeRankPlanF32)
         .arg(ids)
         .arg(weights)
         .arg(&disp)
         .arg(&inv)
+        .arg(&route)
         .arg_i32(slots as i32)
         .arg_i32(experts as i32)
         .arg_i32(k as i32)
         .aux(&[slots, experts, k])
         .with_shape(Dtype::F32, vec![experts + 1]);
-    (disp, off)
+    (disp, off, route)
 }
 
 /// 同 [`dispatch`]，但 `out`（disp）**预清零**（EP 窗口档：越窗条目无归宿，
@@ -1576,11 +1670,12 @@ pub fn rank_plan(
     experts: usize,
     slots: usize,
     k: usize,
-) -> (TensorOps, TensorOps) {
+) -> (TensorOps, TensorOps, TensorOps) {
     let bad = |detail: String| {
         (
             TensorOps::poisoned(Dtype::F32, vec![3 * slots.max(1)], detail.clone()),
-            TensorOps::poisoned(Dtype::F32, vec![experts + 1], detail),
+            TensorOps::poisoned(Dtype::F32, vec![experts + 1], detail.clone()),
+            TensorOps::poisoned(Dtype::F32, vec![slots.max(1)], detail),
         )
     };
     if let Err(detail) = check_route_plane(
@@ -1607,18 +1702,20 @@ pub fn rank_plan(
     }
     let disp = TensorOps::uninit(Dtype::F32, vec![3 * slots]);
     let inv = TensorOps::uninit(Dtype::U32, vec![slots]);
+    let route = TensorOps::uninit(Dtype::F32, vec![slots]);
     let off_blk = TensorOps::uninit(Dtype::F32, vec![experts + 1]);
     let off = TensorOps::call_dst(&off_blk, SemanticKernel::MoeRankPlanF32)
         .arg(ids)
         .arg(weights)
         .arg(&disp)
         .arg(&inv)
+        .arg(&route)
         .arg_i32(slots as i32)
         .arg_i32(experts as i32)
         .arg_i32(k as i32)
         .aux(&[slots, experts, k])
         .with_shape(Dtype::F32, vec![experts + 1]);
-    (disp, off)
+    (disp, off, route)
 }
 
 /// **专家窗口本地化**（EP；2026-12-17）：全局 route 平面 → 本 rank 窗口。
@@ -1930,16 +2027,16 @@ mod tests {
         let w = TensorOps::from_host(Dtype::F32, vec![4], &f32b(&[1.0, 0.5, 0.5, 0.5]));
         let ids16 = TensorOps::from_host(Dtype::F16, vec![4], &[0u8; 8]);
         // dtype 错
-        let (d, o) = rank_plan_zeroed(&ids16, &w, 2, 4, 2);
+        let (d, o, _) = rank_plan_zeroed(&ids16, &w, 2, 4, 2);
         assert!(d.is_poisoned() && o.is_poisoned());
         assert!(has_err(&d, "F32"), "{:?}", d.err);
         // slots 不是 top_k 整倍
-        let (d, _) = rank_plan_zeroed(&ids, &w, 2, 4, 3);
+        let (d, _, _) = rank_plan_zeroed(&ids, &w, 2, 4, 3);
         assert!(d.is_poisoned() && has_err(&d, "整倍"), "{:?}", d.err);
         // rank 核 shared 表上限 64
         let ids66 = TensorOps::from_host(Dtype::F32, vec![66], &f32b(&vec![0.0; 66]));
         let w66 = TensorOps::from_host(Dtype::F32, vec![66], &f32b(&vec![1.0; 66]));
-        let (d, _) = rank_plan_zeroed(&ids66, &w66, 2, 66, 2);
+        let (d, _, _) = rank_plan_zeroed(&ids66, &w66, 2, 66, 2);
         assert!(d.is_poisoned() && has_err(&d, "> 64"), "{:?}", d.err);
         // dispatch_zeroed：off 形状错 ⇒ 毒化（不再直接把短 off 交给核）
         let inv = TensorOps::from_host(Dtype::U32, vec![4], &[0u8; 16]);
@@ -2165,6 +2262,28 @@ mod tests {
                 t * (e + 1)
             );
             assert_eq!(bad, 0, "t={t}: 合流 logits 必须与两发逐位一致");
+        }
+        // f16 激活路径（2026-12-23 新几何：一 CTA 一列 + 4 路展开）必须与 f32 版逐位一致。
+        let router = TensorOps::from_host(Dtype::F32, vec![e, h], &f32b(&router_v));
+        let sg_w = TensorOps::from_host(Dtype::F32, vec![1, h], &f32b(&sg_v));
+        for t in [1usize, 2, 3, 5, 8] {
+            let xb: Vec<u8> = (0..t)
+                .flat_map(|k| {
+                    xv.iter()
+                        .map(move |v| half::f16::from_f32(*v + 0.001 * k as f32).to_le_bytes())
+                })
+                .flatten()
+                .collect();
+            let x16 = TensorOps::from_host(Dtype::F16, vec![t, h], &xb);
+            let x32 = cast_f16_f32(&x16);
+            let got = harvest(&mut gpu, &router_sg_logits_f16(&x16, &router, &sg_w)).await;
+            let want = harvest(&mut gpu, &router_sg_logits(&x32, &router, &sg_w)).await;
+            let bad = got
+                .iter()
+                .zip(want.iter())
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            assert_eq!(bad, 0, "router_sg_logits_f16 t={t} 与 f32 合流逐位不一致");
         }
         // T > 8 必须响亮拒（prefill 走旧两发）
         let x9 = TensorOps::from_host(Dtype::F16, vec![9, h], &vec![0u8; 9 * h * 2]);

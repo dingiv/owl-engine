@@ -37,7 +37,7 @@ use crate::env::EnvProvider;
 use crate::formats::qwen4::{LayerKind, Qwen4Cfg, Qwen4Convention};
 use crate::layers::attention::Attention;
 use crate::layers::embedding::Embedding;
-use crate::layers::qwen35::gdn::{GatedDeltaNet, GdnOptions};
+use crate::layers::qwen35::gdn::{GatedDeltaNet, GdnOptions, GdnRec4, recurrence_varlen4};
 use crate::layers::qwen4::hyper::HyperConnection;
 use crate::layers::qwen4::moe::{paged, FeedForward, MoeFusion, MoeSpec};
 use crate::layers::qwen4::ple::PleLayer;
@@ -405,6 +405,21 @@ impl Loadable for Qwen4DecoderLayer {
 /// [`Self::blockers`] 把未完成项显式列出；[`Module::forward`] 在任一阻断项
 /// 在场时**响亮毒化**，不允许把占位路径当成能跑的 Qwen4。
 /// **P1 host 热度账**（只住 host；不参与 forward/图捕获）。
+/// **延迟提交的全局变槽**（ADAPT_LAG=2，对标 Strata `STRATA_ADAPT_LAG=2`）。
+///
+/// 权重先搬进当前未引用的空槽（H2d 流），当前轮/下一轮仍用旧槽表；
+/// 到 `due_round` 才 `fence_streams(H2d)` + 在 COMPUTE 流写槽表。这样
+/// 几十 MB 的专家搬运与两个 window 的 GPU 计算重叠，不再落在轮间关键路径。
+struct PendingAdapt {
+    due_round: u32,
+    writes: Vec<(Bytes, usize, Vec<u8>)>,
+    live: Vec<Vec<u32>>,
+    slot_expert: Vec<Vec<u32>>,
+    moves: Vec<(usize, u32)>,
+    move_round: u32,
+    swaps: usize,
+}
+
 #[derive(Default)]
 struct AdaptiveState {
     /// 衰减后的每层每 expert 热度。
@@ -424,7 +439,37 @@ struct AdaptiveState {
     /// 为什么要它：`[hit-ceiling]` 过去拿**装载期** `placement` 算覆盖率 ——
     /// 换过槽之后就失真（实测 K=64 换过 5803 次槽，那个数没意义）。
     live: Vec<Vec<u32>>,
+    /// **稳定锁**：放置缺口低于锁阈值后冻结换槽（避免 top-K 边界噪声每拍
+    /// 换 1~10 个槽并触发 `face.sync()`）；缺口回升超过解锁阈值再恢复在线学习。
+    frozen: bool,
+    /// 冻结态最近一次慢检查的绝对轮号（每 16 轮复检一次，兼顾漂移响应与静默）。
+    frozen_check_round: u32,
+    /// 连续多少次自适应拍没有产生任何合格换槽（用于无换槽稳定锁：
+    /// 避免每拍 D2H+排序却零换槽的空转税）。
+    no_swap_ticks: u32,
+    /// **槽 → expert 的 host 权威镜像**（含哨兵 `u32::MAX`；变槽静态桥档用）。
+    /// 初始由 `PagedRuntime.placement` 补齐到 `cap`；每次换槽后随 snaps 更新。
+    /// 有了它 + host-mapped stat，变槽档的自适应可零 D2H 完成。
+    slot_expert: Vec<Vec<u32>>,
+    /// 已在 H2d 流预取、尚未提交到设备槽表的换槽。
+    pending: Option<PendingAdapt>,
 }
+
+/// 稳定锁阈值（占每层总热度的比例）：锁定时要求理想 top-K 与当前驻留的
+/// 热度质量缺口 < 0.3%（旧 1.5% 实测在 K64 锁在 placement loss 1.7 点，
+/// 明显低于连续自适应的 0.1 点）；解锁要求 > 3%（回差防抖）。
+const ADAPT_LOCK_GAP: f64 = 0.003;
+const ADAPT_UNLOCK_GAP: f64 = 0.03;
+/// 冻结态复检间隔（轮）：锁住后仅每 16 轮做一次 D2H/DMA 复检。
+const ADAPT_FROZEN_RECHECK_ROUNDS: u32 = 16;
+/// 全局变槽档的稳定锁：目标/当前驻留的热度质量缺口 < 0.6% 锁住，>3% 解锁
+///（全局目标跨层移动比固定档更容易在 top-B 边界每拍抖 1~11 个 swap）。
+const ADAPT_GLOBAL_LOCK_GAP: f64 = 0.006;
+const ADAPT_GLOBAL_UNLOCK_GAP: f64 = 0.03;
+const ADAPT_GLOBAL_LOCK_MIN_ROUND: u32 = 16;
+/// 连续多少个自适应拍无合格换槽 ⇒ 锁定放置（即使热度缺口仍高于
+/// `ADAPT_GLOBAL_LOCK_GAP`：剩余候选都被 min_gain/保护/冷却门挡住）。
+const ADAPT_NO_SWAP_LOCK_TICKS: u32 = 4;
 
 /// 缓存策略常数：新换入的 hot expert 至少钉住 32 个 decode/verify 轮
 ///（约一个 128-token turn）；换出的冷 expert 16 轮内不再回换。
@@ -808,19 +853,10 @@ impl Qwen4Model {
                 runtime = runtime.spec
             )));
         }
-        // **K=E 全驻留档的两件「静默失效」在挂载时就说清**（2026-12-17 复核）：
-        // ① 热度直方图只由 `plan` 核累加（`cu/elems/moe_paged.cu`），而
-        //    all_resident 分支不发射 plan ⇒ `heat_dump` 永远无内容可写；
-        // ② `adaptive` 需要换槽（K<E），K=E 下无槽可换 ⇒ 每 turn 直接返回 0。
-        // 两件都是合法配置但**不会生效**，必须在 boot 期出声（不静默）。
+        // **K=E 全驻留档的「静默失效」在挂载时就说清**（2026-12-17 复核）：
+        // `adaptive` 需要换槽（K<E），K=E 下无槽可换 ⇒ 每 turn 直接返回 0。
+        // 合法配置但不会生效，必须在 boot 期出声（不静默）。
         if runtime.spec.all_resident() {
-            if let Some(p) = runtime.spec.heat_dump.as_ref() {
-                owl_shared::log_warn!(
-                    "paged",
-                    "heat_dump={} 在 K=E 全驻留档无效：plan 核不下发 ⇒ 无路由热度可写（请配 residency < 1）",
-                    p.display()
-                );
-            }
             if runtime.spec.adaptive.enabled {
                 owl_shared::log_warn!(
                     "paged",
@@ -862,31 +898,9 @@ impl Qwen4Model {
         let Some(moe) = self.layers.iter().find_map(|l| l.ffn.moe_spec()) else {
             return Ok(0);
         };
-        // **覆盖率分档**（2026-12-19 实测，三臂同窗口）：
-        //   K=64（25%，静态放置覆盖 81.6% vs 理想 88.1%）⇒ 换槽 **verify −3.3 ms**、命中 +8.3 点；
-        //   K=128（50%，93.5 vs 98.0）⇒ 同参数 **+3.2 ms 更差**、命中 −4.6 点；
-        //   K=192（75%，98.4 vs 99.9）⇒ **+0.3 ms 略差**。
-        // 结论：换槽只在**深卸载档**赚（那里静态档明显贴不住，换谁都可能中），
-        // 中高覆盖档只剩“换出去的还要用”的抖动 + 每个 swap 1.5 MiB 搬运。
-        // 所以按下表分档（阈值是我们实测的，方向与 Strata #4870 一致 ——
-        // 它的激进档也只给中低覆盖；再高的档它靠 profile 排序而不是换槽）：
-        //   cov < 0.40 ⇒ 积极（cfg.every / cfg.swaps_total）
-        //   0.40..0.70 ⇒ 温和（4× 间隔、1/4 预算 ⇒ every=8 / 24 个）
-        //   ≥ 0.70     ⇒ 不做（K=192 实测：温和档也会掉 2.6 点命中 / +0.6 ms）
-        let cov = pr.spec.slots as f32 / pr.spec.experts.max(1) as f32;
-        if cov >= 0.70 {
-            return Ok(0);
-        }
-        let (every, total) = if cov < 0.40 {
-            (cfg.every, cfg.swaps_total)
-        } else {
-            // 温和档实测：every=8/total=24 会让 K=128 **+1.37 ms、−4.6 点**；
-            // every=16/total=2 是 −1.06 ms。所以 4×→8×、1/4→1/32 预算。
-            (
-                cfg.every.saturating_mul(8).max(8),
-                (cfg.swaps_total / 32).max(1),
-            )
-        };
+        // 策略对 K/E/层数完全通用：不做“按驻留比例关自适应/改预算”的特判；
+        // 噪声由 select_swaps 的相对均值绝对收益地板 + 保护/冷却压住。
+        let (every, total) = (cfg.every, cfg.swaps_total);
         // **节奏闸**（`every > 0`）：每 `every` 次调用才真重排一次。
         // 调用方每个 decode/verify 轮后都打一拍（`Engine::moe_adapt_round`）⇒
         // 等于“每 N 轮自适应”（对标 Strata `--adapt-every 2..4`，它默认 4）。
@@ -905,6 +919,15 @@ impl Qwen4Model {
                 }
                 st.rounds_since = 0;
             }
+            // 冻结态：除慢复检轮外零设备往返（避免边界噪声每拍 swap + sync）。
+            if st.frozen
+                && round.saturating_sub(st.frozen_check_round) < ADAPT_FROZEN_RECHECK_ROUNDS
+            {
+                return Ok(0);
+            }
+            if st.frozen {
+                st.frozen_check_round = round;
+            }
             round
         };
         let e = pr.spec.experts;
@@ -919,41 +942,210 @@ impl Qwen4Model {
             )));
         }
 
-        // ── ① 一次批量 D2H：全层 res_slot / res_expert / lastuse ──
-        let mut pieces: Vec<(Bytes, usize, usize)> = Vec::with_capacity(pr.layers.len() * 3);
-        for (li, l) in pr.layers.iter().enumerate() {
-            if l.state.stat.experts != e {
-                return Err(ModelError::Msg(format!(
-                    "adaptive: 层 {li} stat.experts {} ≠ {e}",
-                    l.state.stat.experts
-                )));
+        // ── **ADAPT_LAG=2 提交**（H2d 预取完成 → COMPUTE 写新槽表）──
+        // 预取写的是当前空闲槽，旧槽表在等待期仍原样服务；到 due_round 才
+        // 用事件等待 H2d（零 host 阻塞）并在 COMPUTE 写入新的 res_slot/res_expert。
+        let pending_due = {
+            let mut st = self
+                .adaptive
+                .lock()
+                .map_err(|_| ModelError::Msg("adaptive: host 热度账锁 poisoned".to_string()))?;
+            match st.pending.as_ref() {
+                Some(p) if now_round >= p.due_round => st.pending.take(),
+                _ => None,
             }
-            pieces.push((block_handle(&l.state.res_slot)?, 0, e * 4));
-            pieces.push((block_handle(&l.state.res_expert)?, 0, k * 4));
-            pieces.push((block_handle(&l.state.lastuse)?, 0, k * 4));
+        };
+        if let Some(p) = pending_due {
+            face.fence_streams(owl_iface::contract::UpStream::H2d).await?;
+            let wrefs: Vec<(&Bytes, usize, &[u8])> = p
+                .writes
+                .iter()
+                .map(|(b, o, d)| (b, *o, d.as_slice()))
+                .collect();
+            face.htod_batch(&wrefs).await?;
+            if let Ok(mut st) = self.adaptive.lock() {
+                st.live = p.live;
+                if !p.slot_expert.is_empty() {
+                    st.slot_expert = p.slot_expert;
+                }
+                for (li, ex) in p.moves {
+                    if let Some(row) = st.last_move.get_mut(li) {
+                        if let Some(cell) = row.get_mut(ex as usize) {
+                            *cell = p.move_round;
+                        }
+                    }
+                }
+            }
+            owl_shared::log_info!(
+                "paged",
+                "adaptive(global): 提交延迟换槽 {} expert（轮 {}，H2d 预取完成）",
+                p.swaps,
+                now_round
+            );
         }
-        let refs: Vec<(&Bytes, usize, usize)> =
-            pieces.iter().map(|(b, off, len)| (b, *off, *len)).collect();
-        let blob = face.dtoh_batch(&refs).await?;
-        let mut snaps: Vec<AdaptiveSnap> = Vec::with_capacity(pr.layers.len());
-        let mut off = 0usize;
-        for (li, _l) in pr.layers.iter().enumerate() {
-            let rs = decode_u32(&blob, off, e, li, "res_slot")?;
-            off += e * 4;
-            let re = decode_u32(&blob, off, k, li, "res_expert")?;
-            off += k * 4;
-            let lu = decode_u32(&blob, off, k, li, "lastuse")?;
-            off += k * 4;
-            snaps.push(AdaptiveSnap {
-                res_slot: rs,
-                res_expert: re,
-                lastuse: lu,
-                res_slot_b: pieces[li * 3].0.clone(),
-                res_expert_b: pieces[li * 3 + 1].0.clone(),
-            });
+        if self
+            .adaptive
+            .lock()
+            .map_err(|_| ModelError::Msg("adaptive: host 热度账锁 poisoned".to_string()))?
+            .pending
+            .is_some()
+        {
+            // 还在两 window 预取窗内：本轮/下轮继续用旧槽表服务，零设备往返。
+            return Ok(0);
         }
 
-        // D2H 有读语义（先排空 COMPUTE），此后 host-mapped hist 是稳定的。
+        // ── ① 变槽静态桥档：零 D2H ────────────────────────────────────
+        // `owl_moe_paged_bridge_front_f32` 直接把热度/命中账写到 host-mapped
+        // `stat.tensor`；槽表 `res_expert` 在 static 档只由 host 自适应改，
+        // 因此用 host 镜像即可。省掉每 2 轮一次 D2H 同步（实测 ~1.5-2.5ms/轮）。
+        // **变槽静态桥档：槽表用 host 镜像，只 D2H stat.dev** ────────────
+        // `res_expert` 在 static 档只由 host 自适应改（kernel 不写），`res_slot`
+        // 可由它反推；变槽路径不用 lastuse。D2H 片段从 4/层降到 1/层（只读
+        // stat.dev），仍保留设备写 stat 的快路（host-mapped 写穿 PCIe 实测拖慢 GPU）。
+        let host_slot_shadow = pr.spec.variable_slots()
+            && pr.spec.evict == paged::EvictPolicy::Static
+            && pr.spec.pcie_num == 0
+            && matches!(
+                pr.spec.quant,
+                paged::PagedQuant::AwqG32 | paged::PagedQuant::AwqG32A8
+            )
+            && pr
+                .cpu_bridge
+                .as_ref()
+                .is_some_and(|b| b.max_cpu() == 0);
+        let mut snaps: Vec<AdaptiveSnap> = Vec::with_capacity(pr.layers.len());
+        if host_slot_shadow {
+            let stat_bytes = paged::PagedStat::host_words(e) * 4;
+            let mut pieces: Vec<(Bytes, usize, usize)> = Vec::with_capacity(pr.layers.len());
+            let mut dyn_b: Vec<(Bytes, Bytes)> = Vec::with_capacity(pr.layers.len());
+            for (li, l) in pr.layers.iter().enumerate() {
+                if l.state.stat.experts != e {
+                    return Err(ModelError::Msg(format!(
+                        "adaptive: 层 {li} stat.experts {} ≠ {e}",
+                        l.state.stat.experts
+                    )));
+                }
+                let dev = l.state.stat.dev.as_ref().ok_or_else(|| {
+                    ModelError::Msg(format!("adaptive: 层 {li} 缺 stat.dev（变槽档需要设备 stat）"))
+                })?;
+                pieces.push((block_handle(dev)?, 0, stat_bytes));
+                dyn_b.push((
+                    block_handle(&l.state.res_slot)?,
+                    block_handle(&l.state.res_expert)?,
+                ));
+            }
+            let refs: Vec<(&Bytes, usize, usize)> =
+                pieces.iter().map(|(b, off, len)| (b, *off, *len)).collect();
+            let blob = face.dtoh_batch(&refs).await?;
+            let mut off = 0usize;
+            for (_li, l) in pr.layers.iter().enumerate() {
+                if l.state.stat.host != 0 {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            blob.as_ptr().add(off),
+                            l.state.stat.host as *mut u8,
+                            stat_bytes,
+                        );
+                    }
+                }
+                off += stat_bytes;
+            }
+            // 槽表 host 镜像（首次从装载期 placement 补齐到 cap）。
+            let mut slot_expert = {
+                let mut st = self
+                    .adaptive
+                    .lock()
+                    .map_err(|_| ModelError::Msg("adaptive: host 热度账锁 poisoned".to_string()))?;
+                if st.slot_expert.len() != pr.layers.len()
+                    || st.slot_expert.iter().any(|row| row.len() != k)
+                {
+                    st.slot_expert = (0..pr.layers.len())
+                        .map(|li| {
+                            let mut row = vec![u32::MAX; k];
+                            if let Some(pl) = pr.placement.get(li) {
+                                for (slot, &ex) in pl.iter().enumerate().take(k) {
+                                    row[slot] = ex;
+                                }
+                            }
+                            row
+                        })
+                        .collect();
+                }
+                st.slot_expert.clone()
+            };
+            for li in 0..pr.layers.len() {
+                let re = std::mem::take(&mut slot_expert[li]);
+                let mut rs = vec![u32::MAX; e];
+                for (slot, &ex) in re.iter().enumerate() {
+                    if (ex as usize) < e {
+                        rs[ex as usize] = slot as u32;
+                    }
+                }
+                snaps.push(AdaptiveSnap {
+                    res_slot: rs,
+                    res_expert: re,
+                    lastuse: vec![0u32; k],
+                    res_slot_b: dyn_b[li].0.clone(),
+                    res_expert_b: dyn_b[li].1.clone(),
+                });
+            }
+        } else {
+            // ── 旧路：一次批量 D2H：全层 res_slot / res_expert / lastuse + 设备 stat ──
+            let stat_bytes = paged::PagedStat::host_words(e) * 4;
+            let mut pieces: Vec<(Bytes, usize, usize)> = Vec::with_capacity(pr.layers.len() * 4);
+            let mut dyn_b: Vec<(Bytes, Bytes)> = Vec::with_capacity(pr.layers.len());
+            for (li, l) in pr.layers.iter().enumerate() {
+                if l.state.stat.experts != e {
+                    return Err(ModelError::Msg(format!(
+                        "adaptive: 层 {li} stat.experts {} ≠ {e}",
+                        l.state.stat.experts
+                    )));
+                }
+                let b_rs = block_handle(&l.state.res_slot)?;
+                let b_re = block_handle(&l.state.res_expert)?;
+                pieces.push((b_rs.clone(), 0, e * 4));
+                pieces.push((b_re.clone(), 0, k * 4));
+                pieces.push((block_handle(&l.state.lastuse)?, 0, k * 4));
+                dyn_b.push((b_rs, b_re));
+                if let Some(dev) = l.state.stat.dev.as_ref() {
+                    pieces.push((block_handle(dev)?, 0, stat_bytes));
+                }
+            }
+            let refs: Vec<(&Bytes, usize, usize)> =
+                pieces.iter().map(|(b, off, len)| (b, *off, *len)).collect();
+            let blob = face.dtoh_batch(&refs).await?;
+            let mut off = 0usize;
+            for (li, l) in pr.layers.iter().enumerate() {
+                let rs = decode_u32(&blob, off, e, li, "res_slot")?;
+                off += e * 4;
+                let re = decode_u32(&blob, off, k, li, "res_expert")?;
+                off += k * 4;
+                let lu = decode_u32(&blob, off, k, li, "lastuse")?;
+                off += k * 4;
+                if l.state.stat.dev.is_some() {
+                    // 设备 stat 回灌 host 镜像：read_hist/命中账/审计仍读 host 指针。
+                    if l.state.stat.host != 0 {
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                blob.as_ptr().add(off),
+                                l.state.stat.host as *mut u8,
+                                stat_bytes,
+                            );
+                        }
+                    }
+                    off += stat_bytes;
+                }
+                snaps.push(AdaptiveSnap {
+                    res_slot: rs,
+                    res_expert: re,
+                    lastuse: lu,
+                    res_slot_b: dyn_b[li].0.clone(),
+                    res_expert_b: dyn_b[li].1.clone(),
+                });
+            }
+        }
+
+        // 旧路 D2H 有读语义（先排空 COMPUTE）；新路 host-mapped 在轮末已可见。
         let Some(hist) = pr.read_hist() else {
             return Ok(0);
         };
@@ -965,8 +1157,9 @@ impl Qwen4Model {
             )));
         }
 
+        let decay_eff = cfg.decay;
         // ── ② decay + 差分（锁只覆盖纯 host 账，不跨 await）──
-        let (heat, last_moves): (Vec<Vec<f32>>, Vec<Vec<u32>>) = {
+        let (heat, last_moves, frozen_was): (Vec<Vec<f32>>, Vec<Vec<u32>>, bool) = {
             let mut st = self
                 .adaptive
                 .lock()
@@ -983,7 +1176,7 @@ impl Qwen4Model {
                 for (li, row) in hist.iter().enumerate() {
                     for (ei, &cur) in row.iter().enumerate() {
                         let delta = cur.saturating_sub(st.prev[li][ei]) as f32;
-                        st.heat[li][ei] = st.heat[li][ei] * cfg.decay + delta;
+                        st.heat[li][ei] = st.heat[li][ei] * decay_eff + delta;
                     }
                 }
                 st.prev = hist.clone();
@@ -993,25 +1186,492 @@ impl Qwen4Model {
             if !move_shape_ok {
                 st.last_move = vec![vec![0u32; e]; hist.len()];
             }
-            (st.heat.clone(), st.last_move.clone())
+            (st.heat.clone(), st.last_move.clone(), st.frozen)
         };
 
-        // **候选证据闸**：每层至少积累 E 个 token 的路由行（= E × top_k 条
-        // route）才允许重排；否则让 CPU bridge 承接 miss，避免在 2 轮噪声上
-        // 换槽。hist 是跨轮累计量（verify 窗口计数），长请求/多 turn 自然
-        // 越过门槛；一条短请求通常不触发任何搬页（稳态即 0 swap）。
-        let evidence_rows = (e as u64).saturating_mul((moe.top_k.max(1)) as u64);
-        let enough: Vec<bool> = hist
-            .iter()
-            .map(|h| h.iter().map(|&x| x as u64).sum::<u64>() >= evidence_rows)
-            .collect();
+        // ── **可变槽预算（高卸载）**：全局 top-B 分配 ─────────────────────
+        // 每层 bank 容量 cap=slots，总活跃预算 budget=layers×active_slots。
+        // target = 全体 (层, expert) 按 heat 排名 top-B（每层 ≤cap；同热度
+        // 优先保留当前 resident 防抖）。每拍只执行 gain 合格的跨层/层内配对
+        // 换槽（1 add + 1 evict 保持总活跃 B），避免逐层固定 K 的 oracle 上限。
+        if pr.spec.variable_slots() {
+            let cap = pr.spec.slots;
+            let n_layers = pr.layers.len();
+            let budget = n_layers * pr.spec.active_slots;
+            // 当前活跃集（过滤哨兵/越界）；同时建立每层 res_expert slot→expert。
+            let mut resident = vec![vec![false; e]; n_layers];
+            let mut active_slots: Vec<Vec<(usize, u32)>> = Vec::with_capacity(n_layers);
+            for li in 0..n_layers {
+                let mut row = Vec::new();
+                for (slot, &ex) in snaps[li].res_expert.iter().enumerate() {
+                    if (ex as usize) < e && snaps[li].res_slot[ex as usize] == slot as u32 {
+                        resident[li][ex as usize] = true;
+                        row.push((slot, ex));
+                    }
+                }
+                active_slots.push(row);
+            }
+            // 全局 top-B（每层 cap）：同热度 resident 优先，再按 (li, e) 定序。
+            // **不要全量 sort 10240 个候选**（每拍 ~1ms 主机税）：每层先
+            // `select_nth` 取 top-cap（≤128），再全局 `select_nth` 取 top-budget。
+            let mut cand: Vec<(f32, bool, usize, u32)> = Vec::with_capacity(n_layers * cap);
+            for (li, row) in heat.iter().enumerate() {
+                let mut lay: Vec<(f32, bool, u32)> = row
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, &h)| h.is_finite())
+                    .map(|(x, &h)| (h, resident[li][x], x as u32))
+                    .collect();
+                if lay.len() > cap {
+                    lay.select_nth_unstable_by(cap, |a, b| {
+                        b.0.partial_cmp(&a.0)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                            .then_with(|| b.1.cmp(&a.1))
+                            .then_with(|| a.2.cmp(&b.2))
+                    });
+                    lay.truncate(cap);
+                }
+                for (h, res, x) in lay {
+                    cand.push((h, res, li, x));
+                }
+            }
+            if cand.len() > budget {
+                cand.select_nth_unstable_by(budget, |a, b| {
+                    b.0.partial_cmp(&a.0)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| b.1.cmp(&a.1))
+                        .then_with(|| a.2.cmp(&b.2))
+                        .then_with(|| a.3.cmp(&b.3))
+                });
+                cand.truncate(budget);
+            }
+            let mut target = vec![vec![false; e]; n_layers];
+            let mut taken = 0usize;
+            for (_, _, li, x) in cand {
+                if !target[li][x as usize] {
+                    target[li][x as usize] = true;
+                    taken += 1;
+                }
+            }
+            if taken != budget {
+                return Err(ModelError::Msg(format!(
+                    "adaptive(global): 只能选出 {taken} 个目标槽 < 预算 {budget}"
+                )));
+            }
+            // 全局放置缺口（热度质量）：锁住后不再每拍在 top-B 边界做 1~11
+            // 个换槽 + face.sync；缺口回升 >3% 再解锁学习。
+            let total_h: f64 = heat
+                .iter()
+                .flat_map(|r| r.iter())
+                .filter(|x| x.is_finite())
+                .map(|&x| x as f64)
+                .sum();
+            let cur_h: f64 = (0..n_layers)
+                .map(|li| {
+                    active_slots[li]
+                        .iter()
+                        .map(|&(_, ex)| heat[li][ex as usize] as f64)
+                        .sum::<f64>()
+                })
+                .sum();
+            let tgt_h: f64 = (0..n_layers)
+                .map(|li| {
+                    let row = &heat[li];
+                    row.iter()
+                        .enumerate()
+                        .filter(|(x, _)| target[li][*x])
+                        .map(|(_, &v)| v as f64)
+                        .sum::<f64>()
+                })
+                .sum();
+            let global_gap = if total_h > 0.0 {
+                ((tgt_h - cur_h) / total_h).max(0.0)
+            } else {
+                0.0
+            };
+            if frozen_was {
+                if global_gap <= ADAPT_GLOBAL_UNLOCK_GAP {
+                    return Ok(0);
+                }
+                if let Ok(mut st) = self.adaptive.lock() {
+                    st.frozen = false;
+                    st.frozen_check_round = 0;
+                    st.no_swap_ticks = 0;
+                }
+                owl_shared::log_info!(
+                    "paged",
+                    "adaptive(global): 解锁（全局放置缺口 {:.2}% > {:.2}%）",
+                    global_gap * 100.0,
+                    ADAPT_GLOBAL_UNLOCK_GAP * 100.0
+                );
+            } else if now_round >= ADAPT_GLOBAL_LOCK_MIN_ROUND
+                && global_gap < ADAPT_GLOBAL_LOCK_GAP
+            {
+                if let Ok(mut st) = self.adaptive.lock() {
+                    st.frozen = true;
+                    st.frozen_check_round = now_round;
+                }
+                owl_shared::log_info!(
+                    "paged",
+                    "adaptive(global): 锁定放置（全局放置缺口 {:.2}% < {:.2}%，轮 {}）",
+                    global_gap * 100.0,
+                    ADAPT_GLOBAL_LOCK_GAP * 100.0,
+                    now_round
+                );
+                return Ok(0);
+            }
+            // 每层按 target 做本地配对；余量进全局 adds/clears 池（跨层配对）。
+            struct VOp {
+                add_li: usize,
+                add_slot: usize,
+                hot: u32,
+                evict: Option<(usize, usize, u32)>,
+                gain: f32,
+            }
+            let mut ops: Vec<VOp> = Vec::new();
+            let mut pand: Vec<(f32, usize, u32, usize)> = Vec::new();
+            let mut pclr: Vec<(f32, usize, u32, usize)> = Vec::new();
+            let mut total_heat = 0.0f64;
+            let mut n_heat = 0usize;
+            for row in &heat {
+                for &h in row {
+                    if h.is_finite() {
+                        total_heat += h as f64;
+                        n_heat += 1;
+                    }
+                }
+            }
+            let mean_heat = if n_heat > 0 { (total_heat / n_heat as f64) as f32 } else { 0.0 };
+            let min_abs = 0.25 * cfg.min_gain.max(0.0) * mean_heat;
+            let gain_req = cfg.min_gain.max(0.0);
+            for li in 0..n_layers {
+                let mut adds: Vec<(f32, u32)> = Vec::new();
+                let mut removes: Vec<(f32, u32, usize)> = Vec::new();
+                for x in 0..e {
+                    if target[li][x] && !resident[li][x] {
+                        adds.push((heat[li][x], x as u32));
+                    }
+                }
+                for &(slot, ex) in &active_slots[li] {
+                    if !target[li][ex as usize] {
+                        removes.push((heat[li][ex as usize], ex, slot));
+                    }
+                }
+                let mut free_slots: Vec<usize> = (0..cap)
+                    .filter(|&slot| snaps[li].res_expert[slot] as usize >= e)
+                    .collect();
+                adds.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then(a.1.cmp(&b.1)));
+                removes.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+                let npair = adds.len().min(removes.len());
+                for i in 0..npair {
+                    let (hh, hot) = adds[i];
+                    let (hc, cold, slot) = removes[i];
+                    ops.push(VOp {
+                        add_li: li,
+                        add_slot: slot,
+                        hot,
+                        evict: Some((li, slot, cold)),
+                        gain: hh - hc,
+                    });
+                }
+                for &(hh, hot) in adds.iter().skip(npair) {
+                    let slot = free_slots.pop().ok_or_else(|| {
+                        ModelError::Msg(format!(
+                            "adaptive(global): 层 {li} 无空槽可放 expert {hot}（cap={cap}）"
+                        ))
+                    })?;
+                    pand.push((hh, li, hot, slot));
+                }
+                for &(hc, cold, slot) in removes.iter().skip(npair) {
+                    pclr.push((hc, li, cold, slot));
+                }
+            }
+            pand.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+            pclr.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+            let npair = pand.len().min(pclr.len());
+            for i in 0..npair {
+                let (hh, ali, hot, aslot) = pand[i];
+                let (hc, eli, cold, eslot) = pclr[i];
+                ops.push(VOp {
+                    add_li: ali,
+                    add_slot: aslot,
+                    hot,
+                    evict: Some((eli, eslot, cold)),
+                    gain: hh - hc,
+                });
+            }
+            // 收益/保护/冷却门：同 fixed select 的口径（target 边界不追噪声）。
+            let recent = |li: usize, x: u32, win: u32| -> bool {
+                let lm = last_moves.get(li).and_then(|r| r.get(x as usize)).copied().unwrap_or(0);
+                lm != 0 && win > 0 && now_round.saturating_sub(lm) < win
+            };
+            ops.retain(|op| {
+                let h = heat[op.add_li][op.hot as usize];
+                let c = op
+                    .evict
+                    .as_ref()
+                    .map(|&(el, _, cold)| heat[el][cold as usize])
+                    .unwrap_or(0.0);
+                if h <= 0.0 || h <= c * (1.0 + gain_req) || (h - c) <= min_abs {
+                    return false;
+                }
+                if recent(op.add_li, op.hot, ADAPT_COOLDOWN_ROUNDS) {
+                    return false;
+                }
+                if let Some((el, _, cold)) = op.evict {
+                    if recent(el, cold, ADAPT_PROTECT_ROUNDS) {
+                        return false;
+                    }
+                }
+                true
+            });
+            ops.sort_by(|a, b| {
+                b.gain.partial_cmp(&a.gain).unwrap_or(std::cmp::Ordering::Equal)
+                    .then(a.add_li.cmp(&b.add_li))
+                    .then(a.add_slot.cmp(&b.add_slot))
+            });
+            let limit = if total > 0 { total } else { cap };
+            ops.truncate(limit);
+            if ops.is_empty() {
+                let locked = {
+                    let mut st = self
+                        .adaptive
+                        .lock()
+                        .map_err(|_| ModelError::Msg("adaptive: host 热度账锁 poisoned".to_string()))?;
+                    st.no_swap_ticks = st.no_swap_ticks.saturating_add(1);
+                    if st.no_swap_ticks >= ADAPT_NO_SWAP_LOCK_TICKS && !st.frozen {
+                        st.frozen = true;
+                        st.frozen_check_round = now_round;
+                        Some(st.no_swap_ticks)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(n) = locked {
+                    owl_shared::log_info!(
+                        "paged",
+                        "adaptive(global): 无换槽锁定放置（连续 {n} 拍无合格换槽，轮 {now_round}）"
+                    );
+                }
+                return Ok(0);
+            }
+            if let Ok(mut st) = self.adaptive.lock() {
+                st.no_swap_ticks = 0;
+            }
+            // **ADAPT_LAG=2 预取**：新专家写入当前空槽（旧槽表仍服务本轮/下轮），
+            // 到 due_round 才提交槽表；不再覆盖被换出槽 ⇒ 预取与旧表读取无数据竞争。
+            let mut free_slots: Vec<Vec<usize>> = snaps
+                .iter()
+                .map(|sn| {
+                    (0..cap)
+                        .filter(|&slot| sn.res_expert[slot] as usize >= e)
+                        .collect()
+                })
+                .collect();
+            let mut chosen: Vec<VOp> = Vec::with_capacity(ops.len());
+            for mut op in ops {
+                let Some(slot) = free_slots[op.add_li].pop() else {
+                    continue;
+                };
+                op.add_slot = slot;
+                chosen.push(op);
+            }
+            if chosen.is_empty() {
+                return Ok(0);
+            }
+            let mut new_re: Vec<Vec<u32>> = snaps.iter().map(|sn| sn.res_expert.clone()).collect();
+            let mut new_rs: Vec<Vec<u32>> = snaps.iter().map(|sn| sn.res_slot.clone()).collect();
+            let mut touched = vec![false; n_layers];
+            let mut moves: Vec<(usize, u32)> = Vec::with_capacity(chosen.len() * 2);
+            for op in &chosen {
+                if let Some((el, eslot, cold)) = op.evict {
+                    if new_re[el][eslot] != cold || new_rs[el][cold as usize] != eslot as u32 {
+                        return Err(ModelError::Msg(format!(
+                            "adaptive(global): 槽表失配 层 {el} slot {eslot} expect {cold}"
+                        )));
+                    }
+                    new_re[el][eslot] = u32::MAX;
+                    new_rs[el][cold as usize] = u32::MAX;
+                    touched[el] = true;
+                    moves.push((el, cold));
+                }
+                if new_re[op.add_li][op.add_slot] != u32::MAX {
+                    return Err(ModelError::Msg(format!(
+                        "adaptive(global): 层 {} 预取槽 {} 非空（={}）",
+                        op.add_li, op.add_slot, new_re[op.add_li][op.add_slot]
+                    )));
+                }
+                if new_rs[op.add_li][op.hot as usize] != u32::MAX {
+                    return Err(ModelError::Msg(format!(
+                        "adaptive(global): 层 {} expert {} 预取前仍在槽 {}",
+                        op.add_li, op.hot, new_rs[op.add_li][op.hot as usize]
+                    )));
+                }
+                new_rs[op.add_li][op.hot as usize] = op.add_slot as u32;
+                new_re[op.add_li][op.add_slot] = op.hot;
+                touched[op.add_li] = true;
+                moves.push((op.add_li, op.hot));
+            }
+            let mut writes: Vec<(Bytes, usize, Vec<u8>)> = Vec::new();
+            for li in 0..n_layers {
+                if touched[li] {
+                    writes.push((snaps[li].res_slot_b.clone(), 0, encode_u32(&new_rs[li])));
+                    writes.push((
+                        snaps[li].res_expert_b.clone(),
+                        0,
+                        encode_u32(&new_re[li]),
+                    ));
+                }
+            }
+            // DMA 源：从 add 层 host bank 的 hot expert 九段拷到该层空槽。
+            let mut dma_srcs: Vec<(Bytes, usize, usize, usize)> = Vec::new();
+            for op in &chosen {
+                let (paged::PagedHost::Awq(h), paged::PagedSlot::Awq(s)) =
+                    (&pr.layers[op.add_li].host, &pr.layers[op.add_li].slot)
+                else {
+                    return Err(ModelError::Msg(format!(
+                        "adaptive(global): 层 {} 不是 AWQ host/slot",
+                        op.add_li
+                    )));
+                };
+                let cpu = h.cpu.ok_or_else(|| {
+                    ModelError::Msg(format!("adaptive(global): 层 {} 缺 cpu 视图", op.add_li))
+                })?;
+                let handles = [
+                    block_handle(&s.gate)?,
+                    block_handle(&s.up)?,
+                    block_handle(&s.down)?,
+                    block_handle(&s.gate_scale)?,
+                    block_handle(&s.up_scale)?,
+                    block_handle(&s.down_scale)?,
+                    block_handle(&s.gate_zp)?,
+                    block_handle(&s.up_zp)?,
+                    block_handle(&s.down_zp)?,
+                ];
+                let segs = cpu.expert_segments(op.hot as usize).map_err(|err| {
+                    ModelError::Msg(format!(
+                        "adaptive(global): 层 {} expert {}: {err}",
+                        op.add_li, op.hot
+                    ))
+                })?;
+                for (ix, seg) in segs.iter().enumerate() {
+                    dma_srcs.push((
+                        handles[ix].clone(),
+                        op.add_slot * seg.len(),
+                        seg.as_ptr() as usize,
+                        seg.len(),
+                    ));
+                }
+            }
+            let drefs: Vec<(&Bytes, usize, &[u8])> = dma_srcs
+                .iter()
+                .map(|(b, off, ptr, len)| {
+                    let src = unsafe { std::slice::from_raw_parts(*ptr as *const u8, *len) };
+                    (b, *off, src)
+                })
+                .collect();
+            face.htod_borrowed_batch_on(
+                owl_iface::contract::UpStream::H2d,
+                &drefs,
+            )
+            .await?;
+            let swaps = chosen.len();
+            let live: Vec<Vec<u32>> = new_re
+                .iter()
+                .map(|row| row.iter().copied().filter(|&x| (x as usize) < e).collect())
+                .collect();
+            if let Ok(mut st) = self.adaptive.lock() {
+                st.pending = Some(PendingAdapt {
+                    due_round: now_round + 2,
+                    writes,
+                    live,
+                    slot_expert: if host_slot_shadow {
+                        new_re
+                    } else {
+                        Vec::new()
+                    },
+                    moves,
+                    move_round: now_round,
+                    swaps,
+                });
+            }
+            owl_shared::log_info!(
+                "paged",
+                "adaptive(global): 预取换入 {} expert（容量 {cap}/活跃预算 {}，跨层/层内配对，H2d 延迟 2 轮提交）",
+                swaps,
+                pr.spec.active_slots
+            );
+            return Ok(swaps);
+        }
+
+        // **放置缺口** = (理想 top-K 热度质量 − 当前驻留热度质量) / 总热度。
+        let mut gap_sum = 0.0f64;
+        let mut gap_layers = 0usize;
+        for li in 0..pr.layers.len() {
+            let row = &heat[li];
+            let total_h: f64 = row
+                .iter()
+                .filter(|x| x.is_finite())
+                .map(|&x| x as f64)
+                .sum();
+            if total_h <= 0.0 {
+                continue;
+            }
+            let cur: f64 = snaps[li]
+                .res_expert
+                .iter()
+                .filter_map(|&e| row.get(e as usize))
+                .filter(|x| x.is_finite())
+                .map(|&x| x as f64)
+                .sum();
+            let mut all: Vec<f32> = row.iter().copied().filter(|x| x.is_finite()).collect();
+            all.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+            let ideal: f64 = all.iter().take(k.min(all.len())).map(|&x| x as f64).sum();
+            gap_sum += ((ideal - cur) / total_h).max(0.0);
+            gap_layers += 1;
+        }
+        let place_gap = if gap_layers > 0 {
+            gap_sum / gap_layers as f64
+        } else {
+            0.0
+        };
+        if frozen_was {
+            if place_gap <= ADAPT_UNLOCK_GAP {
+                return Ok(0);
+            }
+            if let Ok(mut st) = self.adaptive.lock() {
+                st.frozen = false;
+                st.frozen_check_round = 0;
+            }
+            owl_shared::log_info!(
+                "paged",
+                "adaptive: 解锁（放置缺口 {:.2}% > {:.2}%）",
+                place_gap * 100.0,
+                ADAPT_UNLOCK_GAP * 100.0
+            );
+        } else if place_gap < ADAPT_LOCK_GAP {
+            if let Ok(mut st) = self.adaptive.lock() {
+                st.frozen = true;
+                st.frozen_check_round = now_round;
+            }
+            owl_shared::log_info!(
+                "paged",
+                "adaptive: 锁定放置（放置缺口 {:.2}% < {:.2}%，轮 {}）",
+                place_gap * 100.0,
+                ADAPT_LOCK_GAP * 100.0,
+                now_round
+            );
+            return Ok(0);
+        }
 
         // ── ③ host 选 swap（目标 top-K 驻留集 + 保护/冷却；不碰设备）──
+        let per_layer_cap = if total > 0 {
+            cfg.swaps.min(total)
+        } else {
+            cfg.swaps
+        };
         let mut plans: Vec<Vec<paged::ExpertSwap>> = (0..pr.layers.len())
             .map(|li| {
-                if !enough[li] {
-                    return Vec::new();
-                }
                 paged::select_swaps(
                     &heat[li],
                     &snaps[li].res_expert,
@@ -1020,7 +1680,7 @@ impl Qwen4Model {
                     now_round,
                     ADAPT_PROTECT_ROUNDS,
                     ADAPT_COOLDOWN_ROUNDS,
-                    cfg.swaps.min(total.max(1)),
+                    per_layer_cap,
                     cfg.min_gain,
                 )
             })
@@ -1188,6 +1848,9 @@ impl Qwen4Model {
             let rrefs: Vec<&TensorOps> = roots.iter().collect();
             crate::interpreters::eval_ops_multi_scoped_env(&rrefs, face, env, tp).await?;
         }
+        // 不在 host 侧等 swap 落地（Strata ADAPT_LAG 思路）：槽表与权重拷贝
+        // 已入队 COMPUTE 流，下一轮图同流 FIFO 自然排在其后；host 立即返回。
+        // 借用的源是常驻 pinned host bank / 命令池 staging，由服务端保活。
         // **实时镜刷新 + 保护/冷却账更新**（槽表已落）。
         if let Ok(mut st) = self.adaptive.lock() {
             st.live = snaps.iter().map(|s| s.res_expert.clone()).collect();
@@ -1809,6 +2472,26 @@ impl CausalModel for Qwen4Model {
             .is_some_and(|n| n.fold_replay3())
     }
 
+    fn fold_group4(&self) -> bool {
+        let mut dims: Option<(usize, usize, usize, usize)> = None;
+        let mut any = false;
+        for layer in &self.layers {
+            let Some(net) = layer.gdn_mixer() else {
+                continue;
+            };
+            let Some(d) = net.fold_group_dims() else {
+                return false;
+            };
+            match dims {
+                None => dims = Some(d),
+                Some(x) if x != d => return false,
+                _ => {}
+            }
+            any = true;
+        }
+        any
+    }
+
     fn embed(&self) -> &Embedding {
         &self.embed
     }
@@ -1829,13 +2512,13 @@ impl CausalModel for Qwen4Model {
         Module::forward(self, ids, ctx)
     }
 
-    fn flush_expert_profile(&self) -> Result<(), ModelError> {
+    fn log_expert_cache_diag(&self) -> Result<(), ModelError> {
         let Some(pr) = self.paged.as_ref() else {
             return Ok(());
         };
         // **实时命中账**（2026-12-19；零 D2H）：plan 轻路把"本轮 distinct 路由
         // 专家的 hit/miss"累计在 host-mapped `stat[14]/[15]`。turn 末打一行，
-        // 用来把"档不对"与"驻留表和路由对不上"分开。放最前面 ⇒ 不依赖 heat_dump。
+        // 用来把"档不对"与"驻留表和路由对不上"分开。
         // **逐层命中率**（2026-12-19）：只打 4 个代表层，用来看"档的层对齐"
         let per: Vec<String> = [0usize, 13, 26, 39]
             .iter()
@@ -1855,9 +2538,6 @@ impl CausalModel for Qwen4Model {
                 hit as f64 / tot * 100.0
             );
         }
-        let Some(path) = pr.spec.heat_dump.as_ref() else {
-            return Ok(());
-        };
         let Some(hist) = pr.read_hist() else {
             return Ok(());
         };
@@ -1874,13 +2554,6 @@ impl CausalModel for Qwen4Model {
                 .map(|p| p.as_slice())
                 .or_else(|| pr.placement.get(li).map(|p| p.as_slice()))
         };
-        // **STRP 的专家号 = 全局 id**（2026-12-17 复核）：`hist` 是本地 bank
-        // 的形状（EP 窗口档只有 local E 行），必须带上 expert_base / 全局 E。
-        let moe = self
-            .layers
-            .iter()
-            .find_map(|l| l.ffn.moe_spec())
-            .ok_or_else(|| ModelError::Msg("heat_dump: paged 档找不到 MoE spec".into()))?;
         // **命中率上限探针**（2026-12-19）：按**当前驻留表**算每层 top-K 覆盖率
         // = 驻留专家承接的路由条目 / 全部路由条目。它给的是"这个 K 在这份工况下
         // 的天花板"，用来把"命中率低"分成两类原因：档不对（覆盖率就低）vs 放置
@@ -1904,9 +2577,8 @@ impl CausalModel for Qwen4Model {
             cov_sum += hit as f64 / total as f64;
             layers += 1;
         }
-        // **档 vs 驻留表对拍**（2026-12-19）：取一层（有数据的最后一层），把
-        // 直方图 top-3 与 `placement` 前 3 打出来。两者应当**一致**（都来自
-        // `[store.moe] profile`）；不一致 = 设备驻留表没按档放。
+        // **实时热度 vs 驻留表对拍**（2026-12-19）：取一层（有数据的最后一层），把
+        // 直方图 top-3 与 `placement` 前 3 打出来；不一致 = 自适应未跟上热点。
         if let Some((li, row)) = hist
             .iter()
             .enumerate()
@@ -1926,43 +2598,101 @@ impl CausalModel for Qwen4Model {
         if layers > 0 {
             owl_shared::log_info!(
                 "paged",
-                "[hit-ceiling] K={k}/{} 每层 top-K 覆盖率均值 = {:.1}%（{} 层，按本轮路由条目加权）",
+                "[hit-ceiling] K={}{}/{} 每层 top-K 覆盖率均值 = {:.1}%（{} 层，按本轮路由条目加权）",
+                if pr.spec.variable_slots() { format!("global-B{}/cap", pr.spec.active_slots) } else { format!("K={k}") },
+                "",
                 pr.spec.experts,
                 cov_sum / layers as f64 * 100.0,
                 layers
             );
         }
         // **理想覆盖率 / 放置缺口**（2026-12-19 用户提问）：
-        // 同一份 session 直方图重排 top-K = “如果 K 个槽按本轮工况重新放一次，
-        // 上限能到多少”。它与 `[hit-ceiling]`（按当前 placement）的差就是
-        // **放置损失**；`[place-gap]` 直接把“真热点有几成不在槽里”数出来。
-        // 两者永远相等 ⇒ 静态档已经是 oracle；差得多 ⇒ 该上自适应（Strata 默认
-        // 每 2~4 轮 decayed-count 换槽，它自己的文档说 +8% 命中）。
+        // 变槽档按全局 top-B（每层 ≤cap）算理想目标；普通档仍是每层 top-K。
         {
+            let var = pr.spec.variable_slots();
             let mut ideal_sum = 0.0f64;
             let mut ideal_layers = 0usize;
-            let mut gap_num = 0usize; // 理想 top-K 里不在 placement 的个数
-            let mut gap_den = 0usize; // 理想 top-K 总个数
-            let mut hot_miss_rows = 0u64; // 理想热点承接的路由条目里，我们判 miss 的那部分（近似：不在 placement 的条目）
+            let mut gap_num = 0usize;
+            let mut gap_den = 0usize;
+            let mut hot_miss_rows = 0u64;
             let mut all_rows = 0u64;
-            for (li, row) in hist.iter().enumerate() {
-                let total: u64 = row.iter().map(|&v| v as u64).sum();
-                if total == 0 {
-                    continue;
+            if var {
+                let cap = pr.spec.slots;
+                let budget = hist.len() * pr.spec.active_slots;
+                let mut cand: Vec<(u64, bool, usize, usize)> = Vec::new();
+                for (li, row) in hist.iter().enumerate() {
+                    let place = placed(li);
+                    for (e, &v) in row.iter().enumerate() {
+                        let res = place.is_some_and(|p| p.contains(&(e as u32)));
+                        cand.push((v as u64, res, li, e));
+                    }
                 }
-                let mut idx: Vec<usize> = (0..row.len()).collect();
-                idx.sort_by_key(|&e| std::cmp::Reverse(row[e]));
-                let top_k = idx.len().min(k);
-                let top: u64 = idx.iter().take(top_k).map(|&e| row[e] as u64).sum();
-                ideal_sum += top as f64 / total as f64;
-                ideal_layers += 1;
-                all_rows += total;
-                if let Some(place) = placed(li) {
-                    for &e in idx.iter().take(top_k) {
-                        gap_den += 1;
-                        if !place.contains(&(e as u32)) {
-                            gap_num += 1;
-                            hot_miss_rows += row[e] as u64;
+                cand.sort_by(|a, b| {
+                    b.0.cmp(&a.0)
+                        .then_with(|| b.1.cmp(&a.1))
+                        .then_with(|| a.2.cmp(&b.2))
+                        .then_with(|| a.3.cmp(&b.3))
+                });
+                let mut target = vec![vec![false; pr.spec.experts]; hist.len()];
+                let mut picked = vec![0usize; hist.len()];
+                let mut taken = 0usize;
+                for (_, _, li, e) in cand {
+                    if taken >= budget {
+                        break;
+                    }
+                    if picked[li] >= cap || target[li][e] {
+                        continue;
+                    }
+                    target[li][e] = true;
+                    picked[li] += 1;
+                    taken += 1;
+                }
+                for (li, row) in hist.iter().enumerate() {
+                    let total: u64 = row.iter().map(|&v| v as u64).sum();
+                    if total == 0 {
+                        continue;
+                    }
+                    let top: u64 = row
+                        .iter()
+                        .enumerate()
+                        .filter(|(e, _)| target[li][*e])
+                        .map(|(_, &v)| v as u64)
+                        .sum();
+                    ideal_sum += top as f64 / total as f64;
+                    ideal_layers += 1;
+                    all_rows += total;
+                    if let Some(place) = placed(li) {
+                        for (e, &v) in row.iter().enumerate() {
+                            if target[li][e] {
+                                gap_den += 1;
+                                if !place.contains(&(e as u32)) {
+                                    gap_num += 1;
+                                    hot_miss_rows += v as u64;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (li, row) in hist.iter().enumerate() {
+                    let total: u64 = row.iter().map(|&v| v as u64).sum();
+                    if total == 0 {
+                        continue;
+                    }
+                    let mut idx: Vec<usize> = (0..row.len()).collect();
+                    idx.sort_by_key(|&e| std::cmp::Reverse(row[e]));
+                    let top_k = idx.len().min(k);
+                    let top: u64 = idx.iter().take(top_k).map(|&e| row[e] as u64).sum();
+                    ideal_sum += top as f64 / total as f64;
+                    ideal_layers += 1;
+                    all_rows += total;
+                    if let Some(place) = placed(li) {
+                        for &e in idx.iter().take(top_k) {
+                            gap_den += 1;
+                            if !place.contains(&(e as u32)) {
+                                gap_num += 1;
+                                hot_miss_rows += row[e] as u64;
+                            }
                         }
                     }
                 }
@@ -1970,7 +2700,8 @@ impl CausalModel for Qwen4Model {
             if ideal_layers > 0 {
                 owl_shared::log_info!(
                     "paged",
-                    "[hit-ideal] K={k}/{} 同一份直方图重排 top-K 覆盖率 = {:.1}%（{} 层）⇒ 放置损失 {:.1} 点",
+                    "[hit-ideal] {}/{} 同一份直方图重排覆盖率 = {:.1}%（{} 层）⇒ 放置损失 {:.1} 点",
+                    if var { pr.spec.active_slots } else { k },
                     pr.spec.experts,
                     ideal_sum / ideal_layers as f64 * 100.0,
                     ideal_layers,
@@ -1979,7 +2710,7 @@ impl CausalModel for Qwen4Model {
                 if gap_den > 0 {
                     owl_shared::log_info!(
                         "paged",
-                        "[place-gap] 理想 top-K 有 {:.1}% 不在槽里（{} / {} 个层-专家）· 这些热点承接了 {:.1}% 的路由条目",
+                        "[place-gap] 理想热点有 {:.1}% 不在槽里（{} / {} 个层-专家）· 这些热点承接了 {:.1}% 的路由条目",
                         gap_num as f64 / gap_den as f64 * 100.0,
                         gap_num,
                         gap_den,
@@ -2018,13 +2749,7 @@ impl CausalModel for Qwen4Model {
                 );
             }
         }
-        crate::layers::qwen4::moe::paged::write_heat_profile(
-            path,
-            &hist,
-            moe.expert_base,
-            moe.num_experts,
-        )
-        .map_err(|e| ModelError::Msg(format!("heat_dump {} 写入失败: {e}", path.display())))
+        Ok(())
     }
 
     fn last_hidden(&self, ids: &TensorOps, ctx: &ForwardCtx) -> TensorOps {
@@ -2112,15 +2837,45 @@ impl CausalModel for Qwen4Model {
             )));
         }
         let m1 = m + 1;
+        // **4 层一组的 fold 递推**（与 `crate::spec::fold_tree` 同律）：
+        // Qwen4 逐层 `recurrence_cols` 每轮 32 发（~0.24ms + 节点间隙）；
+        // 快路几何一致时改走 `owl_gdn_fold4_cols_f16` ⇒ 8 发，算术/状态逐位不变。
+        let mut dims: Option<(usize, usize, usize, usize)> = None;
+        let mut gchk = 0usize;
+        for layer in &self.layers {
+            let Some(net) = layer.gdn_mixer() else {
+                continue;
+            };
+            dims = net.fold_group_dims();
+            gchk += 1;
+        }
+        if gchk != n_gdn {
+            return Err(ModelError::Msg(format!(
+                "Qwen4 fold_tree: 模型 GDN 层数 {gchk} ≠ 状态组 {n_gdn}"
+            )));
+        }
+        let groupable = !scalar && self.fold_group4();
         let mut roots = Vec::with_capacity(4 * n_gdn);
+        type Entry = (
+            TensorOps,
+            TensorOps,
+            TensorOps,
+            TensorOps,
+            TensorOps,
+            TensorOps,
+            TensorOps,
+            TensorOps,
+        );
+        let mut grouped: Vec<Entry> = Vec::new();
         let mut gi = 0usize;
         for layer in &self.layers {
             let Some(net) = layer.gdn_mixer() else {
                 continue;
             };
-            roots.extend(crate::layers::qwen35::gdn::fold_layer(
+            let rec_l = &rec[gi * per..(gi + 1) * per];
+            let r = crate::layers::qwen35::gdn::fold_layer(
                 net,
-                &rec[gi * per..(gi + 1) * per],
+                rec_l,
                 &gdns_in[gi],
                 &gdns_out[gi],
                 slots,
@@ -2128,13 +2883,64 @@ impl CausalModel for Qwen4Model {
                 cu,
                 m1,
                 scalar,
-            ));
+            );
+            if groupable {
+                // 末根 = 逐层递推；分组档丢弃它，只保留 conv replay 根。
+                for root in r.iter().take(r.len().saturating_sub(1)) {
+                    roots.push(root.clone());
+                }
+                let (nv, _nk, _kd, hv) = dims.ok_or_else(|| {
+                    ModelError::Msg("Qwen4 fold_tree: 分组档缺 GDN 几何（无 GDN 层？）".into())
+                })?;
+                let out = TensorOps::uninit(Dtype::F16, vec![m1, nv, hv]);
+                grouped.push((
+                    rec_l[1].clone(),
+                    rec_l[2].clone(),
+                    rec_l[3].clone(),
+                    rec_l[4].clone(),
+                    rec_l[5].clone(),
+                    gdns_in[gi].rec.clone(),
+                    gdns_out[gi].rec.clone(),
+                    out,
+                ));
+            } else {
+                roots.extend(r);
+            }
             gi += 1;
         }
-        if gi != n_gdn {
-            return Err(ModelError::Msg(format!(
-                "Qwen4 fold_tree: 模型 GDN 层数 {gi} ≠ 状态组 {n_gdn}"
-            )));
+        if groupable {
+            let (nv, nk, kd, hv) = dims.ok_or_else(|| {
+                ModelError::Msg("Qwen4 fold_tree: 分组档缺 GDN 几何（无 GDN 层？）".into())
+            })?;
+            let vd = hv; // 每 head 的 v 维（不是 nv*hv）
+            let q_scale = 1.0 / (kd as f32).sqrt();
+            for chunk in grouped.chunks(4) {
+                let mut four = chunk.to_vec();
+                while four.len() < 4 {
+                    four.push(four.last().expect("chunk 非空").clone());
+                }
+                let g = [0usize, 1, 2, 3].map(|i| GdnRec4 {
+                    q: &four[i].0,
+                    k: &four[i].1,
+                    v: &four[i].2,
+                    g: &four[i].3,
+                    beta: &four[i].4,
+                    state: &four[i].5,
+                    state_out: Some(&four[i].6),
+                    out: &four[i].7,
+                });
+                roots.push(recurrence_varlen4(
+                    g,
+                    slots,
+                    cu,
+                    nv,
+                    nk,
+                    kd,
+                    vd,
+                    q_scale,
+                    chunk.len(),
+                ));
+            }
         }
         Ok(roots)
     }

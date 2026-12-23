@@ -17,7 +17,7 @@
 //!   整个 `run()`。
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -131,14 +131,17 @@ pub struct RowSlot {
     pub y: usize,
 }
 
-/// 一个行段任务：一个专家的一段输出行 × `slots` 里的若干激活行（≤ 8）。
+/// 一个行段任务：一个组的 `groups[group]` 一段输出行 × `slots` 里的若干激活行（≤ 8）。
+///
+/// **紧凑任务**（2026-12-22）：旧形每条任务内嵌 gate/up/down 三份 `ExpertDesc`
+///（~120B，按 r0 段重复 16 次）⇒ 每相构建 ~16KB 任务结构、worker claim 也拷
+/// 同样多字节。现在任务只存 `group` 下标（`RowBatch::groups` 每专家一份），
+/// 任务缩到 ~48B；数值/任务划分/调度序不变。
 #[derive(Clone, Copy)]
 pub struct RowTask {
     pub phase: u8,
-    pub expert: usize,
-    pub gate: ExpertDesc,
-    pub up: ExpertDesc,
-    pub down: ExpertDesc,
+    /// `RowBatch::groups[group]`（该任务的 gate/up/down 三件套）。
+    pub group: usize,
     pub r0: usize,
     pub r1: usize,
     /// `RowBatch::slots[slot0 .. slot0 + nslots]`。
@@ -146,30 +149,56 @@ pub struct RowTask {
     pub nslots: usize,
 }
 
-/// 一相的全部任务 + 每 entry 的缓冲描述。
+/// 一相的全部任务 + 每 entry 的缓冲描述 + 每组专家描述。
 pub struct RowBatch {
     pub tasks: Vec<RowTask>,
     pub slots: Vec<RowSlot>,
+    pub groups: Vec<ExpertMlpDesc>,
+    /// **dataflow 依赖**（Strata `flow_phase` 同形）：`gu_expect[g]` = 组 g 的
+    /// phase0 任务数；phase1 任务开工前自旋等 `gu_done[g] == gu_expect[g]`。
+    /// 空 = 旧 barriered 语义（全部任务可直接跑）。
+    pub gu_expect: Vec<u32>,
+    pub gu_done: Vec<AtomicU32>,
 }
 
 impl RowBatch {
-    pub fn new(tasks: Vec<RowTask>, slots: Vec<RowSlot>) -> Self {
-        Self { tasks, slots }
+    pub fn new(tasks: Vec<RowTask>, slots: Vec<RowSlot>, groups: Vec<ExpertMlpDesc>) -> Self {
+        Self { tasks, slots, groups, gu_expect: Vec::new(), gu_done: Vec::new() }
+    }
+    /// **单批 dataflow**：tasks 前段 phase0、后段 phase1；phase1 只等自己组的
+    /// phase0（等价 Strata `CpuExperts::flow_phase`，去掉中途全局 barrier）。
+    pub fn new_flow(
+        tasks: Vec<RowTask>,
+        slots: Vec<RowSlot>,
+        groups: Vec<ExpertMlpDesc>,
+        gu_expect: Vec<u32>,
+    ) -> Self {
+        let gu_done = (0..gu_expect.len()).map(|_| AtomicU32::new(0)).collect();
+        Self { tasks, slots, groups, gu_expect, gu_done }
+    }
+}
+
+/// phase0 任务完成后记组计数（错误也记，避免 phase1 等者死锁；错误由 run 上抛）。
+fn note_flow_done(batch: &RowBatch, t: &RowTask) {
+    if t.phase == 0 && !batch.gu_done.is_empty() {
+        if let Some(c) = batch.gu_done.get(t.group) {
+            c.fetch_add(1, Ordering::Release);
+        }
     }
 }
 
 const SPIN_LIMIT: u32 = 400_000;
 
-struct State {
-    batch: Option<Arc<RowBatch>>,
-    error: Option<String>,
-}
+/// 一相的完成计数（2026-12-23）：**不再用每 worker 入场旗/phase_closed**。
+///
+/// `done` 同时计任务完成数与 worker 离场数：host 等
+/// `done == n_tasks + threads` ⇒ 全部 worker 已离开本相，batch 借用安全。
+/// host 不再逐 cache line 扫 20 个 SeqCst 旗；worker 也只做一次 `done+1`。
+struct State {}
 
 #[repr(C, align(64))]
 struct Shared {
-    /// 只保护 `batch` / `active` / `error` 这些生命周期状态。
-    /// **热路径的 claim/done 不走 mutex**：23 个 worker 每 task 抢锁会把
-    /// 0.2ms 的 CPU 腿拖成调度开销（2026-12-13 实测）。
+    /// 冷路径（park/wake）才用；热路径不锁。
     state: Mutex<State>,
     cv: Condvar,
     epoch: AtomicU64,
@@ -177,20 +206,21 @@ struct Shared {
     next: AtomicUsize,
     _pad1: [u8; 56],
     done: AtomicUsize,
-    /// 已进入当前 batch 的 worker 数；host 必须等它归零才能清 batch
-    /// （否则旧 worker 可能在下一相 reset 后仍从旧 batch 领任务）。
     _pad2: [u8; 56],
-    active: AtomicUsize,
+    /// 当前 batch 的裸指针（host 借出 `&RowBatch` 直到全部 worker 离场）。
+    batch_ptr: AtomicPtr<RowBatch>,
+    /// 错误只在失败时进锁；常态零锁。
+    err: Mutex<Option<String>>,
+    has_err: AtomicBool,
+    _pad3: [u8; 56],
+    /// 池关闭（Drop）。
     closed: AtomicBool,
 }
 
 impl Shared {
-    fn new() -> Self {
+    fn new(_threads: usize) -> Self {
         Self {
-            state: Mutex::new(State {
-                batch: None,
-                error: None,
-            }),
+            state: Mutex::new(State {}),
             cv: Condvar::new(),
             epoch: AtomicU64::new(0),
             _pad0: [0; 56],
@@ -198,9 +228,20 @@ impl Shared {
             _pad1: [0; 56],
             done: AtomicUsize::new(0),
             _pad2: [0; 56],
-            active: AtomicUsize::new(0),
+            batch_ptr: AtomicPtr::new(std::ptr::null_mut()),
+            err: Mutex::new(None),
+            has_err: AtomicBool::new(false),
+            _pad3: [0; 56],
             closed: AtomicBool::new(false),
         }
+    }
+    fn record_error(&self, e: String) {
+        if let Ok(mut slot) = self.err.lock() {
+            if slot.is_none() {
+                *slot = Some(e);
+            }
+        }
+        self.has_err.store(true, Ordering::Release);
     }
 }
 
@@ -216,7 +257,7 @@ impl CpuRowPool {
         if threads == 0 || threads > 256 {
             return Err(format!("CpuRowPool: threads={threads} 必须在 [1,256]"));
         }
-        let shared = Arc::new(Shared::new());
+        let shared = Arc::new(Shared::new(threads));
         let mut handles = Vec::with_capacity(threads);
         for i in 0..threads {
             let sh = Arc::clone(&shared);
@@ -240,7 +281,7 @@ impl CpuRowPool {
                             );
                         }
                     }
-                    worker(sh)
+                    worker(sh, i)
                 })
                 .map_err(|e| format!("CpuRowPool: 启动 worker {i} 失败: {e}"))?;
             handles.push(h);
@@ -256,53 +297,46 @@ impl CpuRowPool {
         self.threads
     }
 
-    /// 发布一相并等全部任务完成；`batch` 由 worker 共享到 done 为止。
-    pub fn run(&self, batch: Arc<RowBatch>) -> Result<(), String> {
+    /// 发布一相并等全部任务完成；`batch` 借用到全部 worker 离场为止。
+    pub fn run(&self, batch: &RowBatch) -> Result<(), String> {
         if batch.tasks.is_empty() {
             return Ok(());
         }
         let n = batch.tasks.len();
-        let host_batch = Arc::clone(&batch);
-        let batch_ref = Arc::clone(&batch);
+        let shared = &self.shared;
+        shared.has_err.store(false, Ordering::Relaxed);
         {
-            let mut st = self
-                .shared
+            let _st = shared
                 .state
                 .lock()
                 .map_err(|_| "CpuRowPool: state mutex poisoned".to_string())?;
-            st.batch = Some(batch);
-            st.error = None;
-            self.shared.done.store(0, Ordering::Relaxed);
-            self.shared.next.store(0, Ordering::Relaxed);
-            self.shared.epoch.fetch_add(1, Ordering::Release);
-            self.shared.cv.notify_all();
+            shared.done.store(0, Ordering::Relaxed);
+            shared.next.store(0, Ordering::Relaxed);
+            shared
+                .batch_ptr
+                .store(batch as *const RowBatch as *mut RowBatch, Ordering::Relaxed);
+            shared.epoch.fetch_add(1, Ordering::Release);
+            shared.cv.notify_all();
         }
 
-        // **host 也 drain**（Strata/Basalt 同律）：dispatcher 不再空转一个核，
-        // 而是和 worker 一起 claim；23 workers + host = 24 核全用上。
+        // host 也 drain；worker 每相离场各 `done+1`。
         loop {
-            let idx = self.shared.next.fetch_add(1, Ordering::Relaxed);
+            let idx = shared.next.fetch_add(1, Ordering::Relaxed);
             if idx >= n {
                 break;
             }
-            let task = host_batch.tasks[idx];
-            let res = catch_unwind(AssertUnwindSafe(|| run_task(&batch_ref, &task)))
+            let task = batch.tasks[idx];
+            let res = catch_unwind(AssertUnwindSafe(|| run_task(batch, &task)))
                 .unwrap_or_else(|_| Err("CpuRowPool: host panic（已捕获）".to_string()));
             if let Err(e) = res {
-                if let Ok(mut st) = self.shared.state.lock() {
-                    if st.error.is_none() {
-                        st.error = Some(e);
-                    }
-                }
+                shared.record_error(e);
             }
-            self.shared.done.fetch_add(1, Ordering::AcqRel);
+            note_flow_done(batch, &task);
+            shared.done.fetch_add(1, Ordering::AcqRel);
         }
-
-        // host 领完后只读两个 atomic；超过 ~0.2ms 仍未完成才让出/睡眠。
+        let target = n + self.threads;
         let mut spins = 0u32;
-        while self.shared.done.load(Ordering::Acquire) < n
-            || self.shared.active.load(Ordering::Acquire) != 0
-        {
+        while shared.done.load(Ordering::Acquire) < target {
             if spins < 200_000 {
                 std::hint::spin_loop();
                 spins += 1;
@@ -313,18 +347,18 @@ impl CpuRowPool {
                 std::thread::sleep(Duration::from_micros(20));
             }
         }
-        let mut st = self
-            .shared
-            .state
-            .lock()
-            .map_err(|_| "CpuRowPool: state mutex poisoned".to_string())?;
-        let err = st.error.take();
-        st.batch = None;
-        drop(st);
-        match err {
-            Some(e) => Err(e),
-            None => Ok(()),
+        shared.batch_ptr.store(std::ptr::null_mut(), Ordering::Relaxed);
+        if shared.has_err.swap(false, Ordering::AcqRel) {
+            let mut slot = shared
+                .err
+                .lock()
+                .map_err(|_| "CpuRowPool: err mutex poisoned".to_string())?;
+            if let Some(e) = slot.take() {
+                return Err(e);
+            }
+            return Err("CpuRowPool: 任务报错但错误槽为空".to_string());
         }
+        Ok(())
     }
 }
 
@@ -339,7 +373,7 @@ impl Drop for CpuRowPool {
     }
 }
 
-fn worker(shared: Arc<Shared>) {
+fn worker(shared: Arc<Shared>, _wi: usize) {
     let mut seen = 0u64;
     loop {
         if shared.closed.load(Ordering::Acquire) {
@@ -370,40 +404,30 @@ fn worker(shared: Arc<Shared>) {
             }
         }
         seen = shared.epoch.load(Ordering::Acquire);
-        let batch = {
-            let st = match shared.state.lock() {
-                Ok(st) => st,
-                Err(_) => return,
-            };
-            let b = match &st.batch {
-                Some(b) => Arc::clone(b),
-                None => continue,
-            };
-            shared.active.fetch_add(1, Ordering::AcqRel);
-            b
-        };
+        let bptr = shared.batch_ptr.load(Ordering::Acquire);
+        if bptr.is_null() {
+            // 不应发生：host 在清指针前等本 worker `done+1`。
+            shared.done.fetch_add(1, Ordering::AcqRel);
+            continue;
+        }
+        // SAFETY: host 等待 `done == n + threads` 后才清 batch_ptr/归还借用。
+        let batch: &RowBatch = unsafe { &*bptr };
         loop {
             let idx = shared.next.fetch_add(1, Ordering::Relaxed);
             if idx >= batch.tasks.len() {
                 break;
             }
             let task = batch.tasks[idx];
-            let res = catch_unwind(AssertUnwindSafe(|| run_task(&batch, &task)))
+            let res = catch_unwind(AssertUnwindSafe(|| run_task(batch, &task)))
                 .unwrap_or_else(|_| Err("CpuRowPool: worker panic（已捕获）".to_string()));
             if let Err(e) = res {
-                if let Ok(mut st) = shared.state.lock() {
-                    if st.error.is_none() {
-                        st.error = Some(e);
-                    }
-                }
+                shared.record_error(e);
             }
-            let done = shared.done.fetch_add(1, Ordering::AcqRel) + 1;
-            if done >= batch.tasks.len() {
-                shared.cv.notify_all();
-            }
+            note_flow_done(batch, &task);
+            shared.done.fetch_add(1, Ordering::AcqRel);
         }
-        // claim loop 退出（没有任务可领）=> 本 worker 不再触碰本 batch。
-        shared.active.fetch_sub(1, Ordering::AcqRel);
+        // 离场计数（让 host 知道本 worker 不再碰 batch）。
+        shared.done.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -415,6 +439,25 @@ fn run_task(batch: &RowBatch, t: &RowTask) -> Result<(), String> {
         .ok_or_else(|| format!("CpuRowPool: slot 区间 {}..+{} 越界", t.slot0, t.nslots))?;
     if t.nslots == 0 || t.nslots > 8 {
         return Err(format!("CpuRowPool: nslots={} 必须在 [1,8]", t.nslots));
+    }
+    if t.phase == 1 && !batch.gu_expect.is_empty() {
+        let need = *batch
+            .gu_expect
+            .get(t.group)
+            .ok_or_else(|| format!("CpuRowPool: flow group {} 越界", t.group))?;
+        let done = batch
+            .gu_done
+            .get(t.group)
+            .ok_or_else(|| format!("CpuRowPool: flow done group {} 越界", t.group))?;
+        let mut spins = 0u32;
+        while done.load(Ordering::Acquire) < need {
+            spins += 1;
+            if spins < 200_000 {
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
+        }
     }
     // **写面交叠检查**（2026-12-18）：一个任务里的多个 slot 共享同一份权重
     // （`gemv_i8_rows_m` 只读），但**写**必须互斥。只检查**本相位真正会写**的段
@@ -443,21 +486,34 @@ fn run_task(batch: &RowBatch, t: &RowTask) -> Result<(), String> {
             }
         }
     }
+    let group = batch
+        .groups
+        .get(t.group)
+        .ok_or_else(|| format!("CpuRowPool: group {} 越界（groups={}）", t.group, batch.groups.len()))?;
     // SAFETY: host 在 run() 期间保持所有权重/输出/act 缓冲存活；每个任务只写
     // 自己 (expert, 行段, slot) 的地址，任务之间不重叠。
     unsafe {
-        let gate = t.gate.expert();
-        let up = t.up.expert();
-        let down = t.down.expert();
+        let gate = group.gate.expert();
+        let up = group.up.expert();
+        let down = group.down.expert();
+        // 热路径栈数组（nslots≤8）：免掉每 task 2~3 次 Vec 堆分配。
         match t.phase {
             0 => {
-                let mut views = Vec::with_capacity(t.nslots);
-                for s in slots {
+                let first = slots[0]
+                    .xq
+                    .as_ref()
+                    .ok_or("CpuRowPool: phase0 某 slot 缺 xq")?
+                    .view();
+                let mut views_arr = [first; 8];
+                let mut gy = [std::ptr::null_mut::<f32>(); 8];
+                let mut uy = [std::ptr::null_mut::<f32>(); 8];
+                for (i, s) in slots.iter().enumerate() {
                     let xq = s.xq.as_ref().ok_or("CpuRowPool: phase0 某 slot 缺 xq")?;
-                    views.push(xq.view());
+                    views_arr[i] = xq.view();
+                    gy[i] = (s.g as *mut f32).add(t.r0);
+                    uy[i] = (s.u as *mut f32).add(t.r0);
                 }
-                let gy: Vec<*mut f32> = slots.iter().map(|s| (s.g as *mut f32).add(t.r0)).collect();
-                let uy: Vec<*mut f32> = slots.iter().map(|s| (s.u as *mut f32).add(t.r0)).collect();
+                let views = &views_arr[..slots.len()];
                 // **m 行共享一次权重读**（2026-12-20 复核后改回 m 核）：同一 task
                 // 的 slots 是**同一个专家**的 m 个激活行 ⇒ `gemv_i8_rows_m` 一次
                 // 解码的权重喂 m 个点积，每 32 B 权重只解码一遍；dot8×m 要解 m 遍。
@@ -469,8 +525,8 @@ fn run_task(batch: &RowBatch, t: &RowTask) -> Result<(), String> {
                 // 325 µs（19 GB/s）⇒ 用 m 核。
                 // 前置：`rows_m` 要求 r0 为偶（`CHUNK_GU=32` / `CHUNK_D=128` 都满足；
                 // 越界几何由 C 核响亮拒，不静默退化）。
-                gate.gemv_i8_rows_m(&views, t.r0, t.r1, &gy)?;
-                up.gemv_i8_rows_m(&views, t.r0, t.r1, &uy)?;
+                gate.gemv_i8_rows_m(views, t.r0, t.r1, &gy[..slots.len()])?;
+                up.gemv_i8_rows_m(views, t.r0, t.r1, &uy[..slots.len()])?;
                 // act = silu(g)·u + 本行本 32 列组的 int8 量化
                 for s in slots {
                     let g = std::slice::from_raw_parts(s.g as *const f32, t.r1);
@@ -486,14 +542,20 @@ fn run_task(batch: &RowBatch, t: &RowTask) -> Result<(), String> {
                 }
             }
             1 => {
-                let mut views = Vec::with_capacity(t.nslots);
-                for s in slots {
+                let first = slots[0]
+                    .qa
+                    .as_ref()
+                    .ok_or("CpuRowPool: phase1 某 slot 缺 qa")?
+                    .view();
+                let mut views_arr = [first; 8];
+                let mut yy = [std::ptr::null_mut::<f32>(); 8];
+                for (i, s) in slots.iter().enumerate() {
                     let qa = s.qa.as_ref().ok_or("CpuRowPool: phase1 某 slot 缺 qa")?;
-                    views.push(qa.view());
+                    views_arr[i] = qa.view();
+                    yy[i] = (s.y as *mut f32).add(t.r0);
                 }
-                let yy: Vec<*mut f32> = slots.iter().map(|s| (s.y as *mut f32).add(t.r0)).collect();
                 // 同 phase 0：m 行共享一次权重读（r0 偶，见上）。
-                down.gemv_i8_rows_m(&views, t.r0, t.r1, &yy)?;
+                down.gemv_i8_rows_m(&views_arr[..slots.len()], t.r0, t.r1, &yy[..slots.len()])?;
             }
             p => return Err(format!("CpuRowPool: 非法 phase {p}")),
         }
@@ -611,6 +673,7 @@ mod tests {
             ExpertDesc::new(&up),
             ExpertDesc::new(&down),
         );
+        let groups = vec![ExpertMlpDesc { gate: gd, up: ud, down: dd }];
 
         // 4 行激活（一个 expert × 4 个 token 行）
         let xq: Vec<QuantAct> = (0..4)
@@ -646,10 +709,7 @@ mod tests {
                 .step_by(chunk)
                 .map(|r0| RowTask {
                     phase,
-                    expert: 0,
-                    gate: gd,
-                    up: ud,
-                    down: dd,
+                    group: 0,
                     r0,
                     r1: (r0 + chunk).min(rows),
                     slot0: 0,
@@ -661,25 +721,25 @@ mod tests {
         let pool = CpuRowPool::new(4).expect("pool");
         for it in 0..40 {
             let tasks = build(0, 32);
-            let batch = Arc::new(RowBatch::new(tasks, slots.clone()));
+            let batch = Arc::new(RowBatch::new(tasks, slots.clone(), groups.clone()));
             for t in batch.tasks.iter() {
                 run_task(&batch, t).expect("serial p0");
             }
             let serial_g: Vec<f32> = buf.clone();
             buf.iter_mut().for_each(|v| *v = 0.0);
-            pool.run(Arc::clone(&batch)).expect("pool p0");
+            pool.run(&batch).expect("pool p0");
             assert_eq!(buf, serial_g, "轮 {it}: phase0 并行与顺序不逐位一致");
 
             // phase 1：qa 已由 phase 0 写好；两臂都从**同一空白**起步（phase 1 只写 y 段）
             let tasks = build(1, 128);
-            let b1 = Arc::new(RowBatch::new(tasks, slots.clone()));
+            let b1 = Arc::new(RowBatch::new(tasks, slots.clone(), groups.clone()));
             buf.iter_mut().for_each(|v| *v = 0.0);
             for t in b1.tasks.iter() {
                 run_task(&b1, t).expect("serial p1");
             }
             let serial_y: Vec<f32> = buf.clone();
             buf.iter_mut().for_each(|v| *v = 0.0);
-            pool.run(Arc::clone(&b1)).expect("pool p1");
+            pool.run(&b1).expect("pool p1");
             assert_eq!(buf, serial_y, "轮 {it}: phase1 并行与顺序不逐位一致");
             // 下一轮从干净的 g/u/act 起（qa 保留无所谓：phase 0 会重写整组）
             buf.iter_mut().for_each(|v| *v = 0.0);

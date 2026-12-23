@@ -645,6 +645,8 @@ where
             pool: None,
             tp: tp.cloned(),
             cpu_pending: std::collections::HashMap::new(),
+            aux_active: false,
+            deferred_release: Vec::new(),
         };
         let root = match _eval_rec(t, &mut ctx).await {
             Ok(r) => r,
@@ -749,6 +751,8 @@ where
                 .or_else(|| (pool_budget > 0).then(|| PoolRef::Owned(BlockPool::new(pool_budget)))),
             tp: tp.cloned(),
             cpu_pending: std::collections::HashMap::new(),
+            aux_active: false,
+            deferred_release: Vec::new(),
         };
         let r = _eval_rec(t, &mut ctx).await;
         // 池**无论成败都要抽干**:错误路径不抽 = 缓存块被遗弃而 server 仍认
@@ -838,6 +842,8 @@ where
             pool: None,
             tp: tp.cloned(),
             cpu_pending: std::collections::HashMap::new(),
+            aux_active: false,
+            deferred_release: Vec::new(),
         };
         let mut out = Vec::with_capacity(roots.len());
         for r in roots {
@@ -986,6 +992,8 @@ where
                 .or_else(|| (pool_budget > 0).then(|| PoolRef::Owned(BlockPool::new(pool_budget)))),
             tp: tp.cloned(),
             cpu_pending: std::collections::HashMap::new(),
+            aux_active: false,
+            deferred_release: Vec::new(),
         };
         let mut out = Vec::with_capacity(roots.len());
         for r in roots {
@@ -1103,6 +1111,8 @@ where
             pool: None,
             tp: None,
             cpu_pending: std::collections::HashMap::new(),
+            aux_active: false,
+            deferred_release: Vec::new(),
         };
         _eval_rec(t, &mut ctx).await
     })
@@ -1321,6 +1331,13 @@ struct EvalCtx<'a, D> {
     /// **CPU share pending**（P2）：key = `CpuShareSubmit` 节点 id。
     /// submit 把 CPU job 挂这里，finish 收割；只活在单次 eval 内。
     cpu_pending: std::collections::HashMap<u64, CpuPending>,
+    /// **多流支流活跃**（AUX fork 之后、join 之前）：此时 DAG 活性归零的块
+    /// 不能立即还给 slab/池 —— 图 slab 是 host 侧簿记，跨流异步执行还没到
+    /// 最后消费者（实测 shared expert AUX 重叠会 ILLEGAL/错值）。块先记账，
+    /// 到 `Op::Join` 已把 AUX 链尾接到 origin 之后才真归还。
+    aux_active: bool,
+    /// 支流活跃期逻辑死亡、等 Join 后再归还的块 id。
+    deferred_release: Vec<u64>,
 }
 
 /// **块池的所有权形态**（2026-12-16 持久池）。
@@ -1424,6 +1441,34 @@ where
     /// 这条判据不改变**顺序承诺**:两条路的命令序都与源码顺序一致。
     async fn emit_launch(&mut self, msg: owl_iface::contract::LaunchMsg) -> Result<(), ModelError> {
         emit_launch_pooled(self.face, self.pool.is_some(), msg).await
+    }
+
+    /// **支流死亡块延迟归还**：只在 Join 已经建立“origin 等 AUX 链尾”之后调用。
+    /// 非池（捕获 slab）路径批量一条 free；有池路径逐块 give_back（零命令）。
+    async fn flush_deferred_release(&mut self) -> Result<(), ModelError> {
+        let ids = std::mem::take(&mut self.deferred_release);
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut free_ids = Vec::with_capacity(ids.len());
+        for id in ids {
+            if !self.arena_set.remove(&id) {
+                continue;
+            }
+            if self
+                .pool
+                .as_mut()
+                .is_some_and(|p| p.get_mut().give_back(id))
+            {
+                continue;
+            }
+            free_ids.push(id);
+        }
+        if !free_ids.is_empty() {
+            self.flush_batch().await?;
+            self.face.free(&free_ids).await?;
+        }
+        Ok(())
     }
 
     /// **换流**(刀 B):与 [`Self::emit_launch`] 同档 —— 池化入口入批
@@ -2458,6 +2503,9 @@ where
         // 未池化 = 一条 `exec` 往返(与 `launch` 同档)。
         Op::Route { sid } => {
             ctx.emit_route(*sid).await?;
+            if *sid == 3 {
+                ctx.aux_active = true;
+            }
             // 两父:`[0]` = 顺序锚(可指向支流命令),`[1]` = 值透传;单父时两者同块。
             ctx.track_alias(vals[1].id);
             vals[1].clone()
@@ -2466,6 +2514,8 @@ where
         // 值面透传 `vals[1]`。
         Op::Join => {
             ctx.emit_join().await?;
+            ctx.aux_active = false;
+            ctx.flush_deferred_release().await?;
             ctx.track_alias(vals[1].id);
             vals[1].clone()
         }
@@ -2822,14 +2872,20 @@ where
                             outcome(bid, bytes, Some(Refuse::NotArena), left_u);
                         } else {
                             outcome(bid, bytes, None, 0);
-                            ctx.arena_set.remove(&bid);
                             // **释放后摘掉块计数**(2026-10-20):`block_users` 按**块**计、
                             // 回收按**父边**递减 ⇒ 同一块被两个节点当父用(残差流常态)时
                             // 计数先到 0,再来一条父边就会**二次 free**。
                             // 不改变计数口径(那会牵动 liveness 四门),只把"已还"的块
                             // 从表里摘掉 ⇒ 第二条父边落到 `NotTracked`(不计账、不还)。
                             ctx.block_users.remove(&bid);
-                            ctx.release_block(bid).await?;
+                            if ctx.aux_active {
+                                // 支流仍在图里异步执行；slab 复用没有跨流依赖 ⇒
+                                // 留到 Join（origin 等 AUX 尾）之后再还。
+                                ctx.deferred_release.push(bid);
+                            } else {
+                                ctx.arena_set.remove(&bid);
+                                ctx.release_block(bid).await?;
+                            }
                         }
                     } else {
                         owl_shared::slab_hint::live_diag::refuse(

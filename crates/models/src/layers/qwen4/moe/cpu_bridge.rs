@@ -40,6 +40,35 @@ pub const CPU_BRIDGE_MAX_T: usize = 16;
 ///
 /// 旧形每次 consume 现分配：8 miss ⇒ 32 个 f32 段（works）+ 24 个量化 Vec（qa），
 /// 每层 ~12 µs 全在 malloc/free 与清零上。现在这些缓冲跟层同寿，只增不减。
+/// 一个 CPU entry 的 scratch 偏移 + 输出行地址 + 权重描述（热路径复用）。
+#[derive(Clone, Copy)]
+struct CpuWork {
+    row: usize,
+    mlp: ExpertMlpDesc,
+    g: usize,
+    u: usize,
+    act: usize,
+    y: usize,
+}
+
+/// consume_rows 的临时 Vec 容量池（随 HostScratch 复用，避免每层十几次堆分配）。
+#[derive(Default)]
+struct ConsumeBufs {
+    pick: Vec<(usize, usize, usize)>,
+    works: Vec<CpuWork>,
+    order: Vec<usize>,
+    /// 每个专家组一份三件套描述（`RowTask.group` 索引）。
+    groups: Vec<ExpertMlpDesc>,
+    /// (group 下标, slot 起点, slot 数)。
+    ginfo: Vec<(usize, usize, usize)>,
+    slot_wi: Vec<usize>,
+    y_addr: Vec<usize>,
+    tasks0: Vec<RowTask>,
+    slots0: Vec<RowSlot>,
+    tasks1: Vec<RowTask>,
+    slots1: Vec<RowSlot>,
+}
+
 #[derive(Default)]
 pub struct HostScratch {
     /// 每 entry 3 段 f32：gate 行 / up 行 / act。
@@ -50,6 +79,8 @@ pub struct HostScratch {
     xq: Option<QuantAct>,
     /// down 的输入量化：每 expert 1 行，cols = intermediate。
     qa: Vec<QuantAct>,
+    /// consume_rows 的可复用缓冲容量。
+    consume: ConsumeBufs,
 }
 
 /// **prefill CPU share 的共享缓冲**（2026-12-20；所有层共用一份）。
@@ -124,6 +155,9 @@ pub struct CpuBridgeLayer {
     pub row: TensorOps,
     /// F32[max_entries]：CPU entry = 路由权重；GPU entry = 0。
     pub weight: TensorOps,
+    /// 设备侧镜像（combine_cpu GPU 核读；host 数组留给 CPU dispatcher）。
+    pub row_dev: TensorOps,
+    pub weight_dev: TensorOps,
     /// F32[max_t, hidden]：publish 写的 x（与 GPU 同时算的同一行）。
     pub x: TensorOps,
     /// F32[max_entries, hidden]：CPU 专家未加权输出（combine 直接读 f32）。
@@ -271,15 +305,6 @@ impl CpuBridgeLayer {
         rows: &[u32],
         cpu_w: &[f32],
     ) -> Result<u32, String> {
-        /// 一个 CPU entry 的三段 scratch 偏移 + 输出行地址 + 权重描述（纯数据，无借用）。
-        struct Work {
-            row: usize,
-            mlp: ExpertMlpDesc,
-            g: usize,
-            u: usize,
-            act: usize,
-            y: usize,
-        }
         // 同一 expert 的多行要**共享一次权重读**（`gemv_i8_rows_m`）⇒ 任务按
         // (expert, 行段) 发射，slot 区间 = 该 expert 在本轮的所有行（≤ 8 一组）。
 
@@ -293,9 +318,24 @@ impl CpuBridgeLayer {
                 self.layer
             ));
         }
+        let mut scratch = self
+            .host_scratch
+            .lock()
+            .map_err(|_| format!("CPU bridge 层 {}: scratch 锁中毒", self.layer))?;
+        let mut cb = std::mem::take(&mut scratch.consume);
+        cb.pick.clear();
+        cb.works.clear();
+        cb.order.clear();
+        cb.groups.clear();
+        cb.ginfo.clear();
+        cb.slot_wi.clear();
+        cb.y_addr.clear();
+        cb.tasks0.clear();
+        cb.slots0.clear();
+        cb.tasks1.clear();
+        cb.slots1.clear();
         let t_idx = Instant::now();
         // (entry, expert, row)；权重为 0 的 entry 由 GPU 算（publish 清过）。
-        let mut pick: Vec<(usize, usize, usize)> = Vec::with_capacity(n);
         for i in 0..n {
             if cpu_w[i] == 0.0 {
                 continue;
@@ -314,13 +354,13 @@ impl CpuBridgeLayer {
                     self.layer
                 ));
             }
-            if pick.iter().any(|&(_, pe, pr)| pe == e && pr == row) {
+            if cb.pick.iter().any(|&(_, pe, pr)| pe == e && pr == row) {
                 return Err(format!(
                     "CPU bridge 层 {}: (expert {e}, row {row}) 重复（顶层路由不该重复）",
                     self.layer
                 ));
             }
-            pick.push((i, e, row));
+            cb.pick.push((i, e, row));
         }
         self.stat_meta_ns
             .fetch_add(t_idx.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -328,7 +368,7 @@ impl CpuBridgeLayer {
         {
             let mut exps: [u32; 64] = [u32::MAX; 64];
             let mut nd = 0usize;
-            for &(_, e, _) in pick.iter() {
+            for &(_, e, _) in cb.pick.iter() {
                 let e = e as u32;
                 if !exps[..nd].contains(&e) {
                     if nd == exps.len() {
@@ -344,31 +384,52 @@ impl CpuBridgeLayer {
         // **真正的 CPU 条目数**（= 本轮 miss 的 (expert,row) 数；发布的总条目是 t×top_k）
         if t > 1 {
             self.stat_entries_tn
-                .fetch_add(pick.len() as u64, Ordering::Relaxed);
+                .fetch_add(cb.pick.len() as u64, Ordering::Relaxed);
             self.stat_n_tn.fetch_add(1, Ordering::Relaxed);
         } else {
             self.stat_entries_t1
-                .fetch_add(pick.len() as u64, Ordering::Relaxed);
+                .fetch_add(cb.pick.len() as u64, Ordering::Relaxed);
             self.stat_n_t1.fetch_add(1, Ordering::Relaxed);
         }
-        if pick.is_empty() {
+        if cb.pick.is_empty() {
+            scratch.consume = cb;
             return Ok(target);
         }
 
-        let mut scratch = self
-            .host_scratch
-            .lock()
-            .map_err(|_| format!("CPU bridge 层 {}: scratch 锁中毒", self.layer))?;
-
-        // xq：t 行 × hidden 的 int8 量化。直借 pinned 段（GPU 在等 done，不再写）。
+        // xq：**只量化有 CPU entry 的 token 行**（2026-12-22；旧形量化全部 t 行，
+        // 而 miss 平均只落 1~2 行 ⇒ 白付 3~4 行）。每个使用的行在 compact xq 里
+        // 占一行，slot 的 xq 描述按 compact 下标取（见下方 slot 构造）。
+        let mut row_slot = [usize::MAX; 32];
+        let mut nrows = 0usize;
+        for &(_, _, row) in cb.pick.iter() {
+            if row >= row_slot.len() {
+                return Err(format!(
+                    "CPU bridge 层 {}: row={row} ≥ 32（publish rowmask 上限）",
+                    self.layer
+                ));
+            }
+            if row_slot[row] == usize::MAX {
+                row_slot[row] = nrows;
+                nrows += 1;
+            }
+        }
         let t_xq = Instant::now();
         {
             // SAFETY: `host_x` 段长 `max_t × hidden`（owner 分配），t ≤ max_t 已校验。
             let x = unsafe { std::slice::from_raw_parts(self.host_x as *const f32, t * h) };
-            let xrows: Vec<&[f32]> = (0..t).map(|r| &x[r * h..(r + 1) * h]).collect();
+            // 栈上固定槽（t ≤ 32，row_slot 长度即上限）：去每层 Vec 堆分配。
+            let mut xrows_arr: [&[f32]; 32] = [&[]; 32];
+            let mut nrows_used = 0usize;
+            for (r, slot) in row_slot.iter().enumerate().take(t) {
+                if *slot != usize::MAX {
+                    xrows_arr[nrows_used] = &x[r * h..(r + 1) * h];
+                    nrows_used += 1;
+                }
+            }
+            let xrows = &xrows_arr[..nrows_used];
             match &mut scratch.xq {
-                Some(q) => q.requantize(&xrows, h)?,
-                None => scratch.xq = Some(QuantAct::quantize(&xrows, h)?),
+                Some(q) => q.requantize(xrows, h)?,
+                None => scratch.xq = Some(QuantAct::quantize(xrows, h)?),
             }
         }
         self.stat_xq_ns
@@ -378,7 +439,7 @@ impl CpuBridgeLayer {
         // 每 entry 3 段（gate 行 / up 行 / act）连续放在层内 scratch；
         // down 输出在 phase 1 直接写进 `host_parts[entry]`（不再中转/拷贝）。
         let per_entry = 3 * inter;
-        let need_buf = pick.len() * per_entry;
+        let need_buf = cb.pick.len() * per_entry;
         // **只增不减**：各层 miss 数不同，旧形每层 shrink 后再 grow 会把整段
         // f32 重新填 0（实际随后全被 worker 覆盖）。容量只增后热路径零清零。
         if scratch.buf.len() < need_buf {
@@ -392,18 +453,17 @@ impl CpuBridgeLayer {
                 "CPU bridge 层 {}: scratch.buf {} < {}×{per_entry}",
                 self.layer,
                 scratch.buf.len(),
-                pick.len()
+                cb.pick.len()
             ));
         }
         let buf_ptr = scratch.buf.as_mut_ptr() as usize;
-        let mut works: Vec<Work> = Vec::with_capacity(pick.len());
-        for (wi, &(entry, e, row)) in pick.iter().enumerate() {
+        for (wi, &(entry, e, row)) in cb.pick.iter().enumerate() {
             let mlp = self
                 .expert_desc
                 .get(e)
                 .map_err(|err| format!("CPU bridge 层 {}: {err}", self.layer))?;
             let base = wi * per_entry;
-            works.push(Work {
+            cb.works.push(CpuWork {
                 row,
                 mlp,
                 g: buf_ptr + base * 4,
@@ -414,14 +474,10 @@ impl CpuBridgeLayer {
                 y: self.host_parts + entry * h * 4,
             });
         }
-        // expert id → 本轮 slot 下标（works 与 pick 同序）。
-        let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
-        for (wi, &(_, e, _)) in pick.iter().enumerate() {
-            match groups.iter_mut().find(|(ge, _)| *ge == e) {
-                Some((_, list)) => list.push(wi),
-                None => groups.push((e, vec![wi])),
-            }
-        }
+        // expert id → 本轮 slot 下标（works 与 pick 同序）：按 expert 排序成
+        // 连续分组（单 Vec，免掉每组一次 inner Vec 堆分配）。
+        cb.order.extend(0..cb.pick.len());
+        cb.order.sort_by_key(|&wi| cb.pick[wi].1);
         self.stat_works_ns
             .fetch_add(t_works.elapsed().as_nanos() as u64, Ordering::Relaxed);
 
@@ -436,37 +492,46 @@ impl CpuBridgeLayer {
                 ));
             }
         }
-        while scratch.qa.len() < pick.len() {
+        while scratch.qa.len() < cb.pick.len() {
             scratch.qa.push(QuantAct::zeroed(inter)?);
         }
         self.stat_qa_ns
             .fetch_add(t_qa.elapsed().as_nanos() as u64, Ordering::Relaxed);
 
         const CHUNK_GU: usize = 32;
-        const CHUNK_D: usize = 128;
+        // **down 行段按 nslots 自适应**（2026-12-23）：台子 e=5,m=1 下
+        // 128→512 把 p1 24.7→19.1µs；但真实层同一 expert 可共享 2~5 行，
+        // 512 行段 ×m=5 的单任务长达 ~44µs，20 worker 20 任务时一个重任务
+        // 卡死整相（线上 p1 mean 曾 30→44）。
+        // **2026-12-23 flow 台子复核（pool=200 冷 DRAM，4 expert m=[2,2,1,1]）**：
+        // m=1 的 512 行段是 m=2 的 256 行段 2 倍长；真实层 n1/n2 混合时
+        // 22 worker 一波里 n1 长任务拖尾（m1=512,m2=256 =92.9µs；m1=256,m2=256
+        // =88.9µs；128/128=89.8µs）。⇒ n≤2 统一 256、n≥3 128。
+        const CHUNK_D_MAX: usize = 512;
         /// 一个任务最多带几行激活（C 核 `owl_awq_gemv_i8_rows_m` 的上限 8）。
         const MAX_M: usize = 8;
 
         // **slot 表按 expert 分组重排**（同一 expert 的多行要共享一次权重读）。
         let t_mk0 = Instant::now();
-        let mut batch_slots: Vec<RowSlot> = Vec::with_capacity(pick.len());
-        let mut ginfo: Vec<(ExpertMlpDesc, usize, usize)> = Vec::with_capacity(groups.len());
         // 每个 slot 对应的原始 `pick` 下标（`works`/`scratch.qa` 的索引）。
         // **必须保存**：phase 0 写 `scratch.qa[wi]`，phase 1 按 slot 顺序读时若直接
         // 拿 slot 下标去索引（旧码 `scratch.qa[k]`），当同一 expert 跨 token 重复、
         // 分组重排后 `slot_wi[k] != k` ⇒ 读成别的 entry 的激活（实测 spec verify
         // t>1 输出退化 `!`；K64 bridge 档质量门抓到）。
-        let mut slot_wi: Vec<usize> = Vec::with_capacity(pick.len());
-        for (_e, idxs) in groups.iter() {
-            let start = batch_slots.len();
-            for &wi in idxs {
-                let w = &works[wi];
+        let mut pos = 0usize;
+        while pos < cb.order.len() {
+            let e = cb.pick[cb.order[pos]].1;
+            let start = cb.slots0.len();
+            let first_wi = cb.order[pos];
+            while pos < cb.order.len() && cb.pick[cb.order[pos]].1 == e {
+                let wi = cb.order[pos];
+                let w = &cb.works[wi];
                 let xq = scratch
                     .xq
                     .as_ref()
                     .ok_or_else(|| format!("CPU bridge 层 {}: xq 缺位", self.layer))?
-                    .row_desc(w.row)?;
-                batch_slots.push(RowSlot {
+                    .row_desc(row_slot[w.row])?;
+                cb.slots0.push(RowSlot {
                     xq: Some(xq),
                     qa: Some(scratch.qa[wi].desc()),
                     g: w.g,
@@ -474,27 +539,51 @@ impl CpuBridgeLayer {
                     act: w.act,
                     y: w.y,
                 });
-                slot_wi.push(wi);
+                cb.slot_wi.push(wi);
+                pos += 1;
             }
-            ginfo.push((works[idxs[0]].mlp, start, idxs.len()));
+            let gi = cb.groups.len();
+            cb.groups.push(cb.works[first_wi].mlp);
+            cb.ginfo.push((gi, start, cb.slots0.len() - start));
         }
-        // phase 1 要用的 y 段地址（batch_slots 随后被 move 进 b0）。
-        let y_addr: Vec<usize> = batch_slots.iter().map(|s| s.y).collect();
+        // phase 1 要用的 y 段地址（slots0 随后被 move 进 b0）。
+        cb.y_addr.extend(cb.slots0.iter().map(|s| s.y));
 
-        // phase 0: gate/up 行段 + act/silu + int8 量化（全在 worker 里）。
-        let mut tasks =
-            Vec::with_capacity(ginfo.len() * inter.div_ceil(CHUNK_GU) * MAX_M.div_ceil(1));
-        for (mlp, start, len) in ginfo.iter() {
+        // **单批 dataflow**（照抄 Strata `CpuExperts::flow_phase`）：tasks 前段
+        // phase0（16 项/组）后段 phase1；phase1 只等自己组 phase0 计数，不再
+        // 在 p0/p1 之间整层 barrier。本组 down 直接读同 group 的 qa/y。
+        let mut expect = vec![0u32; cb.groups.len()];
+        for (gi, start, len) in cb.ginfo.iter() {
             for sub in (0..*len).step_by(MAX_M) {
                 let n = (*len - sub).min(MAX_M);
                 for r0 in (0..inter).step_by(CHUNK_GU) {
                     let r1 = (r0 + CHUNK_GU).min(inter);
-                    tasks.push(RowTask {
+                    cb.tasks0.push(RowTask {
                         phase: 0,
-                        expert: 0,
-                        gate: mlp.gate,
-                        up: mlp.up,
-                        down: mlp.down,
+                        group: *gi,
+                        r0,
+                        r1,
+                        slot0: start + sub,
+                        nslots: n,
+                    });
+                    expect[*gi] += 1;
+                }
+            }
+        }
+        let t_mk1 = Instant::now();
+        for (gi, start, len) in cb.ginfo.iter() {
+            for sub in (0..*len).step_by(MAX_M) {
+                let n = (*len - sub).min(MAX_M);
+                let chunk_d = match n {
+                    1 => CHUNK_D_MAX / 2,
+                    2 => CHUNK_D_MAX / 2,
+                    _ => 128,
+                };
+                for r0 in (0..h).step_by(chunk_d) {
+                    let r1 = (r0 + chunk_d).min(h);
+                    cb.tasks1.push(RowTask {
+                        phase: 1,
+                        group: *gi,
                         r0,
                         r1,
                         slot0: start + sub,
@@ -503,55 +592,31 @@ impl CpuBridgeLayer {
                 }
             }
         }
-        let b0 = RowBatch::new(tasks, batch_slots);
-        self.stat_mk0_ns
-            .fetch_add(t_mk0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        let t_p0 = Instant::now();
-        row_pool.run(Arc::new(b0))?;
-        self.stat_p0_ns
-            .fetch_add(t_p0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-
-        // phase 1: down 行段（输入 = phase 0 worker 量化好的 qa）。
-        let t_mk1 = Instant::now();
-        let mut slots1: Vec<RowSlot> = Vec::with_capacity(pick.len());
-        let mut tasks = Vec::with_capacity(ginfo.len() * h.div_ceil(CHUNK_D) * MAX_M);
-        for (mlp, start, len) in ginfo.iter() {
-            let base = slots1.len();
-            for k in *start..(*start + *len) {
-                slots1.push(RowSlot {
-                    qa: Some(scratch.qa[slot_wi[k]].desc()),
-                    y: y_addr[k],
-                    ..Default::default()
-                });
-            }
-            for sub in (0..*len).step_by(MAX_M) {
-                let n = (*len - sub).min(MAX_M);
-                for r0 in (0..h).step_by(CHUNK_D) {
-                    let r1 = (r0 + CHUNK_D).min(h);
-                    tasks.push(RowTask {
-                        phase: 1,
-                        expert: 0,
-                        gate: mlp.gate,
-                        up: mlp.up,
-                        down: mlp.down,
-                        r0,
-                        r1,
-                        slot0: base + sub,
-                        nslots: n,
-                    });
-                }
-            }
-        }
-        let b1 = RowBatch::new(tasks, slots1);
         self.stat_mk1_ns
             .fetch_add(t_mk1.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        let t_p1 = Instant::now();
-        row_pool.run(Arc::new(b1))?;
-        self.stat_p1_ns
-            .fetch_add(t_p1.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let n0 = cb.tasks0.len();
+        cb.tasks0.append(&mut cb.tasks1);
+        let b = RowBatch::new_flow(
+            std::mem::take(&mut cb.tasks0),
+            std::mem::take(&mut cb.slots0),
+            std::mem::take(&mut cb.groups),
+            expect,
+        );
+        self.stat_mk0_ns
+            .fetch_add(t_mk0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let t_p = Instant::now();
+        row_pool.run(&b)?;
+        let mut all_tasks = b.tasks;
+        let tail = all_tasks.split_off(n0);
+        cb.tasks0 = all_tasks;
+        cb.tasks1 = tail;
+        cb.slots0 = b.slots;
+        cb.groups = b.groups;
+        self.stat_p0_ns
+            .fetch_add(t_p.elapsed().as_nanos() as u64, Ordering::Relaxed);
 
-        // down 已由 phase 1 直接写进 `host_parts[entry]`（同一 pinned 段，
-        // 不再做逐行拷贝）；释放 scratch 后 fence 让 GPU wait 看到全部 CPU 写。
+        // 不再做逐行拷贝）；归还复用容量后 fence 让 GPU wait 看到全部 CPU 写。
+        scratch.consume = cb;
         drop(scratch);
         fence(Ordering::Release);
         Ok(target)
@@ -677,12 +742,14 @@ impl CpuBridgeLayer {
         let mut slots: Vec<RowSlot> = Vec::with_capacity(p);
         let mut tasks0: Vec<RowTask> = Vec::new();
         let mut tasks1: Vec<RowTask> = Vec::new();
+        let mut mlps: Vec<ExpertMlpDesc> = Vec::with_capacity(groups.len());
         let mut start = 0usize;
-        for (e, idxs) in groups.iter() {
+        for (gidx, (e, idxs)) in groups.iter().enumerate() {
             let mlp = self
                 .expert_desc
                 .get(*e)
                 .map_err(|err| format!("CPU prefill share 层 {}: {err}", self.layer))?;
+            mlps.push(mlp);
             for &wi in idxs.iter() {
                 let (entry, _, row) = pick[wi];
                 let xq = QaDesc {
@@ -714,10 +781,7 @@ impl CpuBridgeLayer {
                     let r1 = (r0 + CHUNK_GU).min(inter);
                     tasks0.push(RowTask {
                         phase: 0,
-                        expert: *e,
-                        gate: mlp.gate,
-                        up: mlp.up,
-                        down: mlp.down,
+                        group: gidx,
                         r0,
                         r1,
                         slot0: start + sub,
@@ -728,10 +792,7 @@ impl CpuBridgeLayer {
                     let r1 = (r0 + CHUNK_D).min(h);
                     tasks1.push(RowTask {
                         phase: 1,
-                        expert: *e,
-                        gate: mlp.gate,
-                        up: mlp.up,
-                        down: mlp.down,
+                        group: gidx,
                         r0,
                         r1,
                         slot0: start + sub,
@@ -742,10 +803,10 @@ impl CpuBridgeLayer {
             start += len;
         }
         let t_p0 = Instant::now();
-        row_pool.run(Arc::new(RowBatch::new(tasks0, slots.clone())))?;
+        row_pool.run(&RowBatch::new(tasks0, slots.clone(), mlps.clone()))?;
         let p0_ns = t_p0.elapsed().as_nanos() as u64;
         let t_p1 = Instant::now();
-        row_pool.run(Arc::new(RowBatch::new(tasks1, slots)))?;
+        row_pool.run(&RowBatch::new(tasks1, slots, mlps))?;
         let p1_ns = t_p1.elapsed().as_nanos() as u64;
         drop(scratch);
         // 输出在 pinned host 段：Release fence 让 dispatcher 的 done 写排在 parts 之后。
@@ -835,6 +896,11 @@ impl CpuBridgeRuntime {
         self.layers.get(i).cloned()
     }
 
+    /// 每层交给 CPU 的最大 entry 数（0 = 全部 miss；用于判断 fused_front 快路）。
+    pub fn max_cpu(&self) -> usize {
+        self.layers.first().map(|l| l.max_cpu).unwrap_or(0)
+    }
+
     pub fn read_errors(&self) -> Vec<usize> {
         self.layers
             .iter()
@@ -855,7 +921,34 @@ impl Drop for CpuBridgeRuntime {
     }
 }
 
+/// 取一层 CPU 桥的累计分相账快照（dispatcher 串行调用 consume ⇒ 两次差值
+/// 就是本次 consume 的精确分相，不改变热路径计时）。
+fn stage_snap(l: &CpuBridgeLayer) -> [u64; 13] {
+    let ld = |a: &AtomicU64| a.load(Ordering::Relaxed);
+    [
+        ld(&l.stat_meta_ns),
+        ld(&l.stat_xcopy_ns),
+        ld(&l.stat_xq_ns),
+        ld(&l.stat_works_ns),
+        ld(&l.stat_qa_ns),
+        ld(&l.stat_mk0_ns),
+        ld(&l.stat_p0_ns),
+        ld(&l.stat_mk1_ns),
+        ld(&l.stat_p1_ns),
+        ld(&l.stat_parts_ns),
+        ld(&l.stat_distinct),
+        ld(&l.stat_entries_t1),
+        ld(&l.stat_entries_tn),
+    ]
+}
+
 fn dispatch(shared: Weak<CpuBridgeRuntime>) {
+    // 图回放期间层间隔只有 ~0.2ms；`sleep(20µs)` 在 Linux 默认 timer slack
+    // 下可能睡 50~70µs，会把 publish 到达后的启动延迟直接加到 GPU 的
+    // `owl_moe_cpu_wait_u32` 上（每层几十 µs ⇒ 每轮 ~1ms）。刚干过活的
+    // 2ms 内改为自旋（dispatcher 独占 core 0），真正空闲后再睡。
+    const IDLE_SPIN: Duration = Duration::from_millis(2);
+    let mut last_work = Instant::now() - IDLE_SPIN;
     loop {
         let Some(shared) = shared.upgrade() else {
             return;
@@ -873,14 +966,50 @@ fn dispatch(shared: Weak<CpuBridgeRuntime>) {
             // prefill CPU share 的 consume 自己打 `[cpu-bridge-pf]` 行；不混进
             // decode 的 stat_n/分相均值。
             let prefill_call = read_u32(layer.host_n) as usize > layer.max_entries;
+            let before = stage_snap(layer);
             let t0 = Instant::now();
             match layer.consume(&shared.row_pool) {
                 Ok(seq) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
                     if prefill_call {
                         write_u32(layer.host_done, seq);
                         continue;
                     }
-                    let ns = t0.elapsed().as_nanos() as u64;
+                    // **逐 call 分相日志**（debug + log.tags_allow=cpu-bridge 时可见）：
+                    // 每层每次 consume 一行；分相是本次调用内的墙钟，互不重叠，
+                    // 和 = total 扣掉极小的 fence/统计开销。`seq` = 该层 req 序号。
+                    {
+                        let after = stage_snap(layer);
+                        let d = |i: usize| {
+                            after[i].saturating_sub(before[i]) as f64 / 1e3
+                        };
+                        let n_call = read_u32(layer.host_n) as usize;
+                        let t_call = if layer.top_k > 0 {
+                            n_call / layer.top_k
+                        } else {
+                            0
+                        };
+                        let cpu_entries = if t_call > 1 {
+                            after[12].saturating_sub(before[12])
+                        } else {
+                            after[11].saturating_sub(before[11])
+                        };
+                        let dist = after[10].saturating_sub(before[10]);
+                        owl_shared::log_debug!(
+                            "cpu-bridge",
+                            "call layer={} seq={seq} n_route={n_call} t={t_call} cpu_entries={cpu_entries} dist={dist} total={:.1}us meta={:.2} xq={:.1} works={:.1} qa={:.1} mk0={:.1} p0={:.1} mk1={:.1} p1={:.1}",
+                            layer.layer,
+                            ns as f64 / 1e3,
+                            d(0),
+                            d(2),
+                            d(3),
+                            d(4),
+                            d(5),
+                            d(6),
+                            d(7),
+                            d(8),
+                        );
+                    }
                     let n = layer.stat_n.fetch_add(1, Ordering::Relaxed) + 1;
                     layer.stat_ns.fetch_add(ns, Ordering::Relaxed);
                     layer.stat_max_ns.fetch_max(ns, Ordering::Relaxed);
@@ -929,7 +1058,11 @@ fn dispatch(shared: Weak<CpuBridgeRuntime>) {
             }
         }
         drop(shared);
-        if !worked {
+        if worked {
+            last_work = Instant::now();
+        } else if last_work.elapsed() < IDLE_SPIN {
+            std::hint::spin_loop();
+        } else {
             std::thread::sleep(Duration::from_micros(20));
         }
     }

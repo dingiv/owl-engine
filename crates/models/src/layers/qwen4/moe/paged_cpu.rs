@@ -306,9 +306,19 @@ impl QuantAct {
         if xs.is_empty() {
             return Err("QuantAct: 至少需要一行激活".into());
         }
-        if self.cols != cols || self.rows != xs.len() {
+        if self.cols != cols {
             *self = Self::quantize(xs, cols)?;
             return Ok(());
+        }
+        if self.rows != xs.len() {
+            // 行数随本轮 CPU 命中的 token 行数变化（2026-12-22）：只 resize 到
+            // rows×cols 并复用容量（旧形重建三个 Vec，每层都会 malloc/free）。
+            let rows = xs.len();
+            let groups = cols / 32;
+            self.x.resize(rows * cols, 0i8);
+            self.scale.resize(rows * groups, 0.0f32);
+            self.group_sum.resize(rows * groups, 0i32);
+            self.rows = rows;
         }
         self.fill_from(xs)
     }
@@ -492,18 +502,26 @@ unsafe fn fill_from_avx2(
         let base = r * cols;
         for g in 0..groups {
             let p = unsafe { row.as_ptr().add(g * 32) };
-            // amax：4 条 ymm 的 |v| max 归约（= 32 个元素的最大绝对值；max 精确可交换）
-            let mut acc = _mm256_setzero_ps();
-            for k in 0..4 {
-                let v = unsafe { _mm256_loadu_ps(p.add(k * 8)) };
-                acc = _mm256_max_ps(acc, _mm256_andnot_ps(sign, v));
-            }
-            let mut b = [0f32; 8];
-            unsafe { _mm256_storeu_ps(b.as_mut_ptr(), acc) };
-            let mut amax = 0.0f32;
-            for v in b {
-                amax = amax.max(v);
-            }
+            // **单趟载入**：4 条 ymm 一次读入寄存器，amax 与量化共用。
+            // 旧形 amax 读一遍、量化再读一遍（同 32 个 f32 两次 L1 载入）。
+            let v = [
+                unsafe { _mm256_loadu_ps(p) },
+                unsafe { _mm256_loadu_ps(p.add(8)) },
+                unsafe { _mm256_loadu_ps(p.add(16)) },
+                unsafe { _mm256_loadu_ps(p.add(24)) },
+            ];
+            let acc = _mm256_max_ps(
+                _mm256_max_ps(_mm256_andnot_ps(sign, v[0]), _mm256_andnot_ps(sign, v[1])),
+                _mm256_max_ps(_mm256_andnot_ps(sign, v[2]), _mm256_andnot_ps(sign, v[3])),
+            );
+            // 纯寄存器水平归约（旧形 store 8 个 f32 到栈再标量 max ⇒ 每组
+            // 一次 store/load 往返；64 组/行累成 ~数 µs）。
+            let lo = _mm256_castps256_ps128(acc);
+            let hi = _mm256_extractf128_ps(acc, 1);
+            let m128 = _mm_max_ps(lo, hi);
+            let mut rv = _mm_max_ps(m128, _mm_shuffle_ps(m128, m128, 0x4e));
+            rv = _mm_max_ps(rv, _mm_shuffle_ps(rv, rv, 0xb1));
+            let amax = _mm_cvtss_f32(rv);
             if !amax.is_finite() {
                 return false; // 非有限输入 ⇒ 退回标量档（见函数注）
             }
@@ -513,8 +531,7 @@ unsafe fn fill_from_avx2(
             let mut iv = [_mm256_setzero_si256(); 4];
             let mut acc_sum = _mm256_setzero_si256();
             for (k, slot) in iv.iter_mut().enumerate() {
-                let v = unsafe { _mm256_loadu_ps(p.add(k * 8)) };
-                let y = _mm256_mul_ps(v, vinv);
+                let y = _mm256_mul_ps(v[k], vinv);
                 // copysign(0.5, y)：符号位取自 y，量值取 0.5
                 let cs = _mm256_or_ps(_mm256_and_ps(y, sign), half);
                 let t = _mm256_add_ps(y, cs);
@@ -531,13 +548,12 @@ unsafe fn fill_from_avx2(
             unsafe {
                 _mm256_storeu_si256(x.as_mut_ptr().add(base + g * 32) as *mut __m256i, q8);
             }
-            let mut sb = [0i32; 8];
-            unsafe { _mm256_storeu_si256(sb.as_mut_ptr() as *mut __m256i, acc_sum) };
-            let mut sum = 0i32;
-            for v in sb {
-                sum += v;
-            }
-            group_sum[r * groups + g] = sum;
+            let lo = _mm256_castsi256_si128(acc_sum);
+            let hi = _mm256_extracti128_si256(acc_sum, 1);
+            let mut sv = _mm_add_epi32(lo, hi);
+            sv = _mm_add_epi32(sv, _mm_shuffle_epi32(sv, 0x4e));
+            sv = _mm_add_epi32(sv, _mm_shuffle_epi32(sv, 0xb1));
+            group_sum[r * groups + g] = _mm_cvtsi128_si32(sv);
         }
     }
     true
@@ -1347,6 +1363,34 @@ mod tests {
         }
     }
 
+    /// **requantize 行数可变**（2026-12-22 xq 只量化 CPU 命中的 token 行）：
+    /// 行数 1→2→5→1→3 变化时与重新 quantize 逐位一致（复用容量，不换算式）。
+    #[test]
+    fn requantize_variable_rows_matches_fresh() {
+        let cols = 2048usize;
+        let mut q = QuantAct::zeroed(cols).expect("zeroed");
+        for rows in [1usize, 2, 5, 1, 3] {
+            let xs: Vec<Vec<f32>> = (0..rows)
+                .map(|r| {
+                    (0..cols)
+                        .map(|i| (((i + r * 13) as f32) * 0.011).sin())
+                        .collect()
+                })
+                .collect();
+            let refs: Vec<&[f32]> = xs.iter().map(|v| v.as_slice()).collect();
+            let want = QuantAct::quantize(&refs, cols).expect("fresh quantize");
+            q.requantize(&refs, cols).expect("requantize");
+            assert_eq!(q.view().rows(), rows);
+            for r in 0..rows {
+                let (x, sc, sm) = q.view().row(r);
+                let (wx, ws, wsm) = want.view().row(r);
+                assert_eq!(x, wx, "rows={rows} r={r} x");
+                assert_eq!(sc, ws, "rows={rows} r={r} scale");
+                assert_eq!(sm, wsm, "rows={rows} r={r} sum");
+            }
+        }
+    }
+
     fn nibbles(n: usize, seed: usize) -> Vec<u8> {
         (0..n)
             .map(|i| {
@@ -1409,63 +1453,75 @@ mod tests {
         }
     }
 
-    /// **m 行共享权重门**（2026-12-18）：`gemv_i8_rows_m` 的每一行必须与单行核
-    /// **逐位相同**。
-    ///
-    /// 这是"共享一次权重读"的判据：共享的只有**权重（只读）**与激活（只读），
-    /// 每行的输出段互不交叠；且 m 核与单行核走同一算术式（int32 里减 z·Σqx、
-    /// 乘 scale_w·scale_x 后 FMA），所以应当**逐位**一致，不是"同阶"。
+    /// **m 行共享权重门**（2026-12-22 更新）：
+    /// - m=1/2 走新的双组打包快核（`cpu_avx2.c::gemv_m1_pair_tile4`）；
+    ///   m=1 的 `rows_m` 与单行入口（同落快核）**逐位一致**；
+    /// - 全部 m=1..8 与 Rust 标量 int8 参考（`gemv_i8_scalar_with`，独立
+    ///   算术序）**相对误差 ≤ 2e-4**（不同 f32 归约序的舍入差，不是错值）。
+    /// - 覆盖 cols=64/96（非 64 倍走回退）/512（down 几何）/2048（gate 几何）。
     #[test]
     fn m_row_shared_weight_matches_single_row() {
-        let (rows, cols) = (256usize, 2048usize);
-        let groups = cols / 32;
-        let w = nibbles(rows * (cols / 2), 5);
-        let s: Vec<u16> = bf16s(
-            &(0..rows * groups)
-                .map(|i| 0.01 + (i % 5) as f32 * 0.003)
-                .collect::<Vec<_>>(),
-        );
-        let z = zpw(rows, groups, 2);
-        let ex = AwqExpert {
-            w: &w,
-            scale: &s,
-            zp: &z,
-            rows,
-            cols,
-        };
-        ex.check().expect("形状");
-        for m in 1..=8usize {
-            let xs: Vec<Vec<f32>> = (0..m)
-                .map(|r| {
-                    (0..cols)
-                        .map(|i| (((i + r * 7) as f32) * 0.013).sin())
-                        .collect()
-                })
-                .collect();
-            let qas: Vec<QuantAct> = xs
-                .iter()
-                .map(|x| QuantAct::quantize(&[x.as_slice()], cols).expect("quantize"))
-                .collect();
-            let views: Vec<QuantActView> = qas.iter().map(|q| q.view()).collect();
-            let mut got = vec![0.0f32; m * rows];
-            let mut yp: Vec<*mut f32> = (0..m)
-                .map(|a| unsafe { got.as_mut_ptr().add(a * rows) })
-                .collect();
-            // SAFETY: 每行的输出段互不交叠（第 a 行从 a*rows 起），权重只读。
-            unsafe { ex.gemv_i8_rows_m(&views, 0, rows, &yp).expect("m 核") };
-            yp.clear();
-            let mut want = vec![0.0f32; m * rows];
-            for a in 0..m {
-                ex.gemv_i8_rows_view_into(
-                    &views[a],
-                    0,
-                    0,
-                    rows,
-                    &mut want[a * rows..(a + 1) * rows],
-                )
-                .expect("单行核");
+        for &(rows, cols) in &[(64usize, 64usize), (64, 96), (64, 512), (128, 2048)] {
+            let groups = cols / 32;
+            let w = nibbles(rows * (cols / 2), 5 + cols);
+            let s: Vec<u16> = bf16s(
+                &(0..rows * groups)
+                    .map(|i| 0.01 + (i % 5) as f32 * 0.003)
+                    .collect::<Vec<_>>(),
+            );
+            let z = zpw(rows, groups, 2 + rows);
+            let ex = AwqExpert {
+                w: &w,
+                scale: &s,
+                zp: &z,
+                rows,
+                cols,
+            };
+            ex.check().expect("形状");
+            for m in 1..=8usize {
+                let xs: Vec<Vec<f32>> = (0..m)
+                    .map(|r| {
+                        (0..cols)
+                            .map(|i| (((i + r * 7) as f32) * 0.013).sin())
+                            .collect()
+                    })
+                    .collect();
+                let qas: Vec<QuantAct> = xs
+                    .iter()
+                    .map(|x| QuantAct::quantize(&[x.as_slice()], cols).expect("quantize"))
+                    .collect();
+                let views: Vec<QuantActView> = qas.iter().map(|q| q.view()).collect();
+                let mut got = vec![0.0f32; m * rows];
+                let mut yp: Vec<*mut f32> = (0..m)
+                    .map(|a| unsafe { got.as_mut_ptr().add(a * rows) })
+                    .collect();
+                // SAFETY: 每行的输出段互不交叠（第 a 行从 a*rows 起），权重只读。
+                unsafe { ex.gemv_i8_rows_m(&views, 0, rows, &yp).expect("m 核") };
+                yp.clear();
+                // 单行入口：m=1/2 与 m 核同落双组快核 ⇒ 逐位一致。
+                if m <= 2 {
+                    let mut one = vec![0.0f32; rows];
+                    ex.gemv_i8_rows_into(&qas[0], 0, 0, rows, &mut one)
+                        .expect("单行核");
+                    assert_eq!(&got[..rows], &one[..], "rows={rows} cols={cols} m={m}");
+                }
+                // 独立标量参考（每激活行分别算）。
+                for a in 0..m {
+                    let (x, sc, sm) = views[a].row(0);
+                    let mut want = vec![0.0f32; rows];
+                    ex.gemv_i8_scalar_with(&mut want, x, sc, sm);
+                    for r in 0..rows {
+                        let g = got[a * rows + r];
+                        let wv = want[r];
+                        assert!(g.is_finite(), "rows={rows} cols={cols} m={m} r={r} 非有限");
+                        let tol = 2e-4 * wv.abs().max(1.0);
+                        assert!(
+                            (g - wv).abs() <= tol,
+                            "rows={rows} cols={cols} m={m} r={r}: got {g} vs scalar {wv}"
+                        );
+                    }
+                }
             }
-            assert_eq!(got, want, "m={m}: 共享权重读与逐行核不逐位一致");
         }
     }
 

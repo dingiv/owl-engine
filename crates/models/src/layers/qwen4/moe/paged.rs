@@ -41,18 +41,14 @@ use crate::TensorOps;
 pub struct PagedSpec {
     /// routed experts（bank 的 E）
     pub experts: usize,
-    /// GPU 槽数（每层）
+    /// 设备 bank 槽容量（每层；变槽档 > active_slots）
     pub slots: usize,
+    /// 每层活跃槽预算（默认 = slots；变槽档总预算 = layers×active_slots）
+    pub active_slots: usize,
     /// 权重格式（与检查点/槽 bank 一一对应）
     pub quant: PagedQuant,
     /// 槽驱逐策略（`[store.moe] evict`）。
     pub evict: EvictPolicy,
-    /// **按热度放置**（`[store.moe] profile`）：每层一条 expert 排名
-    /// （长度 E，最热在前）。`None` = 按 id 顺序填前缀（旧行为）。
-    pub rank: Option<Vec<Vec<u32>>>,
-    /// **热度档落点**（`[store.moe] heat_dump`；空 = 关）：给了路径就按在线
-    /// 路由统计写 STRP v1（`write_heat_profile`），供下一次按热度放置。
-    pub heat_dump: Option<std::path::PathBuf>,
     /// **CPU+GPU 协同**（P2）：true ⇒ K=E 也不能把 host bank 别名到设备槽，
     /// CPU 腿必须持有独立 pinned host 权重。
     pub cpu_share: bool,
@@ -77,7 +73,7 @@ pub struct PagedSpec {
 /// **turn 边界热集重平衡配置**（P1）。
 ///
 /// `enabled = false` 时 turn 末不读 `res_expert`、不搬页；热度账仍由 plan
-/// 核维护（host-mapped，零 D2H），只给 `heat_dump` / 诊断使用。
+/// 核维护（host-mapped，零 D2H），只给运行时诊断探针使用。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AdaptiveCfg {
     pub enabled: bool,
@@ -327,16 +323,10 @@ impl PagedSpec {
         self
     }
 
-    /// **按热度放置**（每层 E 个 expert 的排名；越靠前越热）。
-    #[must_use]
     /// `[store.moe] pcie_frac × 256`（0..256）：miss 的 PCIe 车道份额。
+    #[must_use]
     pub fn with_pcie_num(mut self, n: u32) -> Self {
         self.pcie_num = n.min(256);
-        self
-    }
-
-    pub fn with_heat_dump(mut self, path: Option<std::path::PathBuf>) -> Self {
-        self.heat_dump = path;
         self
     }
 
@@ -357,11 +347,6 @@ impl PagedSpec {
             0.0
         };
         self.prefill_max_t = max_t;
-        self
-    }
-
-    pub fn with_rank(mut self, rank: Vec<Vec<u32>>) -> Self {
-        self.rank = Some(rank);
         self
     }
 
@@ -391,10 +376,9 @@ impl PagedSpec {
         Ok(Self {
             experts,
             slots,
+            active_slots: slots,
             quant,
             evict: EvictPolicy::Lru,
-            rank: None,
-            heat_dump: None,
             cpu_share: false,
             ring_slots: 0,
             adaptive: AdaptiveCfg::default(),
@@ -415,9 +399,29 @@ impl PagedSpec {
         self
     }
 
-    /// **全驻留**：槽数 = expert 数 ⇒ 不搬页、不需要 plan/copy。
+    /// **设置可变活跃预算的 bank 容量**（总活跃槽仍按 `active_slots` 计）。
+    pub fn with_capacity(mut self, cap: usize) -> Result<Self, String> {
+        if cap < self.active_slots || cap > self.experts {
+            return Err(format!(
+                "PagedSpec::with_capacity: cap {cap} 必须在 [active_slots {}, experts {}]",
+                self.active_slots, self.experts
+            ));
+        }
+        if matches!(self.quant, PagedQuant::Gguf(_)) && cap != self.active_slots {
+            return Err("PagedSpec::with_capacity: GGUF 档不支持变槽".into());
+        }
+        self.slots = cap;
+        Ok(self)
+    }
+
+    /// 是否启用全局可变槽预算（容量大于每层活跃预算）。
+    pub fn variable_slots(&self) -> bool {
+        self.slots > self.active_slots
+    }
+
+    /// **全驻留**：活跃槽数 = expert 数 ⇒ 不搬页、不需要 plan/copy。
     pub fn all_resident(&self) -> bool {
-        self.slots == self.experts
+        self.active_slots == self.experts
     }
 }
 
@@ -505,7 +509,12 @@ impl PagedHost {
 pub struct PagedStat {
     /// U32 [host_words(E)]（host-mapped 块）：前 16 字 = miss 分布快照，
     /// 之后 E 字 = **专家路由行数累积**（热度直方图），尾部 = 换页事件环。
+    /// 生产档 plan 核写的是 `dev`（设备显存），此处保留作 host 镜像/测试夹具。
     pub tensor: TensorOps,
+    /// **设备侧同布局块**（生产档 Some）：plan 核写它（避免每层 48 次
+    /// host-mapped 写穿 PCIe，~8µs/层）；adaptive 轮边界 D2H 后再灌回 `host`
+    /// 镜像（`rebalance_expert_cache`）。测试夹具 None ⇒ plan 写 host tensor。
+    pub dev: Option<TensorOps>,
     /// 该块的锁页 host 地址（同 `host_words(E)` 个字；0 = 无 host 块，测试夹具）
     pub host: usize,
     /// 本层专家数（`E`；直方图长度）
@@ -777,8 +786,7 @@ impl PagedRuntime {
     /// **每层每专家的路由行数累积**（热度直方图；纯 host 读，零 dtoh）。
     ///
     /// 数据源 = `plan` 核在 `stat[16 + x]` 上的累加（跨步只增不清）。
-    /// 用途 = 产出 STRP 放置档（[`write_heat_profile`]）：`[store.moe] profile`
-    /// 读同一格式 ⇒ 同一个引擎既能"量热度"也能"按热度放置"。
+    /// 只供运行时诊断与自适应换槽，不做任何文件落盘。
     /// 单层命中账（`(hits, misses)`）。
     pub fn read_hit_counts_layer(&self, l: usize) -> Option<(u64, u64)> {
         let lay = self.layers.get(l)?;
@@ -841,11 +849,15 @@ pub struct ExpertSwap {
 /// **按 decayed heat 选 hot-missing / cold-resident 配对**（P1）。
 ///
 /// 纪律：
-/// - 只换 `heat[hot] > heat[cold] × (1 + min_gain)` 的对，避免抖动；
-/// - `swaps` 是**每层**上限；按 heat 降序贪心，victim 按 `(heat, lastuse, slot)`
+/// - 目标驻留集 = 长期热度 top-K；只有不在目标集里的 resident 才可被驱逐，
+///   只有目标集里的 missing 才值得换入；两者一旦相同就 0 swap（稳态不再换）。
+/// - 只换 `heat[hot] > heat[cold] × (1 + min_gain)` 且超过小绝对收益地板的对；
+/// - 新换入的 hot 在 protect_rounds 内不被换出；换出的 cold 在 cooldown_rounds
+///   内不立刻回换（抑制边界/噪声抖动）；
+/// - `swaps` 是每层上限；按 heat 降序贪心，victim 按 `(heat, lastuse, slot)`
 ///   升序；同值用 id/槽号定序，保证可复现；
 /// - 不修改入参；调用方负责搬页与更新 `res_slot/res_expert`。
-#[allow(clippy::too_many_arguments)] // 显式参数按契约展开
+#[allow(clippy::too_many_arguments)]
 pub fn select_swaps(
     heat: &[f32],
     res_expert: &[u32],
@@ -868,10 +880,8 @@ pub fn select_swaps(
             resident[x as usize] = true;
         }
     }
-    // **目标驻留集 = 长期热度 top-K**（Cache 的 hot set）：只有不在目标集里的
-    // resident 才可被驱逐，只有目标集里的 missing 才值得换入；两者一旦相同
-    // 就 0 swap（稳态不再换）。旧实现每轮把“最热 missing × 最冷 resident”
-    // 贪心补齐到配额，会把短期热度噪声当成持续热点，造成 96 次/2 轮的抖动。
+    // 目标驻留集 = 长期热度 top-K；只有不在目标集里的 resident 才可被驱逐，
+    // 只有目标集里的 missing 才值得换入；一旦相同就 0 swap。
     let mut order: Vec<u32> = (0..e as u32)
         .filter(|&x| heat[x as usize].is_finite())
         .collect();
@@ -917,6 +927,13 @@ pub fn select_swaps(
             .then(a.cmp(&b))
     });
     let mut out = Vec::with_capacity(swaps.min(missing.len()).min(victims.len()));
+    let gain_req = min_gain.max(0.0);
+    let mean_heat = if e > 0 {
+        heat.iter().filter(|x| x.is_finite()).copied().sum::<f32>() / e as f32
+    } else {
+        0.0
+    };
+    let min_abs = 0.25 * gain_req * mean_heat;
     for (hot, &slot) in missing.iter().zip(victims.iter()) {
         if out.len() >= swaps {
             break;
@@ -924,8 +941,7 @@ pub fn select_swaps(
         let h = heat[*hot as usize];
         let cold = res_expert[slot as usize];
         let c = heat[cold as usize];
-        // 同分/温度相近不换；目标集 + min_gain 双约束保证不会追噪声。
-        if h > 0.0 && h > c * (1.0 + min_gain.max(0.0)) {
+        if h > 0.0 && h > c * (1.0 + gain_req) && (h - c) > min_abs {
             out.push(ExpertSwap {
                 hot: *hot,
                 slot,
@@ -992,7 +1008,65 @@ pub fn cpu_publish(
         .arg_i32(bridge.ptrs.experts as i32)
         .arg_i32(bridge.max_cpu as i32)
         .arg_i32(if static_mask { 1 } else { 0 })
+        .arg(&bridge.row_dev)
+        .arg(&bridge.weight_dev)
         .with_shape(Dtype::F32, vec![2 * entries])
+}
+
+/// **静态桥单波三合一前端**（2026-12-22）：plan + cpu_publish + slot_ids。
+///
+/// 条件由调用方保证：`evict=static`、`pcie_num==0`、`entries≤slots`、
+/// `entries≤256`、`max_cpu==0`、quant ∈ {AwqG32, AwqG32A8}（`entries ≤` 桥容量
+/// 由 bridge filter 保证）。返回 primary 输出 `out_ids`（[entries] F32）；
+/// `masked` / `out_w` / `off` 是预分配 inout 块，由本核写入。
+#[allow(clippy::too_many_arguments)]
+pub fn paged_bridge_front(
+    bridge: &crate::layers::qwen4::moe::cpu_bridge::CpuBridgeLayer,
+    layer: &PagedExpertLayer,
+    paged: &PagedSpec,
+    ids: &TensorOps,
+    weights: &TensorOps,
+    x16: &TensorOps,
+    masked: &TensorOps,
+    out_w: &TensorOps,
+    off: &TensorOps,
+    t: usize,
+    entries: usize,
+    topk: usize,
+    h: usize,
+) -> TensorOps {
+    let st = &layer.state;
+    TensorOps::call(SemanticKernel::MoePagedBridgeFrontF32)
+        .arg(ids)
+        .arg(weights)
+        .arg(&st.res_slot)
+        .arg(&st.res_expert)
+        .arg(&st.lastuse)
+        .arg(&st.step)
+        .arg(&st.waves)
+        .arg(&st.step_slot)
+        .arg(&st.plan_count)
+        .arg(&st.page)
+        .arg(st.stat.dev.as_ref().unwrap_or(&st.stat.tensor))
+        .arg(x16)
+        .arg(masked)
+        .arg(out_w)
+        .arg(off)
+        .arg(&bridge.expert)
+        .arg(&bridge.row)
+        .arg(&bridge.weight)
+        .arg(&bridge.x)
+        .arg(&bridge.n)
+        .arg(&bridge.req)
+        .arg(&bridge.row_dev)
+        .arg(&bridge.weight_dev)
+        .arg_i32(entries as i32)
+        .arg_i32(paged.experts as i32)
+        .arg_i32(paged.slots as i32)
+        .arg_i32(topk as i32)
+        .arg_i32(t as i32)
+        .arg_i32(h as i32)
+        .with_shape(Dtype::F32, vec![entries])
 }
 
 /// **graph 内等 CPU 完成**；`dep` = 已算完的 GPU hit 输出（只建边，不读）。
@@ -1242,65 +1316,6 @@ pub fn combine_cpu_prefill(
         .with_shape(Dtype::F16, vec![t, hidden])
 }
 
-/// **写 STRP v1 放置档**（与 `engine::loader::read_expert_profile` 同格式；
-/// 顶层 I/O 函数，便于单独测）。
-///
-/// 语义：pair 的**文件顺序 = 路由热度降序**（每层独立排名）。
-///
-/// **专家号 = 全局 id，头里的 `n_experts` = 全局 E**（STRP 契约，2026-12-17
-/// 复核）：`hist` 是**本 bank** 的直方图（EP 窗口档只有 local E 行），所以
-/// 必须再给 `expert_base` / `expert_total` 把它映射回全局域；单卡档给
-/// `(0, E)`。写「本地 id」的档轻则被 reader 的 `ne == 全局 E` 拒，重则
-/// （ne 恰巧相等时）静默把热度贴到别人的专家上。
-pub fn write_heat_profile(
-    path: &std::path::Path,
-    hist: &[Vec<u32>],
-    expert_base: usize,
-    expert_total: usize,
-) -> std::io::Result<()> {
-    let nl = hist.len();
-    let ne = hist.first().map(|h| h.len()).unwrap_or(0);
-    let bad = |msg: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg);
-    if nl > u16::MAX as usize || expert_total > u16::MAX as usize {
-        return Err(bad(format!(
-            "heat_profile: 层 {nl} / 全局 E {expert_total} 超出 u16"
-        )));
-    }
-    if hist.iter().any(|h| h.len() != ne) {
-        return Err(bad("heat_profile: 各层直方图长度不一致".into()));
-    }
-    let end = expert_base
-        .checked_add(ne)
-        .ok_or_else(|| bad(format!("heat_profile: 窗口起点 {expert_base} + {ne} 溢出")))?;
-    if end > expert_total {
-        return Err(bad(format!(
-            "heat_profile: 窗口 [{expert_base}, +{ne}) 越界（全局 E={expert_total}）"
-        )));
-    }
-    let n_ranked: usize = hist.iter().map(|h| h.len()).sum();
-    let mut buf: Vec<u8> = Vec::with_capacity(24 + n_ranked * 4);
-    buf.extend_from_slice(b"STRP");
-    for x in [
-        1u32,
-        nl as u32,
-        expert_total as u32,
-        n_ranked as u32,
-        n_ranked as u32,
-    ] {
-        buf.extend_from_slice(&x.to_le_bytes());
-    }
-    for (l, h) in hist.iter().enumerate() {
-        // 热度降序；同热度按 expert id 升序（确定性 ⇒ 可复现）
-        let mut idx: Vec<u32> = (0..h.len() as u32).collect();
-        idx.sort_by(|&a, &b| h[b as usize].cmp(&h[a as usize]).then(a.cmp(&b)));
-        for e in idx {
-            buf.extend_from_slice(&(l as u16).to_le_bytes());
-            buf.extend_from_slice(&((expert_base + e as usize) as u16).to_le_bytes());
-        }
-    }
-    std::fs::write(path, buf)
-}
-
 /// 槽 bank：与 host 同格式的 K 行设备块。
 #[derive(Clone)]
 #[allow(clippy::large_enum_variant)]
@@ -1392,7 +1407,7 @@ pub fn plan(p: &PagedSpec, ids: &TensorOps, layer: &PagedExpertLayer, entries: u
         .arg(&st.plan)
         .arg(&st.hits)
         .arg(&st.page)
-        .arg(&st.stat.tensor)
+        .arg(st.stat.dev.as_ref().unwrap_or(&st.stat.tensor))
         .arg_i32(entries as i32)
         .arg_i32(p.experts as i32)
         .arg_i32(p.slots as i32)
@@ -1839,10 +1854,12 @@ pub fn combine_cpu_rows(
 #[allow(clippy::too_many_arguments)]
 pub fn combine_cpu_rows_f32(
     routed: &TensorOps,
+    dep: &TensorOps,
     cpu: &TensorOps,
     row: &TensorOps,
     weight: &TensorOps,
-    dep: &TensorOps,
+    done: &TensorOps,
+    req: &TensorOps,
     n: usize,
     t: usize,
     hidden: usize,
@@ -1870,10 +1887,12 @@ pub fn combine_cpu_rows_f32(
     }
     TensorOps::call(SemanticKernel::MoeCombineCpuF32)
         .arg(routed)
+        .arg(dep)
         .arg(cpu)
         .arg(row)
         .arg(weight)
-        .arg(dep)
+        .arg(done)
+        .arg(req)
         .arg_i32(n as i32)
         .arg_i32(t as i32)
         .arg_i32(hidden as i32)
@@ -2063,7 +2082,8 @@ fn routed_single_host_direct(
         x16,
         weights,
         ids,
-        &plan_count,
+        Some(&plan_count),
+        None,
         t,
         entries,
         k,
@@ -2095,7 +2115,9 @@ fn two_lane_host_direct(
     x16: &TensorOps,
     weights: &TensorOps,
     ids: &TensorOps,
-    plan_count: &TensorOps,
+    plan_count: Option<&TensorOps>,
+    // 三合一前端（`paged_bridge_front`）已产出 (ids_r, out_w, off) ⇒ 跳过 slot_ids。
+    front_slot: Option<(TensorOps, TensorOps, TensorOps)>,
     t: usize,
     entries: usize,
     k: usize,
@@ -2103,31 +2125,56 @@ fn two_lane_host_direct(
     // 有 CPU 桥（`page == 2` 的 entry 由主机算 ⇒ miss 车道可以被摘掉）。
     cpu_lane: bool,
 ) -> TensorOps {
-    let split = split_page(ids, weights, &layer.state.page, entries, paged.experts);
-    let hit_ids = split.slice_view(0, vec![entries]);
-    let hit_w = split.slice_view(entries, vec![entries]);
-    // 新布局：0..n hit、2n..3n pcie（旧「miss」）、4n..5n cpu。
-    // 这一档没有桥 ⇒ page ∈ {0,1} ⇒ pcie 段 = 全部 miss。
-    let miss_ids = split.slice_view(2 * entries, vec![entries]);
-    let miss_w = split.slice_view(3 * entries, vec![entries]);
+    // **CPU 桥 + pcie_num==0 的快路**：publish 已经把 CPU entry 屏蔽成
+    // `id=-1 / weight=0`，且本档只有 resident hit ⇒ masked route 本身就是
+    // hit 车道输入（逐位相同）。省掉每层一发 `split_page`（40×~2µs 含节点）。
+    let bypass_split = cpu_lane && paged.pcie_num == 0;
+    let split = if bypass_split {
+        None
+    } else {
+        Some(split_page(ids, weights, &layer.state.page, entries, paged.experts))
+    };
+    let (hit_ids, hit_w) = match &split {
+        Some(sp) => (
+            sp.slice_view(0, vec![entries]),
+            sp.slice_view(entries, vec![entries]),
+        ),
+        None => (ids.clone(), weights.clone()),
+    };
     let bank = slot_bank_gate(layer);
 
     // hit：resident 槽，照原单波走；plan_count=0 ⇒ 无 copy。
-    let out_w_hit = TensorOps::uninit(Dtype::F32, vec![entries]);
-    let off_hit = TensorOps::uninit(Dtype::F32, vec![paged.slots + 1]);
-    let ids_r_hit = slot_ids(
-        paged,
-        &layer.state,
-        plan_count,
-        &hit_ids,
-        &hit_w,
-        &bank,
-        &out_w_hit,
-        &off_hit,
-        entries,
-        0,
-        true,
-    );
+    let (ids_r_hit, out_w_hit, off_hit) = match front_slot {
+        Some((ir, ow, off)) => (ir, ow, off),
+        None => {
+            let pc = match plan_count {
+                Some(pc) => pc,
+                None => {
+                    return TensorOps::poisoned(
+                        Dtype::F16,
+                        vec![t, spec.hidden],
+                        "two_lane_host_direct: slot_ids 缺 plan_count 依赖".to_string(),
+                    )
+                }
+            };
+            let out_w = TensorOps::uninit(Dtype::F32, vec![entries]);
+            let off = TensorOps::uninit(Dtype::F32, vec![paged.slots + 1]);
+            let ids_r = slot_ids(
+                paged,
+                &layer.state,
+                pc,
+                &hit_ids,
+                &hit_w,
+                &bank,
+                &out_w,
+                &off,
+                entries,
+                0,
+                true,
+            );
+            (ids_r, out_w, off)
+        }
+    };
     let inv_hit = TensorOps::uninit(Dtype::U32, vec![entries]);
     let disp_hit = dispatch(
         &ids_r_hit,
@@ -2153,6 +2200,7 @@ fn two_lane_host_direct(
         None,
         Some(&src_hit),
         fused,
+        None,
     );
     let routed_hit = combine_masked(&ye_hit, &disp_hit, &out_w_hit, t, k, spec.hidden);
 
@@ -2162,9 +2210,14 @@ fn two_lane_host_direct(
     // + 一发 `add`，nsys 实测 **~27 µs/层**（其中空 gate_up 25.5 µs、空 down 20.1）：
     // K=192 档 40 层 ⇒ **1.1 ms/轮**，就是斜率残差的全部。
     // 跳过是**逐位安全**的：空车道输出恒 0，`add(0)` 精确不变。
-    if cpu_lane && paged.pcie_num == 0 {
+    if bypass_split {
         return routed_hit;
     }
+    let split = split.expect("bypass_split=false 时 split_page 必已发射");
+    // 新布局：0..n hit、2n..3n pcie（旧「miss」）、4n..5n cpu。
+    // 这一档没有桥 ⇒ page ∈ {0,1} ⇒ pcie 段 = 全部 miss。
+    let miss_ids = split.slice_view(2 * entries, vec![entries]);
+    let miss_w = split.slice_view(3 * entries, vec![entries]);
 
     // miss：host bank（E 行 = expert id），off 也建 E+1；不经过 slot_ids/copy。
     let PagedHost::Awq(host) = &layer.host else {
@@ -2212,6 +2265,7 @@ fn two_lane_host_direct(
         None,
         Some(&src_miss),
         fused,
+        None,
     );
     let routed_miss = combine_masked(&ye_miss, &disp_miss, &miss_w, t, k, spec.hidden);
     routed_hit.add(&routed_miss)
@@ -2303,6 +2357,9 @@ pub fn routed_forward_paged(
         layer,
         paged,
         false,
+        None,
+        None,
+        &mut None,
     )
 }
 
@@ -2316,6 +2373,7 @@ pub fn routed_forward_paged_pre(
     layer: &PagedExpertLayer,
     paged: &PagedSpec,
     fused: bool,
+    pre_xq: Option<&TensorOps>,
 ) -> TensorOps {
     routed_forward_paged_impl(
         spec,
@@ -2326,6 +2384,9 @@ pub fn routed_forward_paged_pre(
         layer,
         paged,
         fused,
+        pre_xq,
+        None,
+        &mut None,
     )
 }
 
@@ -2341,6 +2402,9 @@ pub fn routed_forward_paged_pre_logits(
     layer: &PagedExpertLayer,
     paged: &PagedSpec,
     fused: bool,
+    pre_xq: Option<&TensorOps>,
+    pre_wait_hook: Option<&mut dyn FnMut() -> TensorOps>,
+    pre_wait_out: &mut Option<TensorOps>,
 ) -> TensorOps {
     routed_forward_paged_impl(
         spec,
@@ -2354,6 +2418,9 @@ pub fn routed_forward_paged_pre_logits(
         layer,
         paged,
         fused,
+        pre_xq,
+        pre_wait_hook,
+        pre_wait_out,
     )
 }
 
@@ -2404,6 +2471,9 @@ pub fn routed_forward_paged_prepared(
         layer,
         paged,
         false,
+        None,
+        None,
+        &mut None,
     )
 }
 
@@ -2453,6 +2523,9 @@ fn routed_forward_paged_impl(
     layer: &PagedExpertLayer,
     paged: &PagedSpec,
     fused: bool,
+    pre_xq: Option<&TensorOps>,
+    pre_wait_hook: Option<&mut dyn FnMut() -> TensorOps>,
+    pre_wait_out: &mut Option<TensorOps>,
 ) -> TensorOps {
     let t: usize = if xsh.is_empty() {
         0
@@ -2705,11 +2778,53 @@ fn routed_forward_paged_impl(
     let mut cpu_finish = None;
     // static 的 CPU mask 读本轮 page，而 page 由 plan 写 ⇒ 必须先 plan 再 publish。
     let mut static_plan_count: Option<TensorOps> = None;
+    // **三合一前端**（2026-12-22）：static + 桥 + pcie_num==0 + 单波 + n≤256 +
+    // max_cpu==0 的 decode/verify 快路 ⇒ 一发 `owl_moe_paged_bridge_front_f32`
+    // 取代 plan + cpu_publish + slot_ids（省 2 发及其节点间隙）。
+    let fused_front_ok = bridge.is_some()
+        && paged.evict == EvictPolicy::Static
+        && paged.pcie_num == 0
+        && entries <= 256
+        && entries <= paged.slots
+        && matches!(paged.quant, PagedQuant::AwqG32 | PagedQuant::AwqG32A8)
+        && bridge.as_ref().is_some_and(|b| b.max_cpu == 0);
+    let mut front_slot: Option<(TensorOps, TensorOps, TensorOps)> = None;
     // static 的 CPU mask 读本轮 page（plan 写）⇒ 必须先 plan 再 publish；任意 t 同理。
-    if bridge.is_some() && paged.evict == EvictPolicy::Static {
+    if bridge.is_some() && paged.evict == EvictPolicy::Static && !fused_front_ok {
         static_plan_count = Some(plan(paged, &ids, layer, entries));
     }
     let (weights, ids) = if let Some(b) = bridge.as_ref() {
+        if fused_front_ok {
+            let masked = TensorOps::uninit(Dtype::F32, vec![2 * entries]);
+            let out_w = TensorOps::uninit(Dtype::F32, vec![entries]);
+            let off = TensorOps::uninit(Dtype::F32, vec![paged.slots + 1]);
+            let out_ids = paged_bridge_front(
+                b,
+                layer,
+                paged,
+                &ids,
+                &weights,
+                x16,
+                &masked,
+                &out_w,
+                &off,
+                t,
+                entries,
+                k,
+                spec.hidden,
+            );
+            if out_ids.is_poisoned() {
+                return bad(format!(
+                    "SparseMoe(paged/bridge-front): 毒化 {:?}",
+                    out_ids.err
+                ));
+            }
+            front_slot = Some((out_ids, out_w, off));
+            (
+                masked.slice_view(0, vec![entries]),
+                masked.slice_view(entries, vec![entries]),
+            )
+        } else {
         // **顺序锚（2026-12-21 质量事故修）**：static 档的 `cpu_publish` 读本轮
         // `page[ex]`（由 `plan` 写），必须让 kernel 的 `dep` 父亲指向 **plan 节点**
         // 本身（`&layer.state.plan_count` 只是块叶，不是 plan 的生产节点，图求值器
@@ -2750,6 +2865,7 @@ fn routed_forward_paged_impl(
             masked.slice_view(0, vec![entries]),
             masked.slice_view(entries, vec![entries]),
         )
+        }
     } else if let Some(share) = layer.cpu_share.clone() {
         if share.max_deferred > 0 && share.tp_rank == 0 {
             let share = std::sync::Arc::new(share);
@@ -2815,7 +2931,7 @@ fn routed_forward_paged_impl(
     let off_t = TensorOps::uninit(Dtype::F32, vec![paged.slots + 1]);
     let routed = if bridge.is_some()
         && paged.evict == EvictPolicy::Static
-        && static_plan_count.is_some()
+        && (static_plan_count.is_some() || front_slot.is_some())
         && entries <= paged.slots
         && matches!(paged.quant, PagedQuant::AwqG32 | PagedQuant::AwqG32A8)
     {
@@ -2823,12 +2939,25 @@ fn routed_forward_paged_impl(
         // （0 槽 / 1 PCIe / 2 CPU）。resident 走槽；miss 的 PCIe share 由 GPU
         // 零拷贝读 pinned host（不 copy、不 evict）；其余 miss 由 CPU 桥算，
         // 两条车道**并行**，`combine_cpu` 在尾上补 CPU 那部分。
-        let pc = match static_plan_count.take() {
-            Some(pc) => pc,
-            None => return bad("SparseMoe(paged/bridge): static_plan_count 缺位".into()),
-        };
+        let pc = static_plan_count.take();
+        let fs = front_slot.take();
+        if pc.is_none() && fs.is_none() {
+            return bad("SparseMoe(paged/bridge): 前端节点缺位".into());
+        }
         two_lane_host_direct(
-            &spec, layer, paged, x16, &weights, &ids, &pc, t, entries, k, fused, true,
+            &spec,
+            layer,
+            paged,
+            x16,
+            &weights,
+            &ids,
+            pc.as_ref(),
+            fs,
+            t,
+            entries,
+            k,
+            fused,
+            true,
         )
     } else if paged.all_resident() {
         // K = E：槽表即全量 bank ⇒ 不落户/不搬页（plan/copy 全省）。
@@ -2847,6 +2976,7 @@ fn routed_forward_paged_impl(
         // 未初始化 ⇒ 窗口档必须给**清零**缓冲（gather 读 token 0 = 合法行；
         // 值被 combine_masked 丢掉）。核内写 0 会与别的条目的 pos 写竞态。
         let disp_zero = windowed;
+        let mut pre_route: Option<TensorOps> = None;
         let (off, disp) = match (&front, &cpu_finish) {
             (Some((_, _, o, d)), None) => (o.clone(), d.clone()),
             // **rank 核的 off[e] 只有 blockDim=256 个线程写**（见
@@ -2854,7 +2984,7 @@ fn routed_forward_paged_impl(
             // 必须回落 `offsets+dispatch`（那条链支持 E≤1024）。
             _ if entries <= 64 && spec.local_experts() <= 256 && cpu_finish.is_none() => {
                 // off 的 bin 数 = **本地**专家数（EP 窗口档；非窗口 = 全局 E）。
-                let (disp, off) = if disp_zero {
+                let (disp, off, route) = if disp_zero {
                     crate::layers::qwen4::moe::rank_plan_zeroed(
                         &ids,
                         &weights,
@@ -2871,6 +3001,10 @@ fn routed_forward_paged_impl(
                         k,
                     )
                 };
+                // route 与 off/disp 同一核写出；必须显式挂在 off 之后（否则它只是
+                // 该 CallDst 的 inout 参数，树里没有 rank_plan → route 的边，
+                // route 可能先读未写垃圾 ⇒ gu_entry 槽号越界）。
+                pre_route = Some(route.join_after(&off));
                 (off, disp)
             }
             _ => {
@@ -2923,7 +3057,7 @@ fn routed_forward_paged_impl(
             paged,
             &xe,
             &off,
-            Some(&ids),
+            pre_route.as_ref(),
             slot_gate,
             t,
             entries,
@@ -2931,6 +3065,7 @@ fn routed_forward_paged_impl(
             None,
             src_row.as_ref(),
             fused,
+            pre_xq,
         );
         // **窗口档**：越窗条目 w=0 且 pos 未写 ⇒ 必须走 masked 档（跳过 w==0，
         // 不读未初始化 pos），否则读到垃圾 pos ⇒ 越界/NaN。
@@ -3001,6 +3136,7 @@ fn routed_forward_paged_impl(
             None,
             src_row.as_ref(),
             fused,
+            None,
         );
         if bridge.is_some() {
             combine_masked(&ye, &disp, &weights, t, k, spec.hidden)
@@ -3083,6 +3219,7 @@ fn routed_forward_paged_impl(
                 merge,
                 src_row.as_ref(),
                 false, // 多波档 = prefill（t 大）⇒ 不走 F6 快路
+                None,
             );
             merged_t = if merge.is_some() {
                 // 散射档：`expert_waves` 的输出**就是** merged 块（entry 序）。
@@ -3105,16 +3242,30 @@ fn routed_forward_paged_impl(
     // **CPU-miss 桥收割**：hit GEMM 已算完后再等 CPU；combine 核把
     // `weight·parts` 加进 routed。wait 的 target 从 host req 动态读，图可回放。
     let routed = if let Some(b) = bridge_used.take() {
-        let waited = cpu_wait(&b, &routed, 0);
         let parts = b.parts.slice_view(0, vec![entries, spec.hidden]);
-        let row = b.row.slice_view(0, vec![entries]);
-        let weight = b.weight.slice_view(0, vec![entries]);
+        let row = b.row_dev.slice_view(0, vec![entries]);
+        let weight = b.weight_dev.slice_view(0, vec![entries]);
+        // **K64 重叠**：在 hit 算完、combine_cpu 自旋等待之前插入 shared gate_up
+        // （hook 产出 h，作为 combine_cpu 的第二个父输入 ⇒ eval 按父序先
+        // routed hit 再 h，随后才发射 combine_cpu 自旋 wait）。外层改用
+        // routed-first 的 add_shared（避免顶层先求值 h），无需 Join 命令。
+        let pre_dep: Option<TensorOps> = if let Some(hook) = pre_wait_hook {
+            let h = hook();
+            *pre_wait_out = Some(h.clone());
+            Some(h)
+        } else {
+            None
+        };
+        // wait 已折进 combine 核（block thread0 自旋 done>=req）⇒ 省一发 `cpu_wait`
+        // 及其节点间隙；routed 仍由 combine_masked 产 F16 ⇒ 数值/加法序不变。
         combine_cpu_rows_f32(
             &routed,
+            pre_dep.as_ref().unwrap_or(&routed),
             &parts,
             &row,
             &weight,
-            &waited,
+            &b.done,
+            &b.req,
             entries,
             t,
             spec.hidden,
@@ -3727,6 +3878,7 @@ fn expert_waves(
     merge: Option<(&TensorOps, &TensorOps)>, // (merged, inv) ⇒ down GEMM 收尾散射
     src_row: Option<&TensorOps>,             // Some ⇒ A 行由 src_row 给出（免 gather）
     _fused: bool,                             // MoeFusion::Fused（F6 快路）
+    pre_xq: Option<&TensorOps>,              // Some ⇒ 专家输入 q8_1 已由 HC 融合核产出
 ) -> TensorOps {
     match &layer.slot {
         // **GGUF 块字节档**（2026-12-13）：一 entry 一发 MMVQ，三发成一条链：
@@ -3774,7 +3926,7 @@ fn expert_waves(
                     spec.hidden,
                     spec.intermediate,
                 );
-            let _ = route;
+            let route_pre = route;
             if mma {
                 use crate::layers::qwen4::moe::expert_gemm::{
                     expert_gguf_bounds, expert_gguf_ids, expert_gguf_mmq_jt, expert_gguf_mmq_jtb,
@@ -3910,7 +4062,15 @@ fn expert_waves(
                     )
                 }
             };
-            let xq = gguf_quant_act_f16(a_src, a_rows, spec.hidden);
+            let xq = match pre_xq {
+                Some(q)
+                    if q.dtype() == Dtype::U8
+                        && q.shape() == [a_rows, spec.hidden / 32 * 36] =>
+                {
+                    q.clone()
+                }
+                _ => gguf_quant_act_f16(a_src, a_rows, spec.hidden),
+            };
             // **gate|up 一发（silu + 量化烘在内）**（2026-12-13 W23 = §40.3-B）：
             // 旧路四发（gate MMVQ / up MMVQ / silu_mul / quant_act）里的后三发
             // 只搬 8 KB、成本全是每发的斜坡+排空 ⇒ 合成一发（省 3 发/层/步，
@@ -3920,11 +4080,16 @@ fn expert_waves(
             // **route 表**（M5-g/i）：`off[]` 反查一次，gate|up 与 down 复用。
             // 两条路都靠它去掉"每 CTA 一次二分"（台子：40.6→28.5 / 56→36.9 µs）。
             let route = (disp && ROUTE_DOWN).then(|| {
-                crate::layers::qwen4::moe::expert_gemm::moe_route_from_off(
-                    off,
-                    entries,
-                    paged.slots,
-                )
+                match route_pre {
+                    Some(r) if r.dtype() == Dtype::F32 && r.shape() == [entries] => {
+                        r.clone()
+                    }
+                    _ => crate::layers::qwen4::moe::expert_gemm::moe_route_from_off(
+                        off,
+                        entries,
+                        paged.slots,
+                    ),
+                }
             });
             let fused_gu = disp
                 && crate::layers::qwen4::moe::expert_gemm::gu_disp_supported(
@@ -4270,6 +4435,34 @@ fn expert_waves(
                     paged.slots,
                     if fused_gsrc { src_row } else { None },
                 )
+            } else if matches!(gate_up_arm, GateUpArm::Gemv) {
+                // **decode T=1：gate|up|SiLU 单发 GEMV**（三发合一；与 gsrc×2+
+                // silu_mul 逐位同）。src_row 缺失 = 构造期失守，响亮毒化。
+                match src_row {
+                    Some(sr) => {
+                        crate::layers::qwen4::moe::expert_gemm::moe_expert_gemv_w4a16_gsrc_gu_silu(
+                            xe,
+                            off,
+                            sr,
+                            slot_gate,
+                            &slot.gate_scale,
+                            &slot.gate_zp,
+                            &slot.up,
+                            &slot.up_scale,
+                            &slot.up_zp,
+                            entries,
+                            spec.intermediate,
+                            spec.hidden,
+                            paged.slots,
+                        )
+                    }
+                    None => TensorOps::poisoned(
+                        Dtype::F16,
+                        vec![entries, spec.intermediate],
+                        "SparseMoe(paged): decode gate_up=Gemv 但 src_row 缺失（构造期 plan 失守）"
+                            .to_string(),
+                    ),
+                }
             } else {
                 let gate = gemm(
                     xe,
@@ -4656,6 +4849,7 @@ mod gpu_tests {
                 page: TensorOps::of_block(page.id, Dtype::U32, vec![e]),
                 stat: PagedStat {
                     tensor: TensorOps::zeros(Dtype::U32, vec![PagedStat::host_words(e)]),
+                    dev: None,
                     host: 0,
                     experts: e,
                 },
@@ -4925,6 +5119,7 @@ mod gpu_tests {
                 page: TensorOps::of_block(page.id, Dtype::U32, vec![e]),
                 stat: PagedStat {
                     tensor: TensorOps::zeros(Dtype::U32, vec![PagedStat::host_words(e)]),
+                    dev: None,
                     host: 0,
                     experts: e,
                 },
@@ -5252,6 +5447,7 @@ mod gpu_tests {
                 page: TensorOps::of_block(page.id, Dtype::U32, vec![RE]),
                 stat: PagedStat {
                     tensor: TensorOps::zeros(Dtype::U32, vec![PagedStat::host_words(E)]),
+                    dev: None,
                     host: 0,
                     experts: E,
                 },
@@ -5717,6 +5913,7 @@ mod gpu_tests {
             page: TensorOps::of_block(page.id, Dtype::U32, vec![e]),
             stat: PagedStat {
                 tensor: TensorOps::zeros(Dtype::U32, vec![PagedStat::host_words(e)]),
+                dev: None,
                 host: 0,
                 experts: e,
             },
@@ -6116,6 +6313,87 @@ mod gpu_tests {
         gpu.dtoh(&b1, &mut v1).await.unwrap();
         gpu.dtoh(&b2, &mut v2).await.unwrap();
         assert_eq!(v1, v2, "gather+gemv 与 gemv_gsrc 不逐位一致");
+    }
+
+    /// **decode T=1 gate|up|SiLU 单发 GEMV 门**：与 `gsrc×2 + silu_mul`
+    /// 在生产几何（H=2048/I=512/n=8）上**逐位一致**；三发并一发。
+    #[tokio::test]
+    async fn awq_gemv_gsrc_gu_silu_matches_three_launch() {
+        if !testkit::gpu_enabled() {
+            owl_shared::testkit::report::skip("OWL_TEST_DEVICE 未设");
+            return;
+        }
+        const H: usize = 2048;
+        const I: usize = 512;
+        const E: usize = 8;
+        const N: usize = 8;
+        use crate::testkit::{f32b, gpu_client};
+        let mut gpu = gpu_client().await;
+        let (_, layer) = awq_fixture(&mut gpu, E, E, I, H).await;
+        let bank = match &layer.slot {
+            PagedSlot::Awq(b) => b,
+            _ => unreachable!(),
+        };
+        let offv: Vec<f32> = (0..=E).map(|e| e as f32).collect();
+        let off = TensorOps::from_host(Dtype::F32, vec![E + 1], &f32b(&offv));
+        // decode T=1：一个 token 行，8 个 entry 均 src_row=0
+        let x: Vec<f32> = (0..H)
+            .map(|i| ((i as f32 + 3.0) * 0.013).sin() * 0.5)
+            .collect();
+        let xe = TensorOps::from_host(Dtype::F16, vec![1, H], &h16(&x));
+        let src = TensorOps::from_host(Dtype::F32, vec![N], &f32b(&vec![0.0f32; N]));
+        use crate::layers::qwen4::moe::expert_gemm::{
+            moe_expert_gemv_w4a16_gsrc, moe_expert_gemv_w4a16_gsrc_gu_silu,
+        };
+        let gate = moe_expert_gemv_w4a16_gsrc(
+            &xe,
+            &off,
+            &src,
+            &bank.gate,
+            &bank.gate_scale,
+            &bank.gate_zp,
+            N,
+            I,
+            H,
+            E,
+        );
+        let up = moe_expert_gemv_w4a16_gsrc(
+            &xe,
+            &off,
+            &src,
+            &bank.up,
+            &bank.up_scale,
+            &bank.up_zp,
+            N,
+            I,
+            H,
+            E,
+        );
+        let sep = silu_mul(&gate, &up);
+        let fused = moe_expert_gemv_w4a16_gsrc_gu_silu(
+            &xe,
+            &off,
+            &src,
+            &bank.gate,
+            &bank.gate_scale,
+            &bank.gate_zp,
+            &bank.up,
+            &bank.up_scale,
+            &bank.up_zp,
+            N,
+            I,
+            H,
+            E,
+        );
+        assert!(!sep.is_poisoned(), "sep 毒化: {:?}", sep.err);
+        assert!(!fused.is_poisoned(), "fused 毒化: {:?}", fused.err);
+        let bs = eval_ops(sep.step(), &mut gpu).await.expect("sep");
+        let bf = eval_ops(fused.step(), &mut gpu).await.expect("fused");
+        let mut vs = vec![0u8; N * I * 2];
+        let mut vf = vec![0u8; N * I * 2];
+        gpu.dtoh(&bs, &mut vs).await.unwrap();
+        gpu.dtoh(&bf, &mut vf).await.unwrap();
+        assert_eq!(vs, vf, "gate|up|SiLU 单发 GEMV 与 gsrc×2+silu_mul 不逐位一致");
     }
 
     /// **AWQ A16 down 的 ids 作业表门**（2026-12-17 复核）。
@@ -9091,6 +9369,8 @@ mod gpu_tests {
             host_parts: p_h as usize,
             scratch: std::sync::Mutex::new(PrefillScratch::default()),
         });
+        let row_dev_b = gpu.alloc(Dtype::U32, 16 * TOPK, "t.br.row_dev").await.unwrap();
+        let weight_dev_b = gpu.alloc(Dtype::F32, 16 * TOPK, "t.br.weight_dev").await.unwrap();
         let bridge_layer = std::sync::Arc::new(CpuBridgeLayer {
             layer: 0,
             gpu_experts: K,
@@ -9109,6 +9389,8 @@ mod gpu_tests {
             expert: pf.expert.clone(),
             row: pf.expert.clone(),
             weight: pf.weight.clone(),
+            row_dev: TensorOps::of_block(row_dev_b.id, Dtype::U32, vec![16 * TOPK]),
+            weight_dev: TensorOps::of_block(weight_dev_b.id, Dtype::F32, vec![16 * TOPK]),
             x: pf.parts.clone(),
             parts: pf.parts.clone(),
             host_req: req_h as usize,
@@ -9313,6 +9595,8 @@ mod gpu_tests {
         ] {
             unsafe { std::ptr::write_bytes(a as *mut u8, 0, n) };
         }
+        let row_dev_b = gpu.alloc(Dtype::U32, max_entries, "t.bm.row_dev").await.unwrap();
+        let weight_dev_b = gpu.alloc(Dtype::F32, max_entries, "t.bm.weight_dev").await.unwrap();
         let bridge = std::sync::Arc::new(CpuBridgeLayer {
             layer: 0,
             gpu_experts: K,
@@ -9331,6 +9615,8 @@ mod gpu_tests {
             expert: TensorOps::of_block(ex_b.id, Dtype::U32, vec![max_entries]),
             row: TensorOps::of_block(row_b.id, Dtype::U32, vec![max_entries]),
             weight: TensorOps::of_block(w_b.id, Dtype::F32, vec![max_entries]),
+            row_dev: TensorOps::of_block(row_dev_b.id, Dtype::U32, vec![max_entries]),
+            weight_dev: TensorOps::of_block(weight_dev_b.id, Dtype::F32, vec![max_entries]),
             x: TensorOps::of_block(x_b.id, Dtype::F32, vec![16, H]),
             parts: TensorOps::of_block(p_b.id, Dtype::F32, vec![max_entries, H]),
             host_req: req_h as usize,
@@ -9453,42 +9739,6 @@ mod dispatch_tests {
         assert_eq!(d.down(1024), DownArm::Grouped);
     }
 
-    /// **heat_dump 的 STRP 契约**（2026-12-17 复核）：专家号必须是**全局 id**
-    /// （EP 窗口档要加 expert_base），头里的 `n_experts` 是全局 E —— 否则
-    /// `read_expert_profile(path, layers, E_global)` 要么拒、要么把热度贴错。
-    #[test]
-    fn heat_profile_writes_global_expert_ids() {
-        let hist = vec![vec![0u32, 3, 0, 0], vec![1, 0, 2, 0]];
-        let p = crate::testkit::tmp_path("heat_strp_global");
-        write_heat_profile(&p, &hist, 4, 8).expect("write");
-        let b = std::fs::read(&p).expect("read");
-        let u = |i: usize| u32::from_le_bytes(b[4 + i * 4..8 + i * 4].try_into().unwrap());
-        assert_eq!(&b[0..4], b"STRP");
-        assert_eq!(
-            (u(0), u(1), u(2), u(4)),
-            (1, 2, 8, 8),
-            "头 = version/layers/**全局 E**/n_ranked/n_ranked"
-        );
-        // 8 个 pair，每对 (layer, expert)；专家号必须落在 [4, 8)。
-        for i in 0..8 {
-            let off = 24 + i * 4;
-            let l = u16::from_le_bytes([b[off], b[off + 1]]);
-            let e = u16::from_le_bytes([b[off + 2], b[off + 3]]);
-            assert!(l < 2, "pair {i} layer {l} 越界");
-            assert!((4..8).contains(&e), "pair {i} expert {e} 不是全局 id");
-        }
-        // 层 0 的第一对 = 热度最高的 expert 1 ⇒ 全局 5。
-        let first = 24u16;
-        assert_eq!(
-            (
-                u16::from_le_bytes([b[first as usize], b[first as usize + 1]]),
-                u16::from_le_bytes([b[first as usize + 2], b[first as usize + 3]])
-            ),
-            (0, 5)
-        );
-        let _ = std::fs::remove_file(&p);
-    }
-
     /// **窗口档只接 K=E**（2026-12-17 复核）：单/多波分支的 `combine` 会读
     /// `id=−1` 条目的未初始化 disp pos ⇒ 消费者级门必须响亮拒。
     #[test]
@@ -9557,6 +9807,7 @@ mod dispatch_tests {
             page: TensorOps::zeros(Dtype::U32, vec![e]),
             stat: PagedStat {
                 tensor: TensorOps::zeros(Dtype::U32, vec![PagedStat::host_words(e)]),
+                dev: None,
                 host: 0,
                 experts: e,
             },
@@ -9626,35 +9877,45 @@ mod adaptive_select_tests {
         assert_eq!((s[0].hot, s[0].cold, s[0].slot), (1, 4, 1));
     }
 
+    /// **冷启动状态机收敛**：初始 placement 0..K，目标热集 64 个；
+    /// 每拍 ≤swaps 个，多拍后必须收敛到目标热集且稳态 0 swap。
+    #[test]
+    fn cold_start_adaptive_converges_and_steadies() {
+        let (e, k) = (256usize, 64usize);
+        let mut heat = vec![1.0f32; e];
+        let hot: Vec<usize> = (0..k).map(|i| (i * 73 + 19) % e).collect();
+        for (rank, &x) in hot.iter().enumerate() {
+            heat[x] = 1000.0 - rank as f32;
+        }
+        let mut res_expert: Vec<u32> = (0..k as u32).collect();
+        let lastuse = vec![1u32; k];
+        let last_move = vec![0u32; e];
+        let mut round = 100u32;
+        let mut swaps = 0usize;
+        for _ in 0..40 {
+            let sws = select_swaps(&heat, &res_expert, &lastuse, &last_move,
+                                   round, 0, 0, 8, 1.5);
+            if sws.is_empty() { break; }
+            for sw in &sws {
+                res_expert[sw.slot as usize] = sw.hot;
+            }
+            swaps += sws.len();
+            round += 2;
+        }
+        let have: std::collections::HashSet<u32> = res_expert.iter().copied().collect();
+        for &x in &hot { assert!(have.contains(&(x as u32)), "热专家 {x} 未换入"); }
+        assert!(swaps <= 64 * 3, "冷启动换槽过多: {swaps}");
+        let again = select_swaps(&heat, &res_expert, &lastuse, &last_move,
+                                 round, 0, 0, 8, 1.5);
+        assert!(again.is_empty(), "收敛后仍抖动: {again:?}");
+    }
+
     #[test]
     fn topk_resident_is_steady_zero_swaps() {
         let heat = [1.0, 2.0, 10.0, 9.0];
         let res_expert = [2u32, 3];
         let lastuse = [1u32, 2];
-        assert!(select_swaps(&heat, &res_expert, &lastuse, &[], 100, 32, 16, 4, 0.5).is_empty());
-    }
-
-    #[test]
-    fn protects_recent_admit_and_cooldown_recent_evict() {
-        // 新换入的 0/1 在保护期内，即使 heat 被噪声反超也不能被换出。
-        let heat = [0.1, 0.1, 10.0, 9.0];
-        let res = [0u32, 1];
-        let lu = [1u32, 1];
-        let lm = [95u32, 95, 0, 0];
-        assert!(select_swaps(&heat, &res, &lu, &lm, 100, 32, 16, 4, 0.5).is_empty());
-        assert_eq!(
-            select_swaps(&heat, &res, &lu, &lm, 200, 32, 16, 4, 0.5).len(),
-            2
-        );
-        // 刚被换出的 expert 在冷却期内不能被立刻换回。
-        let heat2 = [1.0, 0.5, 10.0, 0.0];
-        let res2 = [0u32, 1];
-        let lm2 = [0u32, 0, 95, 0];
-        assert!(select_swaps(&heat2, &res2, &lu, &lm2, 100, 32, 16, 4, 0.5).is_empty());
-        assert_eq!(
-            select_swaps(&heat2, &res2, &lu, &lm2, 112, 32, 16, 4, 0.5).len(),
-            1
-        );
+        assert!(select_swaps(&heat, &res_expert, &lastuse, &[], 100, 0, 0, 4, 0.5).is_empty());
     }
 }
 

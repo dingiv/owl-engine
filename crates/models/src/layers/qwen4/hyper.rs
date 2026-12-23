@@ -279,49 +279,75 @@ impl HyperConnection {
 
         // 4-stream norm + concat：F16 档单核直接写 [T,4H]；非 F16 仍走
         // 4×rmsnorm + concat（融合核只有 F16）。
-        let (normed, xn): (TensorOps, Vec<TensorOps>) = if dt == Dtype::F16 && self.hc == 4 {
-            let normed = TensorOps::call(SemanticKernel::HcNormConcat)
-                .arg(&streams[0])
-                .arg(&streams[1])
-                .arg(&streams[2])
-                .arg(&streams[3])
-                .arg(&norm_w)
-                .arg_i32(t as i32)
-                .arg_i32(self.hidden as i32)
-                .arg_i32(self.hc as i32)
-                .arg_f32(self.eps)
-                .aux(&[t, self.hidden, self.hc])
-                .with_shape(dt, vec![t, self.hc * self.hidden]);
-            let xn = (0..self.hc)
-                .map(|c| {
-                    narrow_strided(
-                        &normed,
+        // GGUF Q8_0 HC down 同链再带 q8_1 侧输出（省后续 quant_act 一发）。
+        let (normed, xn, normed_xq): (TensorOps, Vec<TensorOps>, Option<TensorOps>) =
+            if dt == Dtype::F16 && self.hc == 4 {
+                let xq = (self.hidden == 2048
+                    && self.down.gguf_q8_0_scale_silu_prequant_eligible(
                         t,
-                        self.hc * self.hidden,
+                        width,
+                        &ctx.env.gguf,
+                    ))
+                .then(|| TensorOps::uninit(Dtype::U8, vec![t, width / 32 * 36]));
+                let normed = if let Some(xq) = xq.as_ref() {
+                    TensorOps::call(SemanticKernel::HcNormConcatQuant)
+                        .arg(&streams[0])
+                        .arg(&streams[1])
+                        .arg(&streams[2])
+                        .arg(&streams[3])
+                        .arg(&norm_w)
+                        .arg(xq)
+                        .arg_i32(t as i32)
+                        .arg_i32(self.hidden as i32)
+                        .arg_i32(self.hc as i32)
+                        .arg_f32(self.eps)
+                        .aux(&[t, self.hidden, self.hc])
+                        .with_shape(dt, vec![t, self.hc * self.hidden])
+                } else {
+                    TensorOps::call(SemanticKernel::HcNormConcat)
+                        .arg(&streams[0])
+                        .arg(&streams[1])
+                        .arg(&streams[2])
+                        .arg(&streams[3])
+                        .arg(&norm_w)
+                        .arg_i32(t as i32)
+                        .arg_i32(self.hidden as i32)
+                        .arg_i32(self.hc as i32)
+                        .arg_f32(self.eps)
+                        .aux(&[t, self.hidden, self.hc])
+                        .with_shape(dt, vec![t, self.hc * self.hidden])
+                };
+                let xn = (0..self.hc)
+                    .map(|c| {
+                        narrow_strided(
+                            &normed,
+                            t,
+                            self.hc * self.hidden,
+                            c * self.hidden,
+                            self.hidden,
+                            vec![t, self.hidden],
+                        )
+                    })
+                    .collect();
+                (normed, xn, xq)
+            } else {
+                let mut xn = Vec::with_capacity(self.hc);
+                for (c, stream) in streams.iter().enumerate().take(self.hc) {
+                    let w = narrow_strided(
+                        &norm_w,
+                        1,
+                        width,
                         c * self.hidden,
                         self.hidden,
-                        vec![t, self.hidden],
-                    )
-                })
-                .collect();
-            (normed, xn)
-        } else {
-            let mut xn = Vec::with_capacity(self.hc);
-            for (c, stream) in streams.iter().enumerate().take(self.hc) {
-                let w = narrow_strided(
-                    &norm_w,
-                    1,
-                    width,
-                    c * self.hidden,
-                    self.hidden,
-                    vec![self.hidden],
-                );
-                xn.push(stream.rmsnorm(&w, self.eps, true));
-            }
-            let normed = crate::layers::concat_cols(&xn.iter().collect::<Vec<_>>(), t, self.hidden);
-            (normed, xn)
-        };
-        self.finish_mix(&normed, &xn, t, dt, ctx)
+                        vec![self.hidden],
+                    );
+                    xn.push(stream.rmsnorm(&w, self.eps, true));
+                }
+                let normed =
+                    crate::layers::concat_cols(&xn.iter().collect::<Vec<_>>(), t, self.hidden);
+                (normed, xn, None)
+            };
+        self.finish_mix(&normed, &xn, t, dt, ctx, normed_xq.as_ref())
     }
 
     /// mix 的**后半段**（normed → down/silu → up+mix+inject）。
@@ -333,6 +359,7 @@ impl HyperConnection {
         t: usize,
         dt: Dtype,
         ctx: &crate::module::ForwardCtx,
+        normed_xq: Option<&TensorOps>,
     ) -> HyperMix {
         // 融合档判据（F16 + hc==4）；hc≠4 一律走通用链（语义等价）。
         let fuse = dt == Dtype::F16 && self.hc == 4;
@@ -348,7 +375,17 @@ impl HyperConnection {
         let low = match fused_low {
             Some(v) => v,
             None => {
-                let d = self.down.forward(normed, ctx);
+                let d = match normed_xq.and_then(|xq| {
+                    self.down.forward_gguf_q8_0_scale_silu_xq(
+                        xq,
+                        t,
+                        width,
+                        &ctx.env.gguf,
+                    )
+                }) {
+                    Some(v) => v,
+                    None => self.down.forward(normed, ctx),
+                };
                 // **marlin epi 档**（feat/marlin-epi，2026-12-10 从 B 卷薅来）：
                 // AWQ Marlin 臂的 scale_silu 已在 GEMM epilogue 内做完 ⇒ 不再补核。
                 if self.down.marlin_scale_silu_applies(t) {
@@ -360,6 +397,41 @@ impl HyperConnection {
                 }
             }
         };
+
+        // **GGUF Q6_K HC up+mix+inject+xq 单核**（2026-12-23）：Q6_K 小矩阵
+        // [4H,256] 的 up 直接算进 mix，省掉 quant + up + mix 三发（每层 2 个 HC）。
+        if fuse && self.hc == 4 && t <= 8 {
+            if let Some(bw) = self.block_inject.as_ref() {
+                if self
+                    .up
+                    .gguf_hc_up_mix_q6k_eligible(t, self.hidden, 256, &ctx.env.gguf)
+                {
+                    let inj = TensorOps::uninit(Dtype::F16, vec![self.hc, t]);
+                    let xq = TensorOps::uninit(
+                        Dtype::U8,
+                        vec![t, self.hidden / 32 * 36],
+                    );
+                    if let Some(mixed) = self.up.forward_gguf_hc_up_mix_q6k(
+                        &low,
+                        normed,
+                        &bw.decl(),
+                        &inj,
+                        &xq,
+                        t,
+                        self.hidden,
+                        256,
+                        &ctx.env.gguf,
+                    ) {
+                        let xq = xq.join_after(&mixed);
+                        ctx.gguf_q8_put(&mixed, t, self.hidden, 0, &xq);
+                        return HyperMix {
+                            mixed,
+                            injection: Some(vec![inj; self.hc]),
+                        };
+                    }
+                }
+            }
+        }
 
         // **F3（2026-12-10）**：up 与 mix+inject 合成**一发**（`owl_hc_up_mix_f16`）——
         // up 的 fragment 不落盘，`d` 的 4-stream 求和落在同一 CTA；
@@ -391,16 +463,50 @@ impl HyperConnection {
             match self.block_inject.as_ref() {
                 Some(bw) => {
                     let inj = TensorOps::uninit(Dtype::F16, vec![self.hc, t]);
-                    let mixed = TensorOps::call(SemanticKernel::HcMixGateInject)
-                        .arg(normed)
-                        .arg(&up)
-                        .arg(&bw.decl())
-                        .arg(&inj)
-                        .arg_usize(t)
-                        .arg_usize(self.hidden)
-                        .arg_usize(self.hc)
-                        .aux(&[t, self.hidden, self.hc])
-                        .with_shape(dt, vec![t, self.hidden]);
+                    // MLP HC 的 `mixed` 是 MoE 专家输入；Attention HC 的 `mixed` 是
+                    // GDN `in_proj_a/b` 的输入（Q8_0 MMVQ）⇒ 两种 role 都同核顺手产
+                    // q8_1 侧输出经 ctx 缓存复用（省 40+30 发 `quant_act_f16`/轮）。
+                    let fuse_xq = matches!(self.role, HyperRole::Mlp | HyperRole::Attention)
+                        && self.down.is_gguf()
+                        && t <= 16
+                        && self.hidden % 128 == 0
+                        && normed.dtype == Dtype::F16;
+                    let (mixed, xq) = if fuse_xq {
+                        let xq = TensorOps::uninit(
+                            Dtype::U8,
+                            vec![t, self.hidden / 32 * 36],
+                        );
+                        let mixed = TensorOps::call(SemanticKernel::HcMixGateInjectQuant)
+                            .arg(normed)
+                            .arg(&up)
+                            .arg(&bw.decl())
+                            .arg(&inj)
+                            .arg(&xq)
+                            .arg_usize(t)
+                            .arg_usize(self.hidden)
+                            .arg_usize(self.hc)
+                            .aux(&[t, self.hidden, self.hc])
+                            .with_shape(dt, vec![t, self.hidden]);
+                        (mixed, Some(xq))
+                    } else {
+                        let mixed = TensorOps::call(SemanticKernel::HcMixGateInject)
+                            .arg(normed)
+                            .arg(&up)
+                            .arg(&bw.decl())
+                            .arg(&inj)
+                            .arg_usize(t)
+                            .arg_usize(self.hidden)
+                            .arg_usize(self.hc)
+                            .aux(&[t, self.hidden, self.hc])
+                            .with_shape(dt, vec![t, self.hidden]);
+                        (mixed, None)
+                    };
+                    if let Some(xq) = xq.as_ref() {
+                        // 侧输出与 `mixed` 同核写出；缓存给下游 Linear 时把依赖
+                        // 显式拴到 `mixed` 的求值之后（否则纯 xq 参数可能先读未写）。
+                        let xq = xq.join_after(&mixed);
+                        ctx.gguf_q8_put(&mixed, t, self.hidden, 0, &xq);
+                    }
                     (mixed, Some(vec![inj; self.hc]))
                 }
                 None => (
@@ -562,21 +668,46 @@ impl HyperConnection {
             return None;
         }
         let res = TensorOps::uninit(Dtype::F16, vec![self.hc, t, self.hidden]);
-        let normed = TensorOps::call(SemanticKernel::HcCombineNorm)
-            .arg(&streams[0])
-            .arg(&streams[1])
-            .arg(&streams[2])
-            .arg(&streams[3])
-            .arg(block_out)
-            .arg(&injection[0])
-            .arg(&self.hc_norm.decl())
-            .arg_i32(t as i32)
-            .arg_i32(self.hidden as i32)
-            .arg_i32(self.hc as i32)
-            .arg_f32(self.eps)
-            .arg(&res)
-            .aux(&[t, self.hidden, self.hc])
-            .with_shape(dt, vec![t, self.hc * self.hidden]);
+        let width = self.hc * self.hidden;
+        let normed_xq = (self.hidden == 2048
+            && self
+                .down
+                .gguf_q8_0_scale_silu_prequant_eligible(t, width, &ctx.env.gguf))
+        .then(|| TensorOps::uninit(Dtype::U8, vec![t, width / 32 * 36]));
+        let normed = if let Some(xq) = normed_xq.as_ref() {
+            TensorOps::call(SemanticKernel::HcCombineNormQuant)
+                .arg(&streams[0])
+                .arg(&streams[1])
+                .arg(&streams[2])
+                .arg(&streams[3])
+                .arg(block_out)
+                .arg(&injection[0])
+                .arg(&self.hc_norm.decl())
+                .arg_i32(t as i32)
+                .arg_i32(self.hidden as i32)
+                .arg_i32(self.hc as i32)
+                .arg_f32(self.eps)
+                .arg(&res)
+                .arg(xq)
+                .aux(&[t, self.hidden, self.hc])
+                .with_shape(dt, vec![t, self.hc * self.hidden])
+        } else {
+            TensorOps::call(SemanticKernel::HcCombineNorm)
+                .arg(&streams[0])
+                .arg(&streams[1])
+                .arg(&streams[2])
+                .arg(&streams[3])
+                .arg(block_out)
+                .arg(&injection[0])
+                .arg(&self.hc_norm.decl())
+                .arg_i32(t as i32)
+                .arg_i32(self.hidden as i32)
+                .arg_i32(self.hc as i32)
+                .arg_f32(self.eps)
+                .arg(&res)
+                .aux(&[t, self.hidden, self.hc])
+                .with_shape(dt, vec![t, self.hc * self.hidden])
+        };
         let xn: Vec<TensorOps> = (0..self.hc)
             .map(|c| {
                 crate::layers::narrow_strided(
@@ -592,7 +723,10 @@ impl HyperConnection {
         let out: Vec<TensorOps> = (0..self.hc)
             .map(|c| res.slice_view(c * t * self.hidden, vec![t, self.hidden]))
             .collect();
-        Some((self.finish_mix(&normed, &xn, t, dt, ctx), out))
+        Some((
+            self.finish_mix(&normed, &xn, t, dt, ctx, normed_xq.as_ref()),
+            out,
+        ))
     }
 
     /// `GatedResidual.combine`：`stream[c] += block_out * injection[c]`。
@@ -867,6 +1001,181 @@ mod tests {
             .collect();
         assert_eq!(a, b, "mix_gate 合流与旧核不逐位一致");
         assert_eq!(ia, ib, "inject 合流与旧核不逐位一致");
+    }
+
+    /// **HC mix+inject 带 q8_1 侧输出核**：`mixed` / `inj` / `xq` 三面与旧链逐位一致。
+    #[owl_test(gpu)]
+    async fn hc_mix_gate_inject_quant_matches_chain() {
+        use crate::contract::DeviceClient as _;
+        use crate::testkit::gpu_client;
+        const T: usize = 3;
+        const H: usize = 2048;
+        const HC: usize = 4;
+        let hb = |seed: f32| -> Vec<u8> {
+            (0..T * HC * H)
+                .flat_map(|i| {
+                    let v = ((i as f32 + seed) * 0.011).sin() * 2.0;
+                    half::f16::from_f32(v).to_le_bytes()
+                })
+                .collect()
+        };
+        let wb = |seed: f32| -> Vec<u8> {
+            (0..HC * HC * H)
+                .flat_map(|i| {
+                    let v = ((i as f32 + seed) * 0.007).cos() * 0.5;
+                    half::f16::from_f32(v).to_le_bytes()
+                })
+                .collect()
+        };
+        let normed = TensorOps::from_host(Dtype::F16, vec![T, HC * H], &hb(1.0));
+        let up = TensorOps::from_host(Dtype::F16, vec![T, HC * H], &hb(2.0));
+        let w = TensorOps::from_host(Dtype::F16, vec![HC, HC * H], &wb(3.0));
+        let inj = TensorOps::uninit(Dtype::F16, vec![HC, T]);
+        let xq = TensorOps::uninit(Dtype::U8, vec![T, H / 32 * 36]);
+        let mixed = TensorOps::call(SemanticKernel::HcMixGateInjectQuant)
+            .arg(&normed)
+            .arg(&up)
+            .arg(&w)
+            .arg(&inj)
+            .arg(&xq)
+            .arg_usize(T)
+            .arg_usize(H)
+            .arg_usize(HC)
+            .aux(&[T, H, HC])
+            .with_shape(Dtype::F16, vec![T, H]);
+        let xq_ref = TensorOps::call(SemanticKernel::GgufQuantActF16)
+            .arg(&mixed)
+            .arg_i32(H as i32)
+            .arg_i32(H as i32)
+            .aux(&[T, H])
+            .with_shape(Dtype::U8, vec![T, H / 32 * 36]);
+        let mut gpu = gpu_client().await;
+        let roots = [&mixed, &inj, &xq, &xq_ref];
+        let outs = crate::interpreters::eval_ops_multi(&roots, &mut gpu, None)
+            .await
+            .expect("eval multi");
+        let mut mb = vec![0u8; T * H * 2];
+        gpu.dtoh(&outs[0], &mut mb).await.expect("dtoh mixed");
+        let mut ib = vec![0u8; HC * T * 2];
+        gpu.dtoh(&outs[1], &mut ib).await.expect("dtoh inj");
+        let mut qb = vec![0u8; T * (H / 32) * 36];
+        gpu.dtoh(&outs[2], &mut qb).await.expect("dtoh xq");
+        let mut qr = vec![0u8; T * (H / 32) * 36];
+        gpu.dtoh(&outs[3], &mut qr).await.expect("dtoh xq_ref");
+        assert!(mb.iter().any(|&b| b != 0), "mixed 全零");
+        assert!(ib.iter().any(|&b| b != 0), "inj 全零");
+        assert!(!qb.iter().all(|&b| b == 0), "xq 全零");
+        assert_eq!(qb, qr, "HC mix 侧输出 xq 与 quant_act_f16 不逐位一致");
+    }
+
+    /// **GGUF Q6_K HC up+mix+inject+xq 单核**：与旧链（quant low + Q6_K MMQ2 up +
+    /// HC mix/inject/xq）三面逐字节一致（2026-12-23）。
+    #[owl_test(gpu)]
+    async fn gguf_hc_up_mix_q6k_matches_chain() {
+        use crate::contract::DeviceClient as _;
+        use crate::formats::gguf::GgmlTy;
+        use crate::testkit::gpu_client;
+        const T: usize = 3;
+        const H: usize = 256;
+        const HC: usize = 4;
+        const K: usize = 256;
+        const Q6K_BYTES: usize = 210;
+        let hb = |seed: f32, n: usize| -> Vec<u8> {
+            (0..n)
+                .flat_map(|i| {
+                    let v = ((i as f32 + seed) * 0.011).sin() * 0.8;
+                    half::f16::from_f32(v).to_le_bytes()
+                })
+                .collect()
+        };
+        let mut wb = Vec::with_capacity(HC * H * Q6K_BYTES);
+        for row in 0..(HC * H) {
+            for i in 0..128usize {
+                wb.push(((row * 37 + i * 13 + 7) & 0xFF) as u8);
+            }
+            for i in 0..64usize {
+                wb.push(((row * 19 + i * 29 + 3) & 0xFF) as u8);
+            }
+            for i in 0..16usize {
+                wb.push((((row * 11 + i * 17) % 251) as i16 - 125) as i8 as u8);
+            }
+            let d = half::f16::from_f32(0.0004 + ((row % 13) as f32) * 0.00001);
+            wb.extend_from_slice(&d.to_le_bytes());
+        }
+        let low = TensorOps::from_host(Dtype::F16, vec![T, K], &hb(1.0, T * K));
+        let normed = TensorOps::from_host(Dtype::F16, vec![T, HC * H], &hb(2.0, T * HC * H));
+        let winj = TensorOps::from_host(Dtype::F16, vec![HC, HC * H], &hb(3.0, HC * HC * H));
+        let wup = TensorOps::from_host(Dtype::U8, vec![HC * H, Q6K_BYTES], &wb);
+
+        // 旧链：量化 low → Q6_K MMQ2 up → HcMixGateInjectQuant
+        let xq_low = TensorOps::call(SemanticKernel::GgufMmq2QuantD4)
+            .arg(&low)
+            .arg_i32(8)
+            .arg_i32(T as i32)
+            .arg_i32(K as i32)
+            .aux(&[T, K])
+            .with_shape(Dtype::U8, vec![2, 8 * 144]);
+        let up = TensorOps::call(SemanticKernel::GgufMmq2)
+            .arg(&wup)
+            .arg(&xq_low)
+            .arg_i32((HC * H) as i32)
+            .arg_i32(T as i32)
+            .arg_i32(K as i32)
+            .aux(&[GgmlTy::Q6K.code() as usize, T, HC * H])
+            .with_shape(Dtype::F16, vec![T, HC * H]);
+        let inj_ref = TensorOps::uninit(Dtype::F16, vec![HC, T]);
+        let xq_ref = TensorOps::uninit(Dtype::U8, vec![T, H / 32 * 36]);
+        let mixed_ref = TensorOps::call(SemanticKernel::HcMixGateInjectQuant)
+            .arg(&normed)
+            .arg(&up)
+            .arg(&winj)
+            .arg(&inj_ref)
+            .arg(&xq_ref)
+            .arg_usize(T)
+            .arg_usize(H)
+            .arg_usize(HC)
+            .aux(&[T, H, HC])
+            .with_shape(Dtype::F16, vec![T, H]);
+
+        // 新单核
+        let inj_new = TensorOps::uninit(Dtype::F16, vec![HC, T]);
+        let xq_new = TensorOps::uninit(Dtype::U8, vec![T, H / 32 * 36]);
+        let mixed_new = TensorOps::call(SemanticKernel::GgufHcUpMixQ6K)
+            .arg(&normed)
+            .arg(&low)
+            .arg(&wup)
+            .arg(&winj)
+            .arg(&inj_new)
+            .arg(&xq_new)
+            .arg_i32(T as i32)
+            .arg_i32(H as i32)
+            .arg_i32(K as i32)
+            .aux(&[T, H])
+            .with_shape(Dtype::F16, vec![T, H]);
+
+        let mut gpu = gpu_client().await;
+        let roots = [&mixed_new, &inj_new, &xq_new, &mixed_ref, &inj_ref, &xq_ref];
+        let outs = crate::interpreters::eval_ops_multi(&roots, &mut gpu, None)
+            .await
+            .expect("eval multi");
+        let mut mn = vec![0u8; T * H * 2];
+        let mut mr = vec![0u8; T * H * 2];
+        let mut inew = vec![0u8; HC * T * 2];
+        let mut iref = vec![0u8; HC * T * 2];
+        let mut qnew = vec![0u8; T * (H / 32) * 36];
+        let mut qref = vec![0u8; T * (H / 32) * 36];
+        gpu.dtoh(&outs[0], &mut mn).await.expect("dtoh mixed_new");
+        gpu.dtoh(&outs[3], &mut mr).await.expect("dtoh mixed_ref");
+        gpu.dtoh(&outs[1], &mut inew).await.expect("dtoh inj_new");
+        gpu.dtoh(&outs[4], &mut iref).await.expect("dtoh inj_ref");
+        gpu.dtoh(&outs[2], &mut qnew).await.expect("dtoh xq_new");
+        gpu.dtoh(&outs[5], &mut qref).await.expect("dtoh xq_ref");
+        assert!(mn.iter().any(|&b| b != 0), "mixed 全零");
+        assert!(inew.iter().any(|&b| b != 0), "inj 全零");
+        assert!(!qnew.iter().all(|&b| b == 0), "xq 全零");
+        assert_eq!(mn, mr, "GGUF HC up+mix mixed 与旧链不逐位一致");
+        assert_eq!(inew, iref, "GGUF HC up+mix inj 与旧链不逐位一致");
+        assert_eq!(qnew, qref, "GGUF HC up+mix xq 与旧链不逐位一致");
     }
 
     /// **刀 A 附刀门**：`rmsnorm_concat4` 与 4×`rmsnorm` + `concat_cols` **逐位一致**
@@ -1350,6 +1659,169 @@ mod tests {
                 );
             }
         }
+        gpu.close().await.expect("server 关机");
+    }
+
+    /// **HC norm/combine 融合 q8_1 侧输出**（2026-12-22）：新核 vs 旧核 + `GgufQuantActF16`
+    /// 逐字节相等（normed / res / `block_q8_1` 三面都查）。
+    #[owl_test(gpu)]
+    async fn hc_norm_quant_fused_matches_chain() {
+        use crate::contract::DeviceClient;
+        use crate::testkit::gpu_client;
+        if !crate::testkit::gpu_enabled() {
+            owl_shared::testkit::report::skip("OWL_TEST_DEVICE 未设");
+            return;
+        }
+        const T: usize = 2;
+        const H: usize = 2048;
+        const HC: usize = 4;
+        const W: usize = HC * H;
+        let hb = |seed: f32| -> Vec<u8> {
+            (0..T * H)
+                .flat_map(|i| {
+                    let v = ((i as f32 + seed) * 0.013).sin() * 1.3;
+                    half::f16::from_f32(v).to_le_bytes()
+                })
+                .collect()
+        };
+        let fb = |seed: f32, n: usize| -> Vec<u8> {
+            (0..n)
+                .flat_map(|i| {
+                    let v = ((i as f32 + seed) * 0.009).cos() * 0.8;
+                    half::f16::from_f32(v).to_le_bytes()
+                })
+                .collect()
+        };
+        let streams: Vec<TensorOps> = (0..HC)
+            .map(|c| TensorOps::from_host(Dtype::F16, vec![T, H], &hb(c as f32 + 1.0)))
+            .collect();
+        let alpha = TensorOps::from_host(Dtype::F16, vec![W], &fb(7.0, W));
+        let block_out = TensorOps::from_host(Dtype::F16, vec![T, H], &hb(3.0));
+        let inj = TensorOps::from_host(Dtype::F16, vec![HC, T], &fb(4.0, HC * T));
+        let (xq_len, norm_len, res_len) = (
+            T * (W / 32) * 36,
+            T * W * 2,
+            HC * T * H * 2,
+        );
+        let xq_shape = vec![T, W / 32 * 36];
+        async fn eval_multi_bytes(
+            gpu: &mut impl DeviceClient,
+            roots: &[&TensorOps],
+            lens: &[usize],
+        ) -> Vec<Vec<u8>> {
+            let outs = crate::interpreters::eval_ops_multi(roots, gpu, None)
+                .await
+                .expect("eval_ops_multi");
+            let mut out = Vec::new();
+            for (i, o) in outs.iter().enumerate() {
+                let mut buf = vec![0u8; lens[i]];
+                gpu.dtoh(o, &mut buf).await.expect("dtoh");
+                out.push(buf);
+            }
+            out
+        }
+
+        // ① norm_concat：新（normed + xq 单核）vs 旧（norm + quant 两发）
+        let xq_new = TensorOps::uninit(Dtype::U8, xq_shape.clone());
+        let normed_new = TensorOps::call(SemanticKernel::HcNormConcatQuant)
+            .arg(&streams[0])
+            .arg(&streams[1])
+            .arg(&streams[2])
+            .arg(&streams[3])
+            .arg(&alpha)
+            .arg(&xq_new)
+            .arg_i32(T as i32)
+            .arg_i32(H as i32)
+            .arg_i32(HC as i32)
+            .arg_f32(1e-6)
+            .aux(&[T, H, HC])
+            .with_shape(Dtype::F16, vec![T, W]);
+        let normed_old = TensorOps::call(SemanticKernel::HcNormConcat)
+            .arg(&streams[0])
+            .arg(&streams[1])
+            .arg(&streams[2])
+            .arg(&streams[3])
+            .arg(&alpha)
+            .arg_i32(T as i32)
+            .arg_i32(H as i32)
+            .arg_i32(HC as i32)
+            .arg_f32(1e-6)
+            .aux(&[T, H, HC])
+            .with_shape(Dtype::F16, vec![T, W]);
+        let xq_old = TensorOps::call(SemanticKernel::GgufQuantActF16)
+            .arg(&normed_old)
+            .arg_i32(W as i32)
+            .arg_i32(W as i32)
+            .aux(&[T, W])
+            .with_shape(Dtype::U8, xq_shape.clone());
+        let mut gpu = gpu_client().await;
+        let a = eval_multi_bytes(&mut gpu, &[&normed_new, &xq_new], &[norm_len, xq_len]).await;
+        let b = eval_multi_bytes(&mut gpu, &[&normed_old, &xq_old], &[norm_len, xq_len]).await;
+        assert_eq!(a[0], b[0], "norm_concat_quant: normed 非逐字节相等");
+        let xd = a[1].iter().zip(&b[1]).filter(|(x, y)| x != y).count();
+        assert_eq!(xd, 0, "norm_concat_quant: xq 差异字节 {xd}");
+
+        // ② combine_norm：同上（res 侧输出也比）
+        let xq_new2 = TensorOps::uninit(Dtype::U8, xq_shape.clone());
+        let res_new2 = TensorOps::uninit(Dtype::F16, vec![HC, T, H]);
+        let normed_new2 = TensorOps::call(SemanticKernel::HcCombineNormQuant)
+            .arg(&streams[0])
+            .arg(&streams[1])
+            .arg(&streams[2])
+            .arg(&streams[3])
+            .arg(&block_out)
+            .arg(&inj)
+            .arg(&alpha)
+            .arg_i32(T as i32)
+            .arg_i32(H as i32)
+            .arg_i32(HC as i32)
+            .arg_f32(1e-6)
+            .arg(&res_new2)
+            .arg(&xq_new2)
+            .aux(&[T, H, HC])
+            .with_shape(Dtype::F16, vec![T, W]);
+        // 旧链单独重建（避免用新核的 normed_new2）
+        let res_old2 = TensorOps::uninit(Dtype::F16, vec![HC, T, H]);
+        let normed_old2 = TensorOps::call(SemanticKernel::HcCombineNorm)
+            .arg(&streams[0])
+            .arg(&streams[1])
+            .arg(&streams[2])
+            .arg(&streams[3])
+            .arg(&block_out)
+            .arg(&inj)
+            .arg(&alpha)
+            .arg_i32(T as i32)
+            .arg_i32(H as i32)
+            .arg_i32(HC as i32)
+            .arg_f32(1e-6)
+            .arg(&res_old2)
+            .aux(&[T, H, HC])
+            .with_shape(Dtype::F16, vec![T, W]);
+        let xq_old2b = TensorOps::call(SemanticKernel::GgufQuantActF16)
+            .arg(&normed_old2)
+            .arg_i32(W as i32)
+            .arg_i32(W as i32)
+            .aux(&[T, W])
+            .with_shape(Dtype::U8, xq_shape.clone());
+        let c = eval_multi_bytes(
+            &mut gpu,
+            &[&normed_new2, &xq_new2, &res_new2],
+            &[norm_len, xq_len, res_len],
+        )
+        .await;
+        let d = eval_multi_bytes(
+            &mut gpu,
+            &[&normed_old2, &xq_old2b, &res_old2],
+            &[norm_len, xq_len, res_len],
+        )
+        .await;
+        assert_eq!(c[0], d[0], "combine_norm_quant: normed 非逐字节相等");
+        let xd2 = c[1].iter().zip(&d[1]).filter(|(x, y)| x != y).count();
+        assert_eq!(xd2, 0, "combine_norm_quant: xq 差异字节 {xd2}");
+        assert_eq!(c[2], d[2], "combine_norm_quant: res 非逐字节相等");
+        eprintln!(
+            "[hc-quant] norm/combine 融合：normed {norm_len}B + xq {xq_len}B + res {res_len}B 全 0 差异"
+        );
         gpu.close().await.expect("server 关机");
     }
 
