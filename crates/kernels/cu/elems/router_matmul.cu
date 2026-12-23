@@ -92,6 +92,15 @@ extern "C" __global__ void owl_moe_router_sg_f32(
 // （= cast_f16_f32(x16)）⇒ 多一发 cast + 多读一倍字节。
 // 本核直接吃 f16：**逐位等价**，因为 `cast_f16_f32` 是精确提升（无舍入），
 // 核内 `__half2float` 得到同一个 f32；归约次序与 `owl_moe_router_sg_f32` 完全一致。
+//
+// 2026-12-23 几何/串行链优化（逐位不变）：
+//   - 旧 grid=(ceil((e+1)/8), m) block=256：每个 token 独立 CTA 扫一遍权重；
+//   - 新 grid=(e+1, 1) block=(m*32)：**一 CTA 一输出列**、CTA 内 m 个 warp 各管
+//     一个 token。同列权重在 SM L1 只取一次（各 warp 同时读同一 8KB 行），
+//     token 维并行度不变；bench T=5 6.50→4.75µs/层（−26.9%，逐 bit 0 差异），
+//     T=3 5.80→4.67µs/层（−19.4%）。
+//   - 激活改 half2 向量载入（4B 对齐才走，否则标量回退），并按原 p 步长做
+//     4 路手动展开：先发 4 组 load，再按 p 升序逐项累加（舍入序严格不变）。
 // ============================================================================
 extern "C" __global__ void owl_moe_router_sg_f16(
     const __half* __restrict__ a,         // [m, k]（f16 激活）
@@ -99,23 +108,42 @@ extern "C" __global__ void owl_moe_router_sg_f16(
     const float* __restrict__ w_sg,       // [1, k]
     float* __restrict__ out,              // [m, e+1]
     const int m, const int k, const int e) {
-    const int tok = (int)blockIdx.y;
-    if (tok >= m) return;
     const int n = e + 1;
     const int lane = (int)(threadIdx.x & 31u);
-    const int col = (int)(threadIdx.x >> 5) + (int)blockIdx.x * (int)(blockDim.x >> 5);
-    if (col >= n) return;
+    const int tok = (int)(threadIdx.x >> 5);   // 一 warp 一 token；blockDim = m*32
+    const int col = (int)blockIdx.x;           // 一 CTA 一输出列
+    if (col >= n || tok >= m) return;
     const __half* at = a + (size_t)tok * k;
     const float* brow = (col < e) ? (w_router + (size_t)col * k) : w_sg;
     float acc = 0.0f;
-    // 同 f32 变体：`brow` 的 float4 读要求 `k % 4 == 0` 且 16B 对齐（`at` 按元素读，不要求）。
-    const bool vec_ok = (k % 4 == 0) && (((size_t)brow & 0xF) == 0);
+    const bool vec_ok = (k % 4 == 0) && (((size_t)brow & 0xF) == 0)
+                        && (((size_t)at & 0x3) == 0);
     if (vec_ok) {
         int p = lane * 4;
-        for (; p + 4 <= k; p += 32 * 4) {
+        // 4 路展开：load 先发，累加严格按 p0 < p1 < p2 < p3 顺序。
+        for (; p + 3 * 128 + 4 <= k; p += 128 * 4) {
+            const float4 v0 = *reinterpret_cast<const float4*>(brow + p + 0 * 128);
+            const float4 v1 = *reinterpret_cast<const float4*>(brow + p + 1 * 128);
+            const float4 v2 = *reinterpret_cast<const float4*>(brow + p + 2 * 128);
+            const float4 v3 = *reinterpret_cast<const float4*>(brow + p + 3 * 128);
+            const float2 a00 = __half22float2(*reinterpret_cast<const __half2*>(at + p + 0 * 128));
+            const float2 a01 = __half22float2(*reinterpret_cast<const __half2*>(at + p + 0 * 128 + 2));
+            const float2 a10 = __half22float2(*reinterpret_cast<const __half2*>(at + p + 1 * 128));
+            const float2 a11 = __half22float2(*reinterpret_cast<const __half2*>(at + p + 1 * 128 + 2));
+            const float2 a20 = __half22float2(*reinterpret_cast<const __half2*>(at + p + 2 * 128));
+            const float2 a21 = __half22float2(*reinterpret_cast<const __half2*>(at + p + 2 * 128 + 2));
+            const float2 a30 = __half22float2(*reinterpret_cast<const __half2*>(at + p + 3 * 128));
+            const float2 a31 = __half22float2(*reinterpret_cast<const __half2*>(at + p + 3 * 128 + 2));
+            acc += a00.x * v0.x + a00.y * v0.y + a01.x * v0.z + a01.y * v0.w;
+            acc += a10.x * v1.x + a10.y * v1.y + a11.x * v1.z + a11.y * v1.w;
+            acc += a20.x * v2.x + a20.y * v2.y + a21.x * v2.z + a21.y * v2.w;
+            acc += a30.x * v3.x + a30.y * v3.y + a31.x * v3.z + a31.y * v3.w;
+        }
+        for (; p + 4 <= k; p += 128) {
             const float4 vb = *reinterpret_cast<const float4*>(brow + p);
-            acc += __half2float(at[p + 0]) * vb.x + __half2float(at[p + 1]) * vb.y
-                 + __half2float(at[p + 2]) * vb.z + __half2float(at[p + 3]) * vb.w;
+            const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(at + p));
+            const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(at + p + 2));
+            acc += f0.x * vb.x + f0.y * vb.y + f1.x * vb.z + f1.y * vb.w;
         }
         for (; p < k; p += 32) acc += __half2float(at[p]) * brow[p];
     } else {

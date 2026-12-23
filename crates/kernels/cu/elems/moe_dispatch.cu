@@ -222,22 +222,31 @@ extern "C" __global__ void owl_moe_combine_f16(
     if (k == 8) {
         int pos[8];
         float w[8];
+        // **pos 上界门**（2026-12-16 越界案）：一次验证全部 8 条（坏值压成 0/0
+        // 并只在真坏时告警一次）。旧写法把「校验+printf 分支」放进 8 次展开循环，
+        // 每线程都走 8 个分支；生产 k=8 直线档因此比无门候选慢 ~0.6µs/层。
+        int bad = 0;
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             pos[j] = (int)disp[2 * n + row * 8 + j];
-            // **pos 上界门**（2026-12-16 越界案）：`pos` 是设备数据（dispatch 的
-            // 反查表）。铺平表若有未写槽（uninit 残渣），这里 `disp[n+pos]` 就是
-            // 天文地址读 —— 比后面的 `ye + pos*h` 更早踩空。坏值就压成 (0, 0)。
             if (pos[j] < 0 || pos[j] >= n) {
-                if (atomicAdd(&g_moe_pos_bad, 1u) < 8u) {
-                    printf("[moe-combine] pos 越界: t=%d row=%d j=%d pos=%d (n=%d k=%d)\n",
-                           t, row, j, pos[j], n, k);
-                }
+                bad = 1;
                 pos[j] = 0;
-                w[j] = 0.0f;
-                continue;
             }
-            w[j] = disp[n + pos[j]];
+        }
+        if (bad) {
+            if (atomicAdd(&g_moe_pos_bad, 1u) < 8u) {
+                printf("[moe-combine] pos 越界: t=%d row=%d (n=%d k=%d)\n", t, row, n, k);
+            }
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                w[j] = 0.0f;
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                w[j] = disp[n + pos[j]];
+            }
         }
         for (int c = col0 + tid * 8; c < nvec; c += stride) {
             float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
@@ -352,6 +361,7 @@ extern "C" __global__ void owl_moe_rank_plan_f32(
     const float* __restrict__ weights,
     float* __restrict__ disp,       // [3n]
     unsigned* __restrict__ inv,     // [n]
+    float* __restrict__ route,      // [n]（dispatch 位 → 槽号；越窗 -1）
     float* __restrict__ off,        // [E+1]（O 槽，末位）
     const int n, const int e, const int k) {
     __shared__ float s_ids[64];
@@ -376,6 +386,7 @@ extern "C" __global__ void owl_moe_rank_plan_f32(
             disp[n + pos] = s_w[tid];
             disp[2 * n + tid] = (float)pos;
             inv[pos] = (unsigned int)tid;
+            route[pos] = (float)ex;
         }
         // 越窗条目（`id < 0`）不写 disp：调用方给**清零**的 disp 缓冲
         // （token=0 是合法行；值被 `combine_masked` 丢掉）。在核内写 0 会与
@@ -397,6 +408,7 @@ extern "C" __global__ void owl_moe_rank_plan_f32(
             if (s_ids[j] >= 0.0f) ++c;
         }
         off[e] = (float)c;
+        for (int j = c; j < n && j < 64; ++j) route[j] = -1.0f;
     }
 }
 

@@ -115,6 +115,8 @@ impl KernelSpec for NormActF16 {
         Param::sz("group_size"),
         Param::f32("eps"),
         Param::i32("act"),
+        Param::sz("z_stride"),
+        Param::sz("z_off"),
         Param::t_out("out", Dtype::F16, 2),
     ];
     const LAWS: &'static [Law] = &[Law::OutputFinite];
@@ -759,6 +761,8 @@ impl KernelSpec for GdnNormActF32 {
         Param::sz("group_size"),
         Param::f32("eps"),
         Param::i32("act"),
+        Param::sz("z_stride"),
+        Param::sz("z_off"),
         Param::t_out("out", Dtype::F32, 2),
     ];
     const LAWS: &'static [Law] = &[Law::OutputFinite];

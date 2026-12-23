@@ -375,6 +375,41 @@ __device__ __forceinline__ float2 owl_gguf_expert_gu_dot(
     return make_float2(warp_reduce_sum(acc_g), warp_reduce_sum(acc_u));
 }
 
+// **16-lane subwarp 版（IQ4_XS k=2048 专用）**：IQ4_XS 每个 256 块需要
+// `qi/vdr = 2` 个 lane，2048/256 = 8 块恰好 16 lane；旧 32-lane warp 的
+// 后 16 lane 恒空转（`k_block = lane/2 >= 8` 被循环条件挡住）。改成两个
+// 16-lane 半 warp 各算一行（同 CTA 同 entry），每行仍是一轮 8 块 ⇒ 加法序
+// 与旧核逐位相同（旧的 32-lane reduce 只是把半 warp 的 0 加进树），吞吐 ×2。
+// 只在 `k_block_count == vdr * 16 / qi`（恰一轮）时启用，其它 k 回旧 32-lane。
+template <int qk, int qi, typename block_q_t, int vdr, vec_dot_q_cuda_t vec_dot_q_cuda>
+__device__ __forceinline__ float2 owl_gguf_expert_gu_dot_sub16_iq4xs(
+    const void * __restrict__ wg, const void * __restrict__ wu,
+    const block_q8_1 * __restrict__ in, int row, int k, int k_padded, int sub_lane) {
+    const int weight_blocks_per_row = k / qk;
+    const block_q_t * __restrict__ g_row =
+        reinterpret_cast<const block_q_t *>(wg) + (size_t) row * weight_blocks_per_row;
+    const block_q_t * __restrict__ u_row =
+        reinterpret_cast<const block_q_t *>(wu) + (size_t) row * weight_blocks_per_row;
+    float acc_g = 0.0f;
+    float acc_u = 0.0f;
+    const int blocks_per_iter = vdr * 16 / qi;  // IQ4_XS: 4*16/8 = 8 = 恰好一轮
+    for (int k_block = sub_lane / (qi / vdr); k_block < weight_blocks_per_row;
+         k_block += blocks_per_iter) {
+        const int input_block = k_block * (qk / QK8_1);
+        const int quant_index = vdr * (sub_lane % (qi / vdr));
+        acc_g += vec_dot_q_cuda(&g_row[k_block], &in[input_block], quant_index);
+        acc_u += vec_dot_q_cuda(&u_row[k_block], &in[input_block], quant_index);
+    }
+    const int sub = threadIdx.x >> 4;
+    const unsigned mask = 0xffffu << (sub * 16);
+#pragma unroll
+    for (int off = 8; off > 0; off >>= 1) {
+        acc_g += __shfl_xor_sync(mask, acc_g, off, 16);
+        acc_u += __shfl_xor_sync(mask, acc_u, off, 16);
+    }
+    return make_float2(acc_g, acc_u);
+}
+
 // `VIA_ROUTE`（2026-12-16 M5-i）：`false` = 老语义（`off` 是 `[n+1]` 前缀和，槽号靠
 // 每 CTA 二分）；`true` = `off` 实为 **`route[entries]`**（entry→槽号，一次 load）。
 // 二分在 down 档已被证明是 20 µs/层 的浪费（`gguf_expert_bench` 冷权重 + nsys），
@@ -425,22 +460,65 @@ __device__ __forceinline__ void owl_gguf_expert_gu_disp_body(
         reinterpret_cast<const block_q8_1 *>(xq) + (size_t) arow * (k_padded / QK8_1);
     const int base_row = blockIdx.x * OWL_GU_BLOCK_ROWS;
     __shared__ float s_act[OWL_GU_BLOCK_ROWS];
-    for (int r = warp; r < OWL_GU_BLOCK_ROWS; r += n_warps) {
-        const int row = base_row + r;
-        float2 v = make_float2(0.0f, 0.0f);
-        if (row < rows) {
-            v = owl_gguf_expert_gu_dot<qk, qi, block_q_t, vdr, vec_dot_q_cuda>(
-                gslot, uslot, in, row, k, k_padded);
+    constexpr bool kSub16Iq4Xs = (qk == QK_IQ4_XS && qi == QI_IQ4_XS &&
+                                  vdr == VDR_IQ4_XS_Q8_1_MMVQ);
+    if constexpr (kSub16Iq4Xs) {
+        // k=2048（8 个 256 块）恰好 16 lane 一轮；尾行/其它 k 仍回退 32-lane。
+        const bool use_sub16 = (k / qk) == (vdr * 16 / qi);
+        if (use_sub16) {
+            const int sub = threadIdx.x >> 4;
+            const int sl = threadIdx.x & 15;
+            const int sw = warp * 2 + sub;
+            const int n_sw = n_warps * 2;
+            for (int r = sw; r < OWL_GU_BLOCK_ROWS; r += n_sw) {
+                const int row = base_row + r;
+                float2 v = make_float2(0.0f, 0.0f);
+                if (row < rows) {
+                    v = owl_gguf_expert_gu_dot_sub16_iq4xs<qk, qi, block_q_t, vdr,
+                                                          vec_dot_q_cuda>(
+                        gslot, uslot, in, row, k, k_padded, sl);
+                }
+                if (sl == 0) {
+                    const float g = __half2float(__float2half(v.x));
+                    const float u = __half2float(__float2half(v.y));
+                    const float act = (g / (1.0f + expf(-g))) * u;
+                    s_act[r] = __half2float(__float2half(act));
+                }
+            }
+        } else {
+            for (int r = warp; r < OWL_GU_BLOCK_ROWS; r += n_warps) {
+                const int row = base_row + r;
+                float2 v = make_float2(0.0f, 0.0f);
+                if (row < rows) {
+                    v = owl_gguf_expert_gu_dot<qk, qi, block_q_t, vdr, vec_dot_q_cuda>(
+                        gslot, uslot, in, row, k, k_padded);
+                }
+                if (lane == 0) {
+                    const float g = __half2float(__float2half(v.x));
+                    const float u = __half2float(__float2half(v.y));
+                    const float act = (g / (1.0f + expf(-g))) * u;
+                    s_act[r] = __half2float(__float2half(act));
+                }
+            }
         }
-        if (lane == 0) {
-            // **两道 f16 舍入都要过**：参考路把 gate/up 各自写成 f16（MMVQ 的输出
-            // 就是 `__float2half`），silu 再从 f16 读；act 也落 f16 后由量化核
-            // 读回。少了其中任一道 = 尾数低位差 ⇒ 块内 max/sum 偶发不同。
-            const float g = __half2float(__float2half(v.x));
-            const float u = __half2float(__float2half(v.y));
-            // 与 `owl_silu_and_mul_f16` 同式（g/(1+e^-g)*u，f32 中间 → f16）
-            const float act = (g / (1.0f + expf(-g))) * u;
-            s_act[r] = __half2float(__float2half(act));
+    } else {
+        for (int r = warp; r < OWL_GU_BLOCK_ROWS; r += n_warps) {
+            const int row = base_row + r;
+            float2 v = make_float2(0.0f, 0.0f);
+            if (row < rows) {
+                v = owl_gguf_expert_gu_dot<qk, qi, block_q_t, vdr, vec_dot_q_cuda>(
+                    gslot, uslot, in, row, k, k_padded);
+            }
+            if (lane == 0) {
+                // **两道 f16 舍入都要过**：参考路把 gate/up 各自写成 f16（MMVQ 的输出
+                // 就是 `__float2half`），silu 再从 f16 读；act 也落 f16 后由量化核
+                // 读回。少了其中任一道 = 尾数低位差 ⇒ 块内 max/sum 偶发不同。
+                const float g = __half2float(__float2half(v.x));
+                const float u = __half2float(__float2half(v.y));
+                // 与 `owl_silu_and_mul_f16` 同式（g/(1+e^-g)*u，f32 中间 → f16）
+                const float act = (g / (1.0f + expf(-g))) * u;
+                s_act[r] = __half2float(__float2half(act));
+            }
         }
     }
     __syncthreads();

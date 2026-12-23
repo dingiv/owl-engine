@@ -692,6 +692,31 @@ owl_dense_gemm_w4a16_g32_add_shared_f16(
     }
 }
 
+// ③b 同 ③ 的 **routed-first 参数序**（仅图求值顺序需要：MoE shared-down
+//     在 K64 CPU-bridge 重叠档里要让 routed 分支先求值(内含 hit→shared
+//     gate_up→CPU wait)，再读已 memo 的 h 做 down+add；核体/算术与 ③ 同一份）。
+extern "C" __global__ void __launch_bounds__(GUD_THREADS)
+owl_dense_gemm_w4a16_g32_add_shared_rev_f16(
+    const __half* __restrict__ routed,
+    const __half* __restrict__ xe,
+    const unsigned int* __restrict__ w,
+    const unsigned short* __restrict__ s,
+    const unsigned* __restrict__ zp,
+    const int n, const int rows, const int cols, const int groups,
+    const float* __restrict__ sg,
+    const int sg_stride, const int sg_col,
+    __half* __restrict__ ye) {
+    if (n <= 0) return;
+    const unsigned char* wb = reinterpret_cast<const unsigned char*>(w);
+    if (cols == GUD_BK) {
+        gud_body_dense<1, 1>(xe, wb, s, zp, n, rows, cols, groups,
+                             routed, sg, sg_stride, sg_col, ye);
+    } else {
+        gud_body<1, 1>(xe, wb, s, zp, n, rows, cols, groups, 0, n, nullptr, nullptr,
+                       routed, sg, sg_stride, sg_col, ye, 0, cols, nullptr);
+    }
+}
+
 // ④ dense 单矩阵 **+ add_shared epilogue + A 现算 silu**（2026-12-15）：
 //    A 来自 shared gate_up 的**打包输出** [n, 2*cols]（gate 半区在前、up 半区在后），
 //    staging 里现算 `f16(silu(g)*u)` ⇒ 整条链少一发 `owl_silu_and_mul_merged_f16`

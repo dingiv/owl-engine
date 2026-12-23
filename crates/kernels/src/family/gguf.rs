@@ -459,6 +459,10 @@ pub const fn expert_mmq_m_pad(entries: usize, j: usize) -> usize {
 
 /// GEMM 入口(q8_0)
 pub const GEMM_Q8_0: &str = "owl_gguf_gemm_q8_0";
+/// Q8_0 MMVQ + scale_silu epilogue（HC down；逐位同 GEMM→scale_silu）
+pub const GEMM_Q8_0_SCALE_SILU: &str = "owl_gguf_gemm_q8_0_scale_silu";
+/// Q8_0 MMVQ + scale_silu **CTA 内双 K 半段**（HC down verify 专用；block 32×8）
+pub const GEMM_Q8_0_SCALE_SILU_KS2: &str = "owl_gguf_gemm_q8_0_scale_silu_ks2";
 /// GEMM 入口(Q4_K)
 pub const GEMM_Q4K: &str = "owl_gguf_gemm_q4k";
 /// GEMM 入口(Q5_K)
@@ -568,11 +572,17 @@ pub const QUANT_ACT_BF16_TILED: &str = "owl_gguf_quant_act_bf16_tiled";
 // `mma.sync.m16n8k16.s8`(sm80+ 的 int8 张量核)⇒ 同机实测 103 TFLOPS 等效
 // (llama.cpp 同形状),且**零权重搬运**(不吃 dequant→f16)。
 pub const MMQ2_SRC: &str = "cu/gguf/gguf_mmq2.cu";
+/// Strata-style Q8_0 PAIR MMVQ 原型的 CUDA 源（bench-first，未接生产）
+pub const MMVQ_PAIR_SRC: &str = "cu/gguf/gguf_mmvq_pair.cu";
 
 /// 激活量化 f16 → `block_q8_1_mmq`(DS4 布局:Q4_K/Q5_K —— 要 sum 抵 min)
 pub const MMQ2_QUANT_DS4: &str = "owl_mmq2_quant_q8_1_ds4";
 /// 同上(D4 布局:Q8_0/Q6_K)
 pub const MMQ2_QUANT_D4: &str = "owl_mmq2_quant_q8_1_d4";
+/// 同上(D4 + 内维 32 元素块表 gather 折叠)
+pub const MMQ2_QUANT_D4_TILED: &str = "owl_mmq2_quant_q8_1_d4_tiled";
+/// **silu(gate)⊙up + q8_1_mmq D4 单发**（shared MLP 去 silu_and_mul + quant）
+pub const MMQ2_SILU_MUL_QUANT_D4: &str = "owl_gguf_silu_mul_quant_mmq2_d4";
 
 /// `owl_mmq2_q8_0_j64`(J = 每 CTA 的 token 窗)
 pub const MMQ2_Q8_0_J64: &str = "owl_mmq2_q8_0_j64";
@@ -782,7 +792,9 @@ pub const fn mmq2_quant_entry_for_act(ty: GgmlTy, bf16: bool) -> Option<&'static
 ///
 /// ⇒ 交叉点在 m≈4(2 时 MMVQ 仍略胜),verify(depth+1 ∈ [2,8])与小块 prefill 的
 /// 最优臂都是 **MMQ2**。m = 1(decode)不变:仍是 MMVQ(读一遍权重即地板)。
-pub const MMQ2_SMALL_M: usize = 4;
+/// 2026-12-22：depth=2 的 verify 是 **m=3**；门槛 4 会把全部稠密投影踢回 MMVQ
+/// （`grid.y=m` 重读权重 → verify 9.7→11.0ms）。放到 3，m=3 走 MMQ2。
+pub const MMQ2_SMALL_M: usize = 3;
 
 /// **小 m 档的 token 分块**(J=16;判据见 [`mmq2_j`])
 pub const MMQ2_SMALL_J: usize = 16;
@@ -812,6 +824,40 @@ pub const fn mmq2_ok(ty: GgmlTy, m: usize, n: usize, k: usize) -> bool {
 /// ⇒ 只在"权重够大（≥ 64 M 元素）且 grid 够宽"时才放 m=2 进 mmq2。
 pub const fn mmq2_ok_any_m(ty: GgmlTy, m: usize, n: usize, k: usize) -> bool {
     mmq2_entry_for(ty, m).is_some() && n.is_multiple_of(mmq2_i(m)) && k.is_multiple_of(MMQ2_QK)
+}
+
+/// **Q8_0 J=8 双组 split-K 准入**（台子实测：n≤4096 赚，n=8192 慢 7.5%）。
+///
+/// * 型必须是 Q8_0、`m ∈ 1..=8`（J=8 行窗）；
+/// * `n % 32 == 0`（I=32 tile）、`k ≥ 512 && k % 512 == 0`（两段各 8 个 q8 块的整数倍，
+///   否则 `kb_half` 非 ITER_K 倍数会越界读 xq）；
+/// * `n ≤ 4096`：64~128 个 32 行 tile 才让 CTA 数 / SM 覆盖赢过 4-warp I=64 基线；
+///   n=8192（256 CTA）实测反向 +7.5%（waves/occupancy 过头）。
+pub const fn mmq2_q8_0_dual_ok(ty: GgmlTy, m: usize, n: usize, k: usize) -> bool {
+    matches!(ty, GgmlTy::Q8_0)
+        && m >= 1
+        && m <= MMQ2_TINY_J
+        && n.is_multiple_of(32)
+        && n <= 4096
+        && k >= 512
+        && k.is_multiple_of(512)
+}
+
+/// **Q5_K J=8 双矩阵单发准入**：型 Q5_K、`m ∈ 1..=8`、`n1/n2 % 64 == 0`
+/// （I=64）、`k % 256 == 0`（Q5_K 块宽）。
+pub const fn mmq2_q5k_pair_ok(
+    ty: GgmlTy,
+    m: usize,
+    n1: usize,
+    n2: usize,
+    k: usize,
+) -> bool {
+    matches!(ty, GgmlTy::Q5K)
+        && m >= 1
+        && m <= MMQ2_TINY_J
+        && n1.is_multiple_of(64)
+        && n2.is_multiple_of(64)
+        && k.is_multiple_of(256)
 }
 
 /// **激活缓冲的补齐行数**(`m_pad = ceil(m/J)·J`;2026-10-21 修越界)。
@@ -892,6 +938,14 @@ pub const MMQ2_IQ2XS_J16: &str = "owl_mmq2_iq2xs_j16";
 // `l < J*MMQ_TILE_Y_K` 守卫）+ `m_pad` 已在，重新启用。配置表用
 // I=128 / 256 线程（J=16 才是 I=64 / 128 线程）。
 pub const MMQ2_Q8_0_J8: &str = "owl_mmq2_q8_0_j8";
+/// Q8_0 J=8 **CTA 内双组 split-K**（I=32 × 2 个 K 半段 × 2 warp/组 = 4 warp/CTA）
+pub const MMQ2_Q8_0_J8_DUAL: &str = "owl_mmq2_q8_0_j8_dual_k_f16";
+/// Q8_0 J=8 组2 + CTA 内双组 split-K（同激活，arena 输出）
+pub const MMQ2_GRP2_Q8_0_J8_DUAL: &str = "owl_mmq2_grp2_q8_0_j8_dual_k_f16";
+/// Q5_K J=8 **双矩阵单发（同激活，打包行输出）**
+pub const MMQ2_Q5K_J8_PAIR_LD: &str = "owl_mmq2_q5k_pair_ld_f16";
+/// **HC up(Q6_K) + mix + inject + q8_1 侧输出 单核**（2026-12-23）
+pub const HC_UP_MIX_Q6K_F16: &str = "owl_gguf_hc_up_mix_q6k_f16";
 pub const MMQ2_Q4K_J8: &str = "owl_mmq2_q4k_j8";
 pub const MMQ2_Q5K_J8: &str = "owl_mmq2_q5k_j8";
 pub const MMQ2_Q6K_J8: &str = "owl_mmq2_q6k_j8";
@@ -962,6 +1016,8 @@ pub const fn mmq2_mm_entry_for(ty: GgmlTy) -> Option<&'static str> {
 // 同发不可能的边界就在这里）；组内必须 `n ≡ 0 (mod I)`、`k ≡ 0 (mod 128)`。
 /// 组批入口（N=2 / N=4 × Q8_0/Q5K/Q6K，J=8）
 pub const MMQ2_GRP2_Q8_0_J8: &str = "owl_mmq2_grp2_q8_0_j8";
+/// Strata PAIR MMVQ 照抄版（Q8_0 N=2 / m=4 / 输出 F16 arena；m=4 固定）
+pub const MMQ2_GRP2_Q8_0_J8_MMVQ: &str = "owl_gguf_q8_0_pair_m4_f16";
 pub const MMQ2_GRP2_Q5K_J8: &str = "owl_mmq2_grp2_q5k_j8";
 pub const MMQ2_GRP2_Q6K_J8: &str = "owl_mmq2_grp2_q6k_j8";
 pub const MMQ2_GRP4_Q8_0_J8: &str = "owl_mmq2_grp4_q8_0_j8";
@@ -985,6 +1041,18 @@ pub fn mmq2_grp_geom(n: usize, m: usize, n_mats: usize) -> ((u32, u32, u32), (u3
 /// ② `m ∈ 1..=J`（`grid.y = 1` ⇒ `jt = 0`，超过 J 会漏算）；
 /// ③ `n ≡ 0 (mod I)`、`k ≡ 0 (mod 128)`（`fallback=false` 与 q8_1_mmq 布局的前提）；
 /// ④ `n_mats ∈ 2..=4`（N=2/4 已实例化，其余 `None` = 响亮拒）。
+/// **PAIR MMVQ 准入**（Strata `native_mmvq_pair` exact layout 移植版）。
+/// Q8_0、N=2、m=4（NCOLS=4 固定）、`k >= 1024 && k % 32 == 0`（BPI=32 块/迭代且行内
+/// 至少 1 轮）、`n > 0`。布局用 MMVQ q8_1（36B/32 值，按 token 行），不是 mmq2 布局。
+pub const fn mmq2_grp2_pair_ok(ty: GgmlTy, m: usize, n: usize, k: usize, n_mats: usize) -> bool {
+    matches!(ty, GgmlTy::Q8_0)
+        && m == 4
+        && n_mats == 2
+        && n > 0
+        && k >= 1024
+        && k.is_multiple_of(32)
+}
+
 pub const fn mmq2_grp_ok(ty: GgmlTy, m: usize, n: usize, k: usize, n_mats: usize) -> bool {
     mmq2_grp_entry_for(ty, n_mats).is_some()
         && m >= 1
@@ -1106,7 +1174,8 @@ pub const fn mmq2_sram_stride_for(ty: GgmlTy) -> usize {
 
 /// smem 字节(**按型**取 X 面 stride;其余项与 [`mmq2_smem`] 同式)。
 pub const fn mmq2_smem_for(ty: GgmlTy, j: usize) -> usize {
-    let i = if j == MMQ2_SMALL_J {
+    // J ≤ 16（含 J=8）都走 SMALL_I=64 / nthreads=128（config 表与 mmq2_i 同源）。
+    let i = if j <= MMQ2_SMALL_J {
         MMQ2_SMALL_I
     } else {
         MMQ2_I
@@ -1927,6 +1996,23 @@ mod tests {
         assert!(!mmq2_grp_ok(GgmlTy::Q4K, 4, 512, 2048, 2));
         assert_eq!(mmq2_grp_rows(4, 2), 8);
         assert_eq!(mmq2_grp_rows(4, 4), 16);
+    }
+
+    /// Q8_0 J=8 双组 split-K 准入门（n≤4096 才赚；k 必须 512 倍数；m≤8）。
+    #[test]
+    fn mmq2_q8_0_dual_gate() {
+        assert!(mmq2_q8_0_dual_ok(GgmlTy::Q8_0, 4, 2048, 4096));
+        assert!(mmq2_q8_0_dual_ok(GgmlTy::Q8_0, 4, 2048, 512));
+        assert!(mmq2_q8_0_dual_ok(GgmlTy::Q8_0, 4, 4096, 2048));
+        assert!(!mmq2_q8_0_dual_ok(GgmlTy::Q5K, 4, 2048, 4096));
+        assert!(!mmq2_q8_0_dual_ok(GgmlTy::Q8_0, 9, 2048, 4096));
+        assert!(!mmq2_q8_0_dual_ok(GgmlTy::Q8_0, 4, 8192, 2048));
+        assert!(!mmq2_q8_0_dual_ok(GgmlTy::Q8_0, 4, 2048, 768));
+        assert!(mmq2_q5k_pair_ok(GgmlTy::Q5K, 4, 8192, 4096, 2048));
+        assert!(!mmq2_q5k_pair_ok(GgmlTy::Q5K, 9, 8192, 4096, 2048));
+        assert!(!mmq2_q5k_pair_ok(GgmlTy::Q8_0, 4, 8192, 4096, 2048));
+        assert!(!mmq2_q5k_pair_ok(GgmlTy::Q5K, 4, 8192, 4100, 2048));
+        assert!(!mmq2_q5k_pair_ok(GgmlTy::Q5K, 4, 8192, 4096, 300));
     }
 
     /// J=8 小 m 档（2026-11-30 复位）：J/I/线程/入口/几何必须同源。

@@ -366,8 +366,12 @@ const N: usize = T * K;
 const LAYERS: usize = 8; // 图内每层一块不同权重（防 L2 偏置）
 
 // 生产 grid/block（逐项照 driver.rs）
-const SG_GRID: (u32, u32) = (E.div_ceil(8) as u32 + 1, T as u32); // (33, 3) = ceil((E+1)/8)
-const SG_BLOCK: u32 = 256;
+// 2026-12-23: 生产 `owl_moe_router_sg_f16` 改一 CTA 一列、block=m*32（token warp 同 CTA 共享 L1）。
+const SG_GRID: (u32, u32) = ((E + 1) as u32, 1); // (257, 1)
+const SG_BLOCK: u32 = (T * 32) as u32; // 96
+// 候选 tm 仍是旧几何（一 CTA 8 列、token 进内层）
+const SG_TM_GRID: (u32, u32) = (E.div_ceil(8) as u32 + 1, 1);
+const SG_TM_BLOCK: u32 = 256;
 const TK_GRID: u32 = T as u32;
 const TK_BLOCK: u32 = 256;
 const OF_BLOCK: u32 = 1024; // ← driver: moe_offsets_f32 block = 1024（旧台子写 256，口径偏了）
@@ -396,6 +400,7 @@ struct Bufs {
     tk2: CudaSlice<f32>,
     rp_w: CudaSlice<f32>,
     rp_i: CudaSlice<f32>,
+    route: CudaSlice<f32>,
     off: CudaSlice<f32>,
     disp: CudaSlice<f32>,
     inv: CudaSlice<u32>,
@@ -452,7 +457,7 @@ impl Env {
                 .arg(&(T as i32))
                 .arg(&(HID as i32))
                 .arg(&(E as i32))
-                .launch(cfg((SG_GRID.0, 1, 1), SG_BLOCK))
+                .launch(cfg((SG_TM_GRID.0, 1, 1), SG_TM_BLOCK))
                 .unwrap();
         }
     }
@@ -475,6 +480,24 @@ impl Env {
                 .unwrap();
         }
     }
+    fn tk_nooff(&self, b: &mut Bufs, logits: usize) {
+        let lg = if logits == 0 { &b.logits } else { &b.logits2 };
+        unsafe {
+            self.st
+                .launch_builder(&self.f_tk)
+                .arg(lg)
+                .arg(&mut b.scratch)
+                .arg(&mut b.tk)
+                .arg(&(T as i32))
+                .arg(&(E as i32))
+                .arg(&((E + 1) as i32))
+                .arg(&(K as i32))
+                .arg(&1i32)
+                .arg(&2i32)
+                .launch(cfg((TK_GRID, 1, 1), TK_BLOCK))
+                .unwrap();
+        }
+    }
 
     fn tk_2l(&self, b: &mut Bufs, _l: usize) {
         unsafe {
@@ -492,27 +515,10 @@ impl Env {
         }
     }
 
-    /// router+sg 的**几何扫描**：warps/块 决定 grid.x = ceil((E+1)/warps)。
-    /// 每列仍是一个 warp 的私有归约 ⇒ 与 8 warp 版**逐位一致**（只换并行度）。
-    fn sgw(&self, b: &mut Bufs, l: usize, warps: u32) {
-        let (a0, a1) = (l * E * HID, (l + 1) * E * HID);
-        let (s0, s1) = (l * HID, (l + 1) * HID);
-        unsafe {
-            self.st
-                .launch_builder(&self.f_sg)
-                .arg(&b.x16)
-                .arg(&b.wr.slice(a0..a1))
-                .arg(&b.wsg.slice(s0..s1))
-                .arg(&mut b.logits)
-                .arg(&(T as i32))
-                .arg(&(HID as i32))
-                .arg(&(E as i32))
-                .launch(cfg(
-                    (((E as u32 + 1).div_ceil(warps)), SG_GRID.1, 1),
-                    warps * 32,
-                ))
-                .unwrap();
-        }
+    /// 2026-12-23: 生产核几何固定为（一列一 CTA、block=m*32），旧 warps/块扫描失效，
+    /// 这里直接跑生产几何（保留调用点/汇总格式）。
+    fn sgw(&self, b: &mut Bufs, l: usize, _warps: u32) {
+        self.sg(b, l);
     }
 
     fn of(&self, b: &mut Bufs, _l: usize) {
@@ -559,6 +565,7 @@ impl Env {
                 .arg(&w)
                 .arg(&mut b.disp)
                 .arg(&mut b.inv)
+                .arg(&mut b.route)
                 .arg(&mut b.off)
                 .arg(&(N as i32))
                 .arg(&(E as i32))
@@ -718,6 +725,7 @@ fn main_test() {
         tk2: st.alloc_zeros::<f32>(2 * N).unwrap(),
         rp_w: st.alloc_zeros::<f32>(N).unwrap(),
         rp_i: st.alloc_zeros::<f32>(N).unwrap(),
+        route: st.alloc_zeros::<f32>(N).unwrap(),
         off: st.alloc_zeros::<f32>(E + 1).unwrap(),
         disp: st.alloc_zeros::<f32>(3 * N).unwrap(),
         inv: st.alloc_zeros::<u32>(N).unwrap(),
@@ -795,6 +803,8 @@ fn main_test() {
         bench("router_sg_f16 (33×3)", &mut f);
         let mut f = || env.tk(&mut b, 0);
         bench("router_f32 (3×1)", &mut f);
+        let mut f = || env.tk_nooff(&mut b, 0);
+        bench("router_f32 nooff (3×1)", &mut f);
         let mut f = || env.of(&mut b, 0);
         bench("offsets_f32 (1×1024)", &mut f);
         let mut f = || env.dp(&mut b, 0);
@@ -871,6 +881,14 @@ fn main_test() {
         &mut bench,
         "graph: router_f32 ×8",
         |e, b, _l| e.tk(b, 0),
+    );
+    let tk_nooff_us = graph_layer(
+        &env,
+        &ctx,
+        &mut b,
+        &mut bench,
+        "graph: router_f32 nooff ×8",
+        |e, b, _l| e.tk_nooff(b, 0),
     );
     let of_us = graph_layer(
         &env,
@@ -1011,6 +1029,7 @@ fn main_test() {
     };
     row("router_sg_f16", sg_us);
     row("router_f32(topk)", tk_us);
+    row("router_f32 nooff", tk_nooff_us);
     row("offsets_f32", of_us);
     row("dispatch_f32", dp_us);
     row("rank_plan_f32", rk_us);

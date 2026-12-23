@@ -73,6 +73,114 @@ __device__ __forceinline__ void owl_gguf_mmvq_body(
         blockIdx.x * blockDim.y + threadIdx.y, blockIdx.y);
 }
 
+// **HC down 专用 Q8_0 MMVQ + scale·silu epilogue**（与 GEMM→f16→scale_silu 逐位同）
+//
+// 旧链 = `owl_gguf_gemm_q8_0` 落 f16 → `owl_scale_silu_f16` 读 f16、乘 scale、
+// 落 f16、再 silu 落 f16（scale_silu.cu 注释的三处舍入）。这里在写回前按同一
+// 顺序复现，省掉每层 1 发 + 1 次写回/重读。
+template <int qk, int qi, typename block_q_t, int vdr, vec_dot_q_cuda_t vec_dot_q_cuda>
+__device__ __forceinline__ void owl_gguf_mmvq_ss_rows_body(
+    const void * __restrict__ weights, const void * __restrict__ xq,
+    __half * __restrict__ out, int m, int n, int k, int k_padded, int out_off,
+    int out_ld, float scale, int row, int m_idx) {
+    const int lane = threadIdx.x;
+    if (row >= n || m_idx >= m) {
+        return;
+    }
+    const int weight_blocks_per_row = k / qk;
+    const int input_blocks_per_row = k_padded / QK8_1;
+    const block_q_t * __restrict__ weight_row =
+        reinterpret_cast<const block_q_t *>(weights) + (size_t) row * weight_blocks_per_row;
+    const block_q8_1 * __restrict__ input_row =
+        reinterpret_cast<const block_q8_1 *>(xq) + (size_t) m_idx * input_blocks_per_row;
+    float acc = 0.0f;
+    const int blocks_per_iter = vdr * WARP_SIZE / qi;
+    for (int k_block = lane / (qi / vdr); k_block < weight_blocks_per_row;
+         k_block += blocks_per_iter) {
+        const int input_block = k_block * (qk / QK8_1);
+        const int quant_index = vdr * (lane % (qi / vdr));
+        acc += vec_dot_q_cuda(&weight_row[k_block], &input_row[input_block], quant_index);
+    }
+    const float value = warp_reduce_sum(acc);
+    if (lane == 0) {
+        const __half h = __float2half(value);
+        const float t = __half2float(__float2half(__half2float(h) * scale));
+        out[(size_t) m_idx * out_ld + out_off + row] =
+            __float2half(t / (1.0f + expf(-t)));
+    }
+}
+
+extern "C" __global__ void owl_gguf_gemm_q8_0_scale_silu(
+    const void * __restrict__ weights, const void * __restrict__ xq,
+    __half * __restrict__ out, int m, int n, int k, int k_padded, int out_off,
+    int out_ld, float scale) {
+    owl_gguf_mmvq_ss_rows_body<QK8_0, QI8_0, block_q8_0, VDR_Q8_0_Q8_1_MMVQ,
+                               vec_dot_q8_0_q8_1>(
+        weights, xq, out, m, n, k, k_padded, out_off, out_ld, scale,
+        blockIdx.x * blockDim.y + threadIdx.y, blockIdx.y);
+}
+
+// **HC down Q8_0 MMVQ + scale·silu：CTA 内双 K 半段（8 warp / 4 行×2 半段）**
+// 旧核每 (row, token) 一个 warp（block=(32,4)、grid=(n/4,m)）；生产 256×8192×m3
+// 只有 64×3 个 block、每行 1 warp 串行 256 个块（16 iter/lane），延迟/占用不足。
+// 本核保持 grid 不变，block 变 (32,8)：4 行 × 2 个 K 半段 warp；每 warp 只跑一半
+// 块，lane0 把部分和写 shared，再由 half0 lane0 按「前半+后半」相加后做与旧核
+// **逐式相同**的 f16 舍入/scale/silu。前提：k % qk == 0、k_padded 同源。
+template <int qk, int qi, typename block_q_t, int vdr, vec_dot_q_cuda_t vec_dot_q_cuda>
+__device__ __forceinline__ void owl_gguf_mmvq_ss_rows_body_ks2(
+    const void * __restrict__ weights, const void * __restrict__ xq,
+    __half * __restrict__ out, int m, int n, int k, int k_padded, int out_off,
+    int out_ld, float scale, int row, int m_idx, int half, float * __restrict__ red) {
+    const int lane = threadIdx.x;
+    const bool valid = row < n && m_idx < m;
+    const int total_blocks = k / qk;
+    const int mid = total_blocks / 2;
+    const int kb_start = half ? mid : 0;
+    const int kb_end = half ? total_blocks : mid;
+    float acc = 0.0f;
+    if (valid && kb_start < kb_end) {
+        const int weight_blocks_per_row = total_blocks;
+        const int input_blocks_per_row = k_padded / QK8_1;
+        const block_q_t * __restrict__ weight_row =
+            reinterpret_cast<const block_q_t *>(weights) + (size_t) row * weight_blocks_per_row;
+        const block_q8_1 * __restrict__ input_row =
+            reinterpret_cast<const block_q8_1 *>(xq) + (size_t) m_idx * input_blocks_per_row;
+        const int blocks_per_iter = vdr * WARP_SIZE / qi;
+        const int lane_start = lane / (qi / vdr);
+        const int quant_index = vdr * (lane % (qi / vdr));
+        for (int k_block = kb_start + lane_start; k_block < kb_end;
+             k_block += blocks_per_iter) {
+            const int input_block = k_block * (qk / QK8_1);
+            acc += vec_dot_q_cuda(&weight_row[k_block], &input_row[input_block], quant_index);
+        }
+    }
+    const float value = warp_reduce_sum(acc);
+    if (lane == 0) red[half] = value;
+    __syncthreads();
+    if (half == 0 && lane == 0 && valid) {
+        const float total = red[0] + red[1];
+        const __half h = __float2half(total);
+        const float t = __half2float(__float2half(__half2float(h) * scale));
+        out[(size_t) m_idx * out_ld + out_off + row] =
+            __float2half(t / (1.0f + expf(-t)));
+    }
+}
+
+extern "C" __global__ void owl_gguf_gemm_q8_0_scale_silu_ks2(
+    const void * __restrict__ weights, const void * __restrict__ xq,
+    __half * __restrict__ out, int m, int n, int k, int k_padded, int out_off,
+    int out_ld, float scale) {
+    __shared__ float red[4][2];
+    const int ty = (int) threadIdx.y; // 0..7
+    const int row = (int) blockIdx.x * 4 + (ty & 3);
+    const int half = ty >> 2;
+    const int m_idx = (int) blockIdx.y;
+    owl_gguf_mmvq_ss_rows_body_ks2<QK8_0, QI8_0, block_q8_0, VDR_Q8_0_Q8_1_MMVQ,
+                                   vec_dot_q8_0_q8_1>(
+        weights, xq, out, m, n, k, k_padded, out_off, out_ld, scale, row, m_idx, half,
+        red[ty & 3]);
+}
+
 // ---- M1 实例集(四型;设计 REQ-GGUF-04);加型 = 加一个 wrapper + 加一条声明 ----
 
 extern "C" __global__ void owl_gguf_gemm_q8_0(

@@ -92,6 +92,7 @@ fn router_rank_matches_two_launches() {
         let dout_a = unsafe { stream.alloc::<f32>(2 * slots + E + 1) }.unwrap();
         let ddisp_a = unsafe { stream.alloc::<f32>(3 * slots) }.unwrap();
         let dinv_a = unsafe { stream.alloc::<u32>(slots) }.unwrap();
+        let droute_a = unsafe { stream.alloc::<f32>(slots) }.unwrap();
         let doff_a = unsafe { stream.alloc::<f32>(E + 1) }.unwrap();
 
         // ---- 被测：单发 ----
@@ -101,6 +102,7 @@ fn router_rank_matches_two_launches() {
         let di_b = unsafe { stream.alloc::<f32>(slots) }.unwrap();
         let ddisp_b = unsafe { stream.alloc::<f32>(3 * slots) }.unwrap();
         let dinv_b = unsafe { stream.alloc::<u32>(slots) }.unwrap();
+        let droute_b = unsafe { stream.alloc::<f32>(slots) }.unwrap();
         let doff_b = unsafe { stream.alloc::<f32>(E + 1) }.unwrap();
 
         let (lp, _) = dlogits.device_ptr(&stream);
@@ -108,12 +110,14 @@ fn router_rank_matches_two_launches() {
         let (oa, _) = dout_a.device_ptr(&stream);
         let (da, _) = ddisp_a.device_ptr(&stream);
         let (ia, _) = dinv_a.device_ptr(&stream);
+        let (ra, _) = droute_a.device_ptr(&stream);
         let (fa, _) = doff_a.device_ptr(&stream);
         let (sb, _) = dscratch_b.device_ptr(&stream);
         let (wb, _) = dw_b.device_ptr(&stream);
         let (ib, _) = di_b.device_ptr(&stream);
         let (db, _) = ddisp_b.device_ptr(&stream);
         let (ivb, _) = dinv_b.device_ptr(&stream);
+        let (rtb, _) = droute_b.device_ptr(&stream);
         let (fb, _) = doff_b.device_ptr(&stream);
 
         let (ti, ei, ki) = (t as i32, E as i32, K as i32);
@@ -140,6 +144,7 @@ fn router_rank_matches_two_launches() {
                 .arg(&oa)
                 .arg(&da)
                 .arg(&ia)
+                .arg(&ra)
                 .arg(&fa)
                 .arg(&(slots as i32))
                 .arg(&ei)
@@ -154,6 +159,7 @@ fn router_rank_matches_two_launches() {
                 .arg(&ib)
                 .arg(&db)
                 .arg(&ivb)
+                .arg(&rtb)
                 .arg(&fb)
                 .arg(&ti)
                 .arg(&ei)
@@ -174,6 +180,8 @@ fn router_rank_matches_two_launches() {
         let mut inv_b = vec![0u32; slots];
         let mut off_a = vec![0f32; E + 1];
         let mut off_b = vec![0f32; E + 1];
+        let mut route_a = vec![0f32; slots];
+        let mut route_b = vec![0f32; slots];
         stream.memcpy_dtoh(&dout_a, &mut out_a).unwrap();
         stream.memcpy_dtoh(&dw_b, &mut w_b).unwrap();
         stream.memcpy_dtoh(&di_b, &mut i_b).unwrap();
@@ -183,6 +191,8 @@ fn router_rank_matches_two_launches() {
         stream.memcpy_dtoh(&dinv_b, &mut inv_b).unwrap();
         stream.memcpy_dtoh(&doff_a, &mut off_a).unwrap();
         stream.memcpy_dtoh(&doff_b, &mut off_b).unwrap();
+        stream.memcpy_dtoh(&droute_a, &mut route_a).unwrap();
+        stream.memcpy_dtoh(&droute_b, &mut route_b).unwrap();
 
         let bits = |x: f32| x.to_bits();
         let n_w = out_a[..slots]
@@ -206,13 +216,18 @@ fn router_rank_matches_two_launches() {
             .zip(&off_b)
             .filter(|(a, b)| bits(**a) != bits(**b))
             .count();
+        let n_r = route_a
+            .iter()
+            .zip(&route_b)
+            .filter(|(a, b)| bits(**a) != bits(**b))
+            .count();
         eprintln!(
-            "[moe-router-rank] T={t} slots={slots} → 差异 w={n_w} ids={n_i} disp={n_d} inv={n_v} off={n_o}（off[E]={}/{}）",
+            "[moe-router-rank] T={t} slots={slots} → 差异 w={n_w} ids={n_i} disp={n_d} inv={n_v} route={n_r} off={n_o}（off[E]={}/{}）",
             off_a[E], off_b[E]
         );
         assert_eq!(off_a[E] as usize, slots, "参照 off[E] 应为 slots");
         assert_eq!(
-            n_w + n_i + n_d + n_v + n_o,
+            n_w + n_i + n_d + n_v + n_r + n_o,
             0,
             "T={t}: 单发与两发不是逐 bit 相同"
         );

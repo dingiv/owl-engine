@@ -1645,6 +1645,16 @@ __device__ __forceinline__ void qsa_attn_chunk_body(
     const int c0 = chunk * QSA_CELL_CHUNK;
     const int req = token_to_req[t];
     const int nv = min(valid[t], W);
+    // 空 chunk 快退：merge 会按 m=-3e38 跳过它们。旧行为仍要搬 q、扫 64 个
+    // 无效 cell 并写满 G*(D+2) 的 part（短 ctx 时 ~3/4 的 chunk 是空的）。
+    if (c0 >= nv) {
+        const long long slot = (((long long)t * n_chunks + chunk) * Hkv + kvh);
+        for (int h = (int)threadIdx.x; h < G; h += (int)blockDim.x) {
+            part[(slot * G + h) * (D + 2) + D] = -3.0e38f;
+            part[(slot * G + h) * (D + 2) + D + 1] = 0.0f;
+        }
+        return;
+    }
 
     extern __shared__ float smem[];
     float* sq = smem;                          // [G][D] f32；score 后复用为 spt
@@ -1836,7 +1846,11 @@ extern "C" __global__ void owl_qsa_attn_merge_int8(
     for (int c = 0; c < n_chunks; ++c) {
         const long long slot = (((long long)t * n_chunks + c) * Hkv + kvh);
         const long long base = (slot * G + g) * (D + 2);
-        const float e = __expf(part[base + D] - mx);
+        const float mc = part[base + D];
+        // 空 chunk：m=-3e38/l=0。mx>-3e38 时 e 下溢为 0，贡献恒 0；全空时
+        // 输出恒 0。跳过可省掉空 chunk 的 D 维 part 读（不初始化 part[d]）。
+        if (mc <= -3.0e38f) continue;
+        const float e = __expf(mc - mx);
         l += part[base + D + 1] * e;
         a = fmaf(part[base + d], e, a);
     }

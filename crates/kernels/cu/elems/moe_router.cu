@@ -93,10 +93,7 @@ extern "C" __global__ void owl_moe_router_f32(
     const int t, const int e, const int lstride, const int k, const int norm_topk,
     const int use_scratch) {
     __shared__ float p[OWL_ROUTER_MAX_E];
-    __shared__ unsigned char chosen[OWL_ROUTER_MAX_E];
     __shared__ float red[OWL_ROUTER_BLOCK / 32];
-    __shared__ unsigned int lo[32];
-    __shared__ unsigned int hi[32];
     __shared__ float sel_val[OWL_ROUTER_MAX_K];
     __shared__ int sel_idx[OWL_ROUTER_MAX_K];
     __shared__ float sel_sum;
@@ -111,8 +108,6 @@ extern "C" __global__ void owl_moe_router_f32(
     // 平面布局：权重区 [T*K)、下标区 [T*K, 2T*K)
     float* ow = out + (size_t)row * k;
     float* oi = out + (size_t)t * k + (size_t)row * k;
-
-    for (int i = tid; i < e; i += (int)blockDim.x) chosen[i] = 0;
 
     // ① max(logits)（块归约，f32）
     float m = -INFINITY;
@@ -157,25 +152,35 @@ extern "C" __global__ void owl_moe_router_f32(
     __syncthreads();
     const float p_total = red[0];
 
-    // ③ 逐名次选 top-k（每轮块内取最大；选中槽用 chosen 掩码）
-    for (int j = 0; j < k; ++j) {
-        unsigned long long best = 0ull;
-        for (int i = tid; i < e; i += (int)blockDim.x) {
-            if (chosen[i]) continue;
-            const unsigned long long kk = owl_router_key(p[i], i);
-            if (kk > best) best = kk;
-        }
-        best = owl_router_block_max(best, tid, (int)blockDim.x, lo, hi);
-        float bv;
-        int bi;
-        owl_router_unkey(best, &bv, &bi);
-        if (tid == 0) {
-            if (bi < 0 || bi >= e) { bv = 0.0f; bi = 0; } else { chosen[bi] = 1; }
-            sel_val[j] = bv;
-            sel_idx[j] = bi;
-        }
-        __syncthreads();
+    // ③ 逐名次选 top-k（2026-12-21 投机 verify 优化）：旧版 K 轮块归约
+    //    每轮 3+ 个 __syncthreads；这里改一次并行 rank（键为 (p bits, ~idx)，
+    //    唯一全序）：rank = #{j: key[j] > key[i]}；rank<k 直接写 sel[rank]。
+    //    与旧选择/槽位序逐位相同（同键定义、同降序、同小索引优先）。
+    __shared__ unsigned long long skey[OWL_ROUTER_MAX_E];
+    for (int i = tid; i < e; i += (int)blockDim.x) {
+        skey[i] = owl_router_key(p[i], i);
     }
+    __syncthreads();
+    for (int i = tid; i < e; i += (int)blockDim.x) {
+        const unsigned long long my = skey[i];
+        int rank = 0;
+        // 2026-12-23：4 路展开（只改整数计数次序，rank 和逐位相同）；E=256 时
+        // 把 256 次循环压到 64 次，摊掉循环/分支开销并让 4 个 shared broadcast
+        // 同时飞。仍是同键全序 ⇒ 槽位/值与旧版逐位一致。
+        const int e4 = e & ~3;
+        for (int j = 0; j < e4; j += 4) {
+            rank += (skey[j] > my) ? 1 : 0;
+            rank += (skey[j + 1] > my) ? 1 : 0;
+            rank += (skey[j + 2] > my) ? 1 : 0;
+            rank += (skey[j + 3] > my) ? 1 : 0;
+        }
+        for (int j = e4; j < e; ++j) rank += (skey[j] > my) ? 1 : 0;
+        if (rank < k) {
+            sel_val[rank] = p[i];
+            sel_idx[rank] = i;
+        }
+    }
+    __syncthreads();
     if (tid == 0) {
         float s = 0.0f;
         if (norm_topk) {
@@ -193,6 +198,10 @@ extern "C" __global__ void owl_moe_router_f32(
         ow[j] = sel_val[j] / sel_sum;
         oi[j] = (float)sel_idx[j];
     }
+    // use_scratch=2：只产 weights/ids，跳过下面的 off 直方图/前缀。
+    // paged verify 的 off 另由 bridge_front 产出，route_strided 本就不消费
+    // 本核 off；`route_strided_off` 仍走 use_scratch=0 保留旧路。
+    if (use_scratch == 2) return;
 
     // ⑤ **offsets 折进本核**（2026-12-10）：ids 已在 shared，直方图 + 前缀和
     // 只会算出与 `owl_moe_offsets_f32` **逐位相同**的整数（计数 → 升序前缀和），
@@ -240,13 +249,41 @@ extern "C" __global__ void owl_moe_router_f32(
         p[i] = (float)cnt;   // 复用共享 p[]（概率已用完）
     }
     __syncthreads();
-    if (tid == 0) {
-        int acc = 0;
-        for (int i = 0; i < e; ++i) {
-            off[i] = (float)acc;
-            acc += (int)p[i];
+    // 并行 exclusive prefix（旧版 tid==0 串行写 256 个 global float）：
+    // 每 256 项一块做 warp+block scan；整数计数在 float 中精确 ⇒ 逐位同值。
+    {
+        const int nthr = (int)blockDim.x;
+        const int nwarp = nthr >> 5;
+        const int lane = tid & 31;
+        const int warp = tid >> 5;
+        float running = 0.0f;
+        for (int base = 0; base < e; base += nthr) {
+            const int idx = base + tid;
+            const float orig = (idx < e) ? p[idx] : 0.0f;
+            float v = orig;
+            #pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const float nv = __shfl_up_sync(0xffffffffu, v, o);
+                if (lane >= o) v += nv;
+            }
+            if (lane == 31) red[warp] = v;
+            __syncthreads();
+            if (warp == 0) {
+                float wv = (lane < nwarp) ? red[lane] : 0.0f;
+                #pragma unroll
+                for (int o = 1; o < 32; o <<= 1) {
+                    const float nv = __shfl_up_sync(0xffffffffu, wv, o);
+                    if (lane >= o) wv += nv;
+                }
+                if (lane < nwarp) red[lane] = wv;
+            }
+            __syncthreads();
+            const float prev_warps = (warp > 0) ? red[warp - 1] : 0.0f;
+            if (idx < e) off[idx] = running + prev_warps + (v - orig);
+            running += red[nwarp - 1];
+            __syncthreads();
         }
-        off[e] = (float)acc;
+        if (tid == 0) off[e] = running;
     }
 }
 
@@ -271,13 +308,12 @@ extern "C" __global__ void owl_moe_router_rank_f32(
     float* __restrict__ ids,            // [T*K]（整数 f32）
     float* __restrict__ disp,           // [3·T*K]：token / weight / pos
     unsigned* __restrict__ inv,         // [T*K]：pos → entry
+    float* __restrict__ route,          // [T*K]：pos → expert id
     float* __restrict__ off,            // [E+1]（O 槽）
     const int t, const int e, const int lstride, const int k, const int norm_topk) {
     __shared__ float p[OWL_ROUTER_MAX_E];
-    __shared__ unsigned char chosen[OWL_ROUTER_MAX_E];
     __shared__ float red[OWL_ROUTER_BLOCK / 32];
-    __shared__ unsigned int lo[32];
-    __shared__ unsigned int hi[32];
+    __shared__ unsigned long long skey[OWL_ROUTER_MAX_E];
     __shared__ float sel_val[OWL_ROUTER_MAX_K];
     __shared__ int sel_idx[OWL_ROUTER_MAX_K];
     __shared__ float sel_sum;
@@ -291,8 +327,6 @@ extern "C" __global__ void owl_moe_router_rank_f32(
     const int warp = tid >> 5;
     const int nwarp = (int)(blockDim.x >> 5);
     const float* lg = logits + (size_t)row * (size_t)lstride;
-
-    for (int i = tid; i < e; i += (int)blockDim.x) chosen[i] = 0;
 
     // ① max
     float m = -INFINITY;
@@ -330,25 +364,31 @@ extern "C" __global__ void owl_moe_router_rank_f32(
     __syncthreads();
     const float p_total = red[0];
 
-    // ③ 逐名次 top-k
-    for (int j = 0; j < k; ++j) {
-        unsigned long long best = 0ull;
-        for (int i = tid; i < e; i += (int)blockDim.x) {
-            if (chosen[i]) continue;
-            const unsigned long long kk = owl_router_key(p[i], i);
-            if (kk > best) best = kk;
-        }
-        best = owl_router_block_max(best, tid, (int)blockDim.x, lo, hi);
-        float bv;
-        int bi;
-        owl_router_unkey(best, &bv, &bi);
-        if (tid == 0) {
-            if (bi < 0 || bi >= e) { bv = 0.0f; bi = 0; } else { chosen[bi] = 1; }
-            sel_val[j] = bv;
-            sel_idx[j] = bi;
-        }
-        __syncthreads();
+    // ③ top-k（与 `owl_moe_router_f32` 同一份并行 rank 选择；逐位同）
+    for (int i = tid; i < e; i += (int)blockDim.x) {
+        skey[i] = owl_router_key(p[i], i);
     }
+    __syncthreads();
+    for (int i = tid; i < e; i += (int)blockDim.x) {
+        const unsigned long long my = skey[i];
+        int rank = 0;
+        // 2026-12-23：4 路展开（只改整数计数次序，rank 和逐位相同）；E=256 时
+        // 把 256 次循环压到 64 次，摊掉循环/分支开销并让 4 个 shared broadcast
+        // 同时飞。仍是同键全序 ⇒ 槽位/值与旧版逐位一致。
+        const int e4 = e & ~3;
+        for (int j = 0; j < e4; j += 4) {
+            rank += (skey[j] > my) ? 1 : 0;
+            rank += (skey[j + 1] > my) ? 1 : 0;
+            rank += (skey[j + 2] > my) ? 1 : 0;
+            rank += (skey[j + 3] > my) ? 1 : 0;
+        }
+        for (int j = e4; j < e; ++j) rank += (skey[j] > my) ? 1 : 0;
+        if (rank < k) {
+            sel_val[rank] = p[i];
+            sel_idx[rank] = i;
+        }
+    }
+    __syncthreads();
     if (tid == 0) {
         float s = 0.0f;
         if (norm_topk) {
@@ -389,22 +429,37 @@ extern "C" __global__ void owl_moe_router_rank_f32(
     __syncthreads();
     if (tid < n && tid < 64) {
         const float my = s_ids[tid];
-        int rank = 0;
-        for (int j = 0; j < n && j < 64; ++j) {
-            if (s_ids[j] < my || (s_ids[j] == my && j < tid)) ++rank;
+        const int ex = (int)my;
+        if (ex >= 0 && ex < e) {
+            int rank = 0;
+            for (int j = 0; j < n && j < 64; ++j) {
+                const float oj = s_ids[j];
+                if (oj >= 0.0f && (oj < my || (oj == my && j < tid))) ++rank;
+            }
+            const unsigned int pos = (unsigned int)rank;
+            disp[pos] = (float)(tid / k);
+            disp[n + pos] = s_w[tid];
+            disp[2 * n + tid] = (float)pos;
+            inv[pos] = (unsigned int)tid;
+            route[pos] = (float)ex;
         }
-        disp[rank] = (float)(tid / k);
-        disp[n + rank] = s_w[tid];
-        disp[2 * n + tid] = (float)rank;
-        inv[rank] = (unsigned int)tid;
+    }
+    if (tid < e) {
+        const float ee = (float)tid;
+        int c = 0;
+        for (int j = 0; j < n && j < 64; ++j) {
+            const float oj = s_ids[j];
+            if (oj >= 0.0f && oj < ee) ++c;
+        }
+        off[tid] = (float)c;
     }
     if (tid == 0) {
-        int acc = 0;
-        for (int i = 0; i < e; ++i) {
-            off[i] = (float)acc;
-            acc += (int)p[i];
+        int c = 0;
+        for (int j = 0; j < n && j < 64; ++j) {
+            if (s_ids[j] >= 0.0f) ++c;
         }
-        off[e] = (float)acc;
+        off[e] = (float)c;
+        for (int j = c; j < n && j < 64; ++j) route[j] = -1.0f;
     }
     for (int i = tid; i <= e; i += (int)blockDim.x) sc[i] = 0;  // 自清（并行）
 }

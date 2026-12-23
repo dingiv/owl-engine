@@ -143,7 +143,53 @@ __device__ __forceinline__ void quant_body(const void * __restrict__ vx, void * 
     }
 }
 
+// **内维列序折叠进 D4 量化**：先按 32 元素块表读 `vx[row][blk<<5 | i&31]`，
+// 其余量化式与 `quant_body<false,false>` 逐式相同（同 lane→元素映射、同 group_amax）。
+__device__ __forceinline__ void quant_body_d4_tiled(const void * __restrict__ vx,
+                                                    const unsigned int * __restrict__ tbl,
+                                                    void * __restrict__ vy, int n_tokens,
+                                                    int m_real, int ne0) {
+    const int64_t i0 = ((int64_t) blockDim.x * blockIdx.y + threadIdx.x) * 4;
+    if (i0 >= ne0) {
+        return;
+    }
+    const int64_t row = blockIdx.x;
+    const int64_t k_block = i0 / 128;
+    const int64_t iqs = i0 % 128;
+    block_q8_1_mmq * y = reinterpret_cast<block_q8_1_mmq *>(vy);
+    block_q8_1_mmq * yb = y + k_block * (int64_t) n_tokens + row;
+    if (row >= (int64_t) m_real) {
+        reinterpret_cast<char4 *>(yb->qs)[iqs / 4] = make_char4(0, 0, 0, 0);
+        if (iqs % 32 == 0) {
+            yb->d4[iqs / 32] = 0.0f;
+        }
+        return;
+    }
+    const unsigned int blk = tbl[i0 >> 5];
+    const int src = (int) (blk << 5) + (int) (i0 & 31);
+    const __half * x = reinterpret_cast<const __half *>(vx) + row * (int64_t) ne0 + src;
+    const float2 f0 = __half22float2(*reinterpret_cast<const __half2 *>(x + 0));
+    const float2 f1 = __half22float2(*reinterpret_cast<const __half2 *>(x + 2));
+    float amax = fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y)));
+    amax = group_amax(amax);
+    const float d_inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+    const float d = amax > 0.0f ? amax / 127.0f : 0.0f;
+    const char4 q = make_char4((signed char) roundf(f0.x * d_inv),
+                               (signed char) roundf(f0.y * d_inv),
+                               (signed char) roundf(f1.x * d_inv),
+                               (signed char) roundf(f1.y * d_inv));
+    reinterpret_cast<char4 *>(yb->qs)[iqs / 4] = q;
+    if (iqs % 32 == 0) {
+        yb->d4[iqs / 32] = d;
+    }
+}
 } // namespace owl_mmq2
+
+extern "C" __global__ void owl_mmq2_quant_q8_1_d4_tiled(
+    const void * __restrict__ vx, const unsigned int * __restrict__ tbl,
+    void * __restrict__ vy, int n_tokens, int m_real, int ne0) {
+    owl_mmq2::quant_body_d4_tiled(vx, tbl, vy, n_tokens, m_real, ne0);
+}
 
 extern "C" __global__ void owl_mmq2_quant_q8_1_ds4(const void * __restrict__ vx,
                                                     void * __restrict__ vy, int n_tokens,
@@ -173,7 +219,64 @@ extern "C" __global__ void owl_mmq2_quant_q8_1_d4_bf16(
 }
 
 // ============================================================================
-// ② 内核 wrapper:8 个(type × J)。`fallback=false` 恒(分派门: n % 128 == 0)
+// ② **silu(gate)⊙up + q8_1_mmq D4 单发**（shared MLP 去 silu_and_mul + quant）
+//
+// 输入 = 同输入组批（pair）产出的 gate/up 两个 F16 视图（同 [m, inter]），
+// 输出 = 与 `owl_mmq2_quant_q8_1_d4` 逐字节相同的 `block_q8_1_mmq` 缓冲：
+//   ① 先按 `owl_silu_and_mul_f16` 同式算 act（f32 中间 → f16 舍入）；
+//   ② 再按 `quant_body<false>` 同式（8-lane group amax、d=amax/127、
+//      roundf、d4[4]、8 个尾行写 0）。门 = 与两发链逐字节对拍。
+// ============================================================================
+extern "C" __global__ void owl_gguf_silu_mul_quant_mmq2_d4(
+    const void * __restrict__ vg, const void * __restrict__ vu,
+    void * __restrict__ vy, int n_tokens, int m_real, int ne0) {
+    const int64_t i0 = ((int64_t) blockDim.x * blockIdx.y + threadIdx.x) * 4;
+    if (i0 >= ne0) {
+        return;
+    }
+    const int64_t row = blockIdx.x;
+    const int64_t k_block = i0 / 128;
+    const int64_t iqs = i0 % 128;
+    block_q8_1_mmq * y = reinterpret_cast<block_q8_1_mmq *>(vy);
+    block_q8_1_mmq * yb = y + k_block * (int64_t) n_tokens + row;
+    if (row >= (int64_t) m_real) {
+        reinterpret_cast<char4 *>(yb->qs)[iqs / 4] = make_char4(0, 0, 0, 0);
+        if (iqs % 32 == 0) {
+            yb->d4[iqs / 32] = 0.0f;
+        }
+        return;
+    }
+    const __half * g = reinterpret_cast<const __half *>(vg) + row * (int64_t) ne0 + i0;
+    const __half * u = reinterpret_cast<const __half *>(vu) + row * (int64_t) ne0 + i0;
+    const float2 gf0 = __half22float2(*reinterpret_cast<const __half2 *>(g + 0));
+    const float2 gf1 = __half22float2(*reinterpret_cast<const __half2 *>(g + 2));
+    const float2 uf0 = __half22float2(*reinterpret_cast<const __half2 *>(u + 0));
+    const float2 uf1 = __half22float2(*reinterpret_cast<const __half2 *>(u + 2));
+    const float a0x = (gf0.x / (1.0f + expf(-gf0.x))) * uf0.x;
+    const float a0y = (gf0.y / (1.0f + expf(-gf0.y))) * uf0.y;
+    const float a1x = (gf1.x / (1.0f + expf(-gf1.x))) * uf1.x;
+    const float a1y = (gf1.y / (1.0f + expf(-gf1.y))) * uf1.y;
+    // SiluAndMul 的落点是 f16（half2）；量化核读回同一 f16 值。
+    const __half2 h0 = __floats2half2_rn(a0x, a0y);
+    const __half2 h1 = __floats2half2_rn(a1x, a1y);
+    const float2 f0 = __half22float2(h0);
+    const float2 f1 = __half22float2(h1);
+    float amax = fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y)));
+    amax = owl_mmq2::group_amax(amax);
+    const float d_inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+    const float d = amax > 0.0f ? amax / 127.0f : 0.0f;
+    const char4 q = make_char4((signed char) roundf(f0.x * d_inv),
+                               (signed char) roundf(f0.y * d_inv),
+                               (signed char) roundf(f1.x * d_inv),
+                               (signed char) roundf(f1.y * d_inv));
+    reinterpret_cast<char4 *>(yb->qs)[iqs / 4] = q;
+    if (iqs % 32 == 0) {
+        yb->d4[iqs / 32] = d;
+    }
+}
+
+// ============================================================================
+// ③ 内核 wrapper:8 个(type × J)。`fallback=false` 恒(分派门: n % 128 == 0)
 //
 // fastdiv 三元组:`vendor2/common.cuh::init_fastdiv_values` 是 **host-only**
 // (上游在 host 算好再传进核)⇒ 本适配层给一份**逐式同构的设备版**(mp/L/d 三件,
@@ -502,3 +605,629 @@ OWL_MMQ2_GRP4H_WRAP(owl_mmq2_grp4h_q6k_j8, GGML_TYPE_Q6_K, 8, 256, 1)
 // （AOT cubin / 槽序 / 指针表），不在 GEMM 体内；反之卡点在 GEMM 体。
 // 由台子 `gguf_mmq2_dense_bench::gguf_mmq2_plumbing_probe` 调用。
 // ============================================================================
+
+// ============================================================================
+// **Q8_0 J=8：CTA 内双组 split-K（I=32 / 2 warp 每组，4 warp/CTA）**
+//
+// 动机：I=64 单组时 n=2048 只给 32 CTA（84 SM 空闲 52 个）；I=32 单组给 64 CTA
+// 但每 CTA 只有 2 warp，单 SM 延迟藏不住（台子 352 GB/s 不再涨）。
+// 这里仍以 I=32 切 64 个 N tile，但每 CTA 用 4 warp 分两组各算 K 的一半（每组
+// 2 warp = 与 I=32/nthreads=64 同构），再在 CTA 内 smem 里归约后写 f16。
+// 无全局 scratch、无第二发；f32 分段求和（加法序变，门用 CPU 参考 ≤2e-2）。
+// ============================================================================
+__device__ __forceinline__ void owl_q8_load_tiles_i32(
+    const char * __restrict__ x, int * __restrict__ x_tile, const int kbx0, const int i_max,
+    const int stride, const int lw) {
+    constexpr ggml_type ty = GGML_TYPE_Q8_0;
+    constexpr int I = 32;
+    constexpr int nwarps = 2;
+    constexpr int warp_size = 32;
+    constexpr int sram_stride = 76;
+    int * x_qs = (int *) x_tile;
+    float * x_df = (float *) (x_tile + 2 * MMQ_TILE_NE_K);
+    constexpr int threads_per_row = 32;
+    constexpr int nrows = warp_size / threads_per_row;
+    const int txi = threadIdx.x % threads_per_row;
+    const int kbx = txi / QI8_0;
+    const int kqsx = txi % QI8_0;
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nrows * nwarps) {
+        int i = i0 + (nrows == 1 ? lw : lw * nrows + threadIdx.x / threads_per_row);
+        i = min(i, i_max);
+        const block_q8_0 * bxi = (const block_q8_0 *) x + kbx0 + i * stride + kbx;
+        x_qs[i * sram_stride + 0 + txi] = get_int_b2(bxi[0].qs, kqsx);
+        x_qs[i * sram_stride + MMQ_TILE_NE_K + txi] =
+            get_int_b2(bxi[MMQ_TILE_NE_K / QI8_0].qs, kqsx);
+    }
+    constexpr int blocks_per_tile_x_row = 2 * MMQ_TILE_NE_K / QI8_0;
+    constexpr int rows_per_warp = warp_size / blocks_per_tile_x_row;
+    const int kbxd = threadIdx.x % blocks_per_tile_x_row;
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nwarps * rows_per_warp) {
+        int i = i0 + lw * rows_per_warp + threadIdx.x / blocks_per_tile_x_row;
+        i = min(i, i_max);
+        const block_q8_0 * bxi = (const block_q8_0 *) x + kbx0 + i * stride + kbxd;
+        x_df[i * sram_stride + kbxd] = bxi->d;
+    }
+    (void) ty;
+}
+
+__device__ __forceinline__ void owl_q8_vec_dot_i32(const int * __restrict__ x,
+                                                   const int * __restrict__ y,
+                                                   float * __restrict__ sum, const int k00,
+                                                   const int lw) {
+    typedef tile<16, 8, int> tile_A;
+    typedef tile<8, 8, int> tile_B;
+    typedef tile<16, 8, int> tile_C;
+    constexpr int sram_stride = 76;
+    constexpr int rows_per_warp = 16;
+    constexpr int ntx = 1;
+    const int * x_qs = (const int *) x;
+    const float * x_df = (const float *) x_qs + 2 * MMQ_TILE_NE_K;
+    const int * y_qs = (const int *) y + 4;
+    const float * y_df = (const float *) y;
+
+    tile_A A[ntx][MMQ_TILE_NE_K / QI8_0];
+    float dA[ntx][tile_C::ne / 2][MMQ_TILE_NE_K / QI8_0];
+    const int i0 = lw * rows_per_warp;
+
+#pragma unroll
+    for (int n = 0; n < ntx; ++n) {
+#pragma unroll
+        for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_0) {
+            const int k0 = k00 + k01;
+            load_ldmatrix(A[n][k01 / QI8_0], x_qs + (i0 + n * tile_A::I) * sram_stride + k0,
+                          sram_stride);
+        }
+#pragma unroll
+        for (int l = 0; l < tile_C::ne / 2; ++l) {
+            const int i = i0 + n * tile_A::I + tile_C::get_i(2 * l);
+#pragma unroll
+            for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_0) {
+                const int k0 = k00 + k01;
+                dA[n][l][k01 / QI8_0] = x_df[i * sram_stride + k0 / QI8_0];
+            }
+        }
+    }
+
+#pragma unroll
+    for (int j0 = 0; j0 < 8; j0 += ntx * tile_C::J) {
+#pragma unroll
+        for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_0) {
+            tile_B B;
+            float dB[tile_C::ne / 2];
+            load_generic(B, y_qs + j0 * MMQ_TILE_Y_K + k01, MMQ_TILE_Y_K);
+#pragma unroll
+            for (int l = 0; l < tile_C::ne / 2; ++l) {
+                const int j = j0 + tile_C::get_j(l);
+                dB[l] = y_df[j * MMQ_TILE_Y_K + k01 / QI8_1];
+            }
+#pragma unroll
+            for (int n = 0; n < ntx; ++n) {
+                tile_C C;
+                mma(C, A[n][k01 / QI8_0], B);
+#pragma unroll
+                for (int l = 0; l < tile_C::ne; ++l) {
+                    sum[(j0 / tile_C::J + n) * tile_C::ne + l] +=
+                        C.x[l] * dA[n][l / 2][k01 / QI8_0] * dB[l % 2];
+                }
+            }
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128, 4) void owl_mmq2_q8_0_j8_dual_k_f16(
+    const void * __restrict__ vx, const void * __restrict__ vy, __half * __restrict__ out, int n,
+    int m, int k) {
+    constexpr int I = 32;
+    constexpr int J = 8;
+    constexpr int qk = 32;
+    constexpr int ne_block = QK8_1_MMQ;
+    constexpr int sz = sizeof(block_q8_1_mmq) / sizeof(int);
+    constexpr int ITER_BLOCKS = 8; // ITER_K=256 元素 / qk=32
+    constexpr int TILE_Y_INTS = 320; // pad(8*36, 64)
+    constexpr int TILE_X_INTS = I * 76;
+    constexpr int GROUP_INTS = TILE_Y_INTS + TILE_X_INTS; // 2752 ints = 11008 B
+
+    const int it = (int) blockIdx.x;
+    if (it * I >= n) {
+        return;
+    }
+    const int lw = (int) (threadIdx.y & 1);
+    const int g = (int) (threadIdx.y >> 1);
+    const int stride_row_x = k / qk;
+    const int kb_total = k / qk;
+    const int kb_half = kb_total / 2;
+    const int kb_start = g * kb_half;
+    const int kb_stop = kb_start + kb_half;
+
+    extern __shared__ int smem[];
+    int * tile_y = smem + g * GROUP_INTS;
+    int * tile_x = tile_y + TILE_Y_INTS;
+    float * red = (float *) (smem + 2 * GROUP_INTS); // 64 lanes*4 floats = 256 floats
+
+    const int ncols_y = ((m + J - 1) / J) * J;
+    const int * y = (const int *) vy;
+    const char * x = (const char *) vx;
+    const int offset_x = it * I * stride_row_x;
+    const int i_max = n - it * I - 1;
+    float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (int kb0 = kb_start; kb0 < kb_stop; kb0 += ITER_BLOCKS) {
+        owl_q8_load_tiles_i32(x, tile_x, offset_x + kb0, i_max, stride_row_x, lw);
+        {
+            const int * by0 = y + ncols_y * (kb0 * qk / ne_block) * sz;
+#pragma unroll
+            for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += 64) {
+                int l = l0 + lw * 32 + threadIdx.x;
+                tile_y[l] = (l < J * MMQ_TILE_Y_K) ? by0[l] : 0;
+            }
+        }
+        __syncthreads();
+        owl_q8_vec_dot_i32(tile_x, tile_y, sum, 0, lw);
+        __syncthreads();
+        {
+            const int * by0 = y + ncols_y * ((kb0 * qk / ne_block) * sz + sz);
+#pragma unroll
+            for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += 64) {
+                int l = l0 + lw * 32 + threadIdx.x;
+                tile_y[l] = (l < J * MMQ_TILE_Y_K) ? by0[l] : 0;
+            }
+        }
+        __syncthreads();
+        owl_q8_vec_dot_i32(tile_x, tile_y, sum, MMQ_TILE_NE_K, lw);
+        __syncthreads();
+    }
+
+    const int lane_id = lw * 32 + threadIdx.x; // 0..63
+    if (g == 1) {
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            red[lane_id * 4 + l] = sum[l];
+        }
+    }
+    __syncthreads();
+    if (g == 0) {
+        typedef tile<16, 8, int> tile_C;
+        const int i0 = lw * 16;
+#pragma unroll
+        for (int l = 0; l < tile_C::ne; ++l) {
+            const int j = tile_C::get_j(l);
+            const int i = i0 + tile_C::get_i(l);
+            if (j < m && i < n) {
+                float v = sum[l] + red[lane_id * 4 + l];
+                out[j * n + it * I + i] = __float2half(v);
+            }
+        }
+    }
+}
+
+
+// ============================================================================
+// **Q5_K J=8 双矩阵单发（同激活，打包行输出）**（2026-12-23）
+//
+// GDN 的 Split 投影 = `in_proj_qkv`（n1=8192）+ `in_proj_z`（n2=4096），
+// 两者同 Q5_K / 同 k=2048 / 同激活 xs，旧链发两次 `owl_mmq2_q5k_j8`：
+// 第一发 grid=128（84 SM 上 1.52 波，尾 44/84 SM 空转），第二发 grid=64
+// （64/84 SM，尾空 20 SM），两次顺序执行共 3 波。本核把两张矩阵拼成一个
+// grid=(n1/64+n2/64)=192 的发次，输出打包成 [m, n1+n2]（前 n1 列 = 矩阵1，
+// 后 n2 列 = 矩阵2），调用方按 Merged 臂同款从尾段 narrow 出 z。
+//
+// 逐式契约：每个 CTA 的权重 tile 加载 / vec_dot / 求和序**逐字**复制
+// vendor2 DP4A Q5_K（I=64/J=8/4 warp），只多一个“选哪张权重 + 写到行内哪段”
+// 的 CTA 级分支 ⇒ 与两发旧链逐位相同（门：q5k_pair bench）。
+// 前提：n1 % 64 == 0、n2 % 64 == 0、k % 256 == 0、1<=m<=8。
+// ============================================================================
+extern "C" __global__ __launch_bounds__(128, 4) void owl_mmq2_q5k_pair_ld_f16(
+    const void * __restrict__ vw1, const void * __restrict__ vw2,
+    const void * __restrict__ vy, __half * __restrict__ out, int n1, int n2, int m, int k) {
+    constexpr int I = 64;
+    constexpr int J = 8;
+    constexpr int qk = 256;
+    extern __shared__ int smem[];
+    if ((int) threadIdx.y == 0 && (int) threadIdx.x < J) {
+        smem[threadIdx.x] = (int) threadIdx.x; // ids_dst_shared[j] = j
+    }
+    __syncthreads();
+
+    const int it_split = n1 / I;
+    const int bx = (int) blockIdx.x;
+    const int mat = (bx >= it_split) ? 1 : 0;
+    const int it = mat ? bx - it_split : bx;
+    const int n_this = mat ? n2 : n1;
+    if (it * I >= n_this) return;
+    const int col_base = (mat ? n1 : 0) + it * I;
+    const int ld_dst = n1 + n2;
+    const int stride_row_x = k / qk;
+    const int ncols_y = ((m + J - 1) / J) * J;
+    const char * x = (const char *) (mat ? vw2 : vw1);
+    const int offset_x = it * I * stride_row_x;
+    const int tile_x_max_i = n_this - it * I - 1;
+    mul_mat_q_process_tile<GGML_TYPE_Q5_K, J, false, false>(
+        x, offset_x, (const int *) vy, smem, out + col_base, nullptr, nullptr,
+        stride_row_x, ncols_y, ld_dst, tile_x_max_i, m - 1, 0, k / qk);
+}
+
+// ============================================================================
+// **Q8_0 J=8 组2 + CTA 内双组 split-K（同激活，arena 输出）**
+//
+// 生产 shared-expert gate|up（n=512, k=2048, m=3）旧核 `owl_mmq2_grp2_q8_0_j8`
+// 只有 grid=(8,1,2)=16 个 CTA（每 CTA 4 warp、I=64），84 SM 大半空闲。
+// 本核照单发 Q8_0 dual 的配方：I=32 / block=(32,4)（2 组×2 warp 分 K 半段），
+// grid=(n/32,1,2) ⇒ n=512 时 32 CTA / 128 warp（×2），每 CTA 内 smem 归约。
+// 输出 arena [2·m, n]：第 z 张写行偏移 z·m·ld_dst（与 grp2 同布局）。
+// 前提：n % 32 == 0、n ≤ 4096、k ≥ 512 && k % 512 == 0、m ∈ 1..=8。
+// ============================================================================
+extern "C" __global__ __launch_bounds__(128, 4) void owl_mmq2_grp2_q8_0_j8_dual_k_f16(
+    const void * __restrict__ vw0, const void * __restrict__ vw1,
+    const void * __restrict__ vy, __half * __restrict__ out, int n, int m, int k,
+    int ld_dst) {
+    constexpr int I = 32;
+    constexpr int J = 8;
+    constexpr int qk = 32;
+    constexpr int ne_block = QK8_1_MMQ;
+    constexpr int sz = sizeof(block_q8_1_mmq) / sizeof(int);
+    constexpr int ITER_BLOCKS = 8;
+    constexpr int TILE_Y_INTS = 320;
+    constexpr int TILE_X_INTS = I * 76;
+    constexpr int GROUP_INTS = TILE_Y_INTS + TILE_X_INTS;
+
+    const int it = (int) blockIdx.x;
+    if (it * I >= n) return;
+    const int z = (int) blockIdx.z; // 0/1 选矩阵
+    const int lw = (int) (threadIdx.y & 1);
+    const int g = (int) (threadIdx.y >> 1);
+    const int stride_row_x = k / qk;
+    const int kb_total = k / qk;
+    const int kb_half = kb_total / 2;
+    const int kb_start = g * kb_half;
+    const int kb_stop = kb_start + kb_half;
+
+    extern __shared__ int smem[];
+    int * tile_y = smem + g * GROUP_INTS;
+    int * tile_x = tile_y + TILE_Y_INTS;
+    float * red = (float *) (smem + 2 * GROUP_INTS);
+
+    const int ncols_y = ((m + J - 1) / J) * J;
+    const int * y = (const int *) vy;
+    const char * x = (const char *) (z == 0 ? vw0 : vw1);
+    const int offset_x = it * I * stride_row_x;
+    const int i_max = n - it * I - 1;
+    float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (int kb0 = kb_start; kb0 < kb_stop; kb0 += ITER_BLOCKS) {
+        owl_q8_load_tiles_i32(x, tile_x, offset_x + kb0, i_max, stride_row_x, lw);
+        {
+            const int * by0 = y + ncols_y * (kb0 * qk / ne_block) * sz;
+#pragma unroll
+            for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += 64) {
+                int l = l0 + lw * 32 + threadIdx.x;
+                tile_y[l] = (l < J * MMQ_TILE_Y_K) ? by0[l] : 0;
+            }
+        }
+        __syncthreads();
+        owl_q8_vec_dot_i32(tile_x, tile_y, sum, 0, lw);
+        __syncthreads();
+        {
+            const int * by0 = y + ncols_y * ((kb0 * qk / ne_block) * sz + sz);
+#pragma unroll
+            for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += 64) {
+                int l = l0 + lw * 32 + threadIdx.x;
+                tile_y[l] = (l < J * MMQ_TILE_Y_K) ? by0[l] : 0;
+            }
+        }
+        __syncthreads();
+        owl_q8_vec_dot_i32(tile_x, tile_y, sum, MMQ_TILE_NE_K, lw);
+        __syncthreads();
+    }
+
+    const int lane_id = lw * 32 + (int) threadIdx.x;
+    if (g == 1) {
+#pragma unroll
+        for (int l = 0; l < 4; ++l) red[lane_id * 4 + l] = sum[l];
+    }
+    __syncthreads();
+    if (g == 0) {
+        typedef tile<16, 8, int> tile_C;
+        const int i0 = lw * 16;
+#pragma unroll
+        for (int l = 0; l < tile_C::ne; ++l) {
+            const int j = tile_C::get_j(l);
+            const int i = i0 + tile_C::get_i(l);
+            if (j < m && i < n) {
+                float v = sum[l] + red[lane_id * 4 + l];
+                out[((size_t) z * (size_t) m + (size_t) j) * (size_t) ld_dst +
+                    (size_t) (it * I + i)] = __float2half(v);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// **HC up (Q6_K) + mix + inject + q8_1 侧输出 单核**（2026-12-23）
+//
+// 旧链（每层 2 个 HC role = 2×）：
+//   ① `owl_mmq2_quant_q8_1_d4` 量化 low [T,256]（1 发）
+//   ② `owl_mmq2_q6k_j8` 算 up [T,4H]（1 发）
+//   ③ `owl_hc_mix_gate_inject_quant_f16` 做 mix + inject + xq（1 发）
+// 本核把三发合成一发：每个 CTA 负责 32 列 d 的全部 4 条 stream（128 行 Q6_K
+// 权重，分两个 I=64 tile），在寄存器/smem 里直接得到 4 个 c 的 up 值，按旧链
+// 同式做 mix/quant；inject 仍走独立 CTA 段（block=256 的归约树与旧核逐位同）。
+//
+// 逐位契约：
+//   * low 的 q8_1 D4 量化式与 `owl_mmq2::quant_body<false,false>` 逐式相同；
+//   * 权重 tile 布局/`vec_dot_q6_K_q8_1_dp4a` 直接复用 vendor2（J=8 / I=64 /
+//     128 线程 / occupancy=2 档），每个输出行/ token 的求和序不变；
+//   * mix 的 c 升序 fma、`__expf`、f16 舍入与 `hc_mix_gate_inject_quant` 相同；
+//   * xq 的 warp 32-lane xor 归约与 `hc_mix_gate_inject_quant` 相同；
+//   * inject 的 per-thread fma 序 + warp/跨 warp 归约树与旧核相同。
+// 前提：k==256、h%32==0、hc==4、1<=t<=8（J=8 窗）。
+// ============================================================================
+__device__ __forceinline__ float owl_hc_q6k_warp_sum(float v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_down_sync(0xffffffffu, v, off);
+    }
+    return v;
+}
+
+// 与 `ggml_cuda_mmq_load_tiles_q6_K<Q6_K,8,false>` 逐式相同，只把行 i 映射到
+// (c = c_base + i/32, d = d0 + i%32)，并用 `gy`（组内 warp 0..3）取代 threadIdx.y。
+__device__ __forceinline__ void owl_hc_q6k_load_tile(
+    const block_q6_K * __restrict__ w, int * __restrict__ x_tile,
+    int h, int d0, int c_base, int gy) {
+    constexpr int I = 64;
+    constexpr int nwarps = 4;
+    constexpr tile_x_sizes txs = mmq_get_dp4a_tile_x_sizes(GGML_TYPE_Q6_K, I);
+    int * x_qs = (int *) x_tile;
+    float * x_df = (float *) (x_qs + txs.qs);
+    int * x_sc = (int *) (x_df + txs.dm);
+    const int txi = (int) threadIdx.x;
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nwarps) {
+        const int i = i0 + gy;
+        const int c = c_base + (i >> 5);
+        const int d = d0 + (i & 31);
+        const block_q6_K * bxi = w + (size_t) c * (size_t) h + (size_t) d;
+
+        const int ql = get_int_b2(bxi->ql, txi);
+        const int ql0 = (ql >> 0) & 0x0F0F0F0F;
+        const int ql1 = (ql >> 4) & 0x0F0F0F0F;
+
+        const int qh = get_int_b2(bxi->qh, (QI6_K / 4) * (txi / (QI6_K / 2)) + txi % (QI6_K / 4));
+        const int qh0 = ((qh >> ((txi & 0x08) >> 2)) << 4) & 0x30303030;
+        const int qh1 = (qh >> ((txi & 0x08) >> 2)) & 0x30303030;
+
+        const int kq0 = 2 * txi - txi % (QI6_K / 2) + 0;
+        const int kq1 = 2 * txi - txi % (QI6_K / 2) + QI6_K / 2;
+
+        x_qs[i * (2 * MMQ_TILE_NE_K + 1) + kq0] = __vsubss4(ql0 | qh0, 0x20202020);
+        x_qs[i * (2 * MMQ_TILE_NE_K + 1) + kq1] = __vsubss4(ql1 | qh1, 0x20202020);
+    }
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nwarps * 32) {
+        const int i = (i0 + gy * 32 + (int) threadIdx.x) % I;
+        const int c = c_base + (i >> 5);
+        const int d = d0 + (i & 31);
+        const block_q6_K * bxi = w + (size_t) c * (size_t) h + (size_t) d;
+        x_df[i * (MMQ_TILE_NE_K / QI6_K) + i / QI6_K] = bxi->d;
+    }
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nwarps * 8) {
+        const int i = (i0 + gy * 8 + (int) threadIdx.x / 4) % I;
+        const int c = c_base + (i >> 5);
+        const int d = d0 + (i & 31);
+        const block_q6_K * bxi = w + (size_t) c * (size_t) h + (size_t) d;
+        x_sc[i * (MMQ_TILE_NE_K / 8) + i / 8 + (int) threadIdx.x % (MMQ_TILE_NE_K / 8)] =
+            get_int_b2(bxi->scales, (int) threadIdx.x % (QI6_K / 8));
+    }
+}
+
+// 与 `ggml_cuda_mmq_vec_dot_q6_K_q8_1_dp4a<Q6_K,8,false>` 逐式相同，
+// 但用组内 `gy`（0..3）代替 threadIdx.y，允许 8 warp 的 CTA 并行算两个 tile。
+__device__ __forceinline__ void owl_hc_q6k_vec_dot(
+    const int * __restrict__ x, const int * __restrict__ y,
+    float * __restrict__ sum, const int k00, int gy) {
+    constexpr int J = 8;
+    constexpr int nwarps = 4;
+    constexpr int I = 64;
+    constexpr tile_x_sizes txs = mmq_get_dp4a_tile_x_sizes(GGML_TYPE_Q6_K, I);
+    const int * x_qs = (const int *) x;
+    const float * x_df = (const float *) x_qs + txs.qs;
+    const int * x_sc = (const int *) x_df + txs.dm;
+    const int * y_qs = (const int *) y + 4;
+    const float * y_df = (const float *) y;
+
+    for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QR6_K * VDR_Q6_K_Q8_1_MMQ) {
+        const int k0 = k00 + k01;
+#pragma unroll
+        for (int j0 = 0; j0 < J; j0 += nwarps) {
+            const int j = j0 + gy;
+#pragma unroll
+            for (int i0 = 0; i0 < I; i0 += 32) {
+                const int i = i0 + (int) threadIdx.x;
+                const int8_t * sc = ((const int8_t *) &x_sc[i * (MMQ_TILE_NE_K / 8) + i / 8 + k0 / 16]);
+                sum[j0 / nwarps * I / 32 + i0 / 32] += vec_dot_q6_K_q8_1_impl_mmq(
+                    &x_qs[i * (QR6_K * MMQ_TILE_NE_K + 1) + k0],
+                    &y_qs[j * MMQ_TILE_Y_K + k01], sc,
+                    x_df[i * (MMQ_TILE_NE_K / QI6_K) + i / QI6_K],
+                    &y_df[j * MMQ_TILE_Y_K + k01 / QI8_1]);
+            }
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256, 1) void owl_gguf_hc_up_mix_q6k_f16(
+    const __half * __restrict__ xn,       // [T,4H] —— **必须先求值**（其生产者同时写
+                                          // 侧输出 normed_xq；low/down 读它，见下）
+    const __half * __restrict__ low,      // [T,256]
+    const void * __restrict__ w_up,       // Q6_K [4H,256]
+    const __half * __restrict__ winj,     // [4,4H]
+    __half * __restrict__ inj,            // [4,T] inout
+    void * __restrict__ xq,               // [T,H/32*36] inout
+    int t, int h, int k,
+    __half * __restrict__ out) {          // [T,H]
+    constexpr int HC = 4;
+    constexpr int DBLK = 32;
+    constexpr int J = 8;
+    constexpr int TILE_INTS = 64 * 76;
+    constexpr int Y_INTS = 2 * J * 36;
+    const int n_blocks = h / DBLK;
+    const int bx = (int) blockIdx.x;
+    const int tid = (int) threadIdx.y * 32 + (int) threadIdx.x;
+
+    __shared__ int tile_x[2 * TILE_INTS];
+    __shared__ int y_q8[Y_INTS];
+    __shared__ __half up_s[HC * J * DBLK];
+    __shared__ float red[8];
+
+    if (k != 256 || (h % DBLK) != 0 || t < 1 || t > J) __trap();
+
+    // ---- inject 独立 CTA（与 hc_mix_gate_inject 的 inject 段逐位同）----
+    if (bx >= n_blocks) {
+        const int task = bx - n_blocks;
+        if (task >= HC * t) return;
+        const int ci = task % HC;
+        const int token = task / HC;
+        const int lane = (int) threadIdx.x;
+        const int warp = (int) threadIdx.y;
+        const size_t nvec = (size_t) h & ~(size_t) 7;
+        float acc = 0.0f;
+        const __half * xrow = xn + (size_t) token * (size_t) (HC * h);
+        const __half * wbase = winj + (size_t) ci * (size_t) (HC * h);
+        for (int s = 0; s < HC; ++s) {
+            const __half * x = xrow + (size_t) s * (size_t) h;
+            const __half * ws = wbase + (size_t) s * (size_t) h;
+            const bool aligned = ((((unsigned long long) x | (unsigned long long) ws) & 15ull) == 0ull);
+            if (aligned) {
+                for (size_t i = (size_t) tid * 8; i < nvec; i += (size_t) 256 * 8) {
+                    const uint4 vx = *reinterpret_cast<const uint4 *>(x + i);
+                    const uint4 vw = *reinterpret_cast<const uint4 *>(ws + i);
+                    const __half * hx = reinterpret_cast<const __half *>(&vx);
+                    const __half * hw = reinterpret_cast<const __half *>(&vw);
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        acc = fmaf(__half2float(hx[e]), __half2float(hw[e]), acc);
+                    }
+                }
+                for (size_t i = nvec + (size_t) tid; i < (size_t) h; i += (size_t) 256) {
+                    acc = fmaf(__half2float(x[i]), __half2float(ws[i]), acc);
+                }
+            } else {
+                for (size_t i = (size_t) tid; i < (size_t) h; i += (size_t) 256) {
+                    acc = fmaf(__half2float(x[i]), __half2float(ws[i]), acc);
+                }
+            }
+        }
+        acc = owl_hc_q6k_warp_sum(acc);
+        if (lane == 0) red[warp] = acc;
+        __syncthreads();
+        if (tid == 0) {
+            float sum = 0.0f;
+            for (int i = 0; i < 8; ++i) sum += red[i];
+            const float inv = 1.0f / (float) HC;
+            inj[(size_t) ci * (size_t) t + (size_t) token] =
+                __float2half(2.0f / (1.0f + __expf(-sum * inv)));
+        }
+        return;
+    }
+
+    // ---- low [T,256] → q8_1_mmq D4（与 quant_body<false,false> 逐式同）----
+    // 256 线程 = 4 rows × 64 threads；两批覆盖 8 个 J 行（>=t 的行写零）。
+    for (int rb = 0; rb < J; rb += 4) {
+        const int row = rb + (tid >> 6);
+        const int ltid = tid & 63;
+        const int i0 = ltid * 4;
+        const int kb = i0 >> 7;
+        const int iqs = i0 & 127;
+        int * dst = &y_q8[(kb * J + row) * 36];
+        char * qs = reinterpret_cast<char *>(dst + 4);
+        float * d4 = reinterpret_cast<float *>(dst);
+        if (row >= t) {
+            *reinterpret_cast<char4 *>(qs + iqs) = make_char4(0, 0, 0, 0);
+            if ((iqs & 31) == 0) d4[iqs >> 5] = 0.0f;
+        } else {
+            const __half * x = low + (size_t) row * (size_t) k + i0;
+            const float2 f0 = __half22float2(*reinterpret_cast<const __half2 *>(x + 0));
+            const float2 f1 = __half22float2(*reinterpret_cast<const __half2 *>(x + 2));
+            float amax = fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y)));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4, 32));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2, 32));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1, 32));
+            const float d_inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+            const float d = amax > 0.0f ? amax / 127.0f : 0.0f;
+            const char4 q = make_char4(
+                (signed char) roundf(f0.x * d_inv), (signed char) roundf(f0.y * d_inv),
+                (signed char) roundf(f1.x * d_inv), (signed char) roundf(f1.y * d_inv));
+            *reinterpret_cast<char4 *>(qs + iqs) = q;
+            if ((iqs & 31) == 0) d4[iqs >> 5] = d;
+        }
+    }
+    __syncthreads();
+
+    // ---- 两 tile 并发 × 64 行 Q6_K（8 warp = 两组 4 warp；每 tile = 2 stream × 32 列）----
+    const block_q6_K * wq = reinterpret_cast<const block_q6_K *>(w_up);
+    const int d0 = bx * DBLK;
+    const int group = (int) threadIdx.y >> 2;   // 0/1
+    const int gy = (int) threadIdx.y & 3;       // 组内 warp 0..3
+    int * my_tile = &tile_x[group * TILE_INTS];
+    owl_hc_q6k_load_tile(wq, my_tile, h, d0, group * 2, gy);
+    __syncthreads();
+    {
+        float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        owl_hc_q6k_vec_dot(my_tile, y_q8, sum, 0, gy);
+        owl_hc_q6k_vec_dot(my_tile, y_q8 + J * 36, sum, MMQ_TILE_NE_K, gy);
+        const int x = (int) threadIdx.x;
+#pragma unroll
+        for (int j0 = 0; j0 < J; j0 += 4) {
+            const int j = j0 + gy;
+            if (j < t) {
+                const int base = (j0 / 4) * 2;
+                up_s[((group * 2 + 0) * J + j) * DBLK + x] = __float2half(sum[base + 0]);
+                up_s[((group * 2 + 1) * J + j) * DBLK + x] = __float2half(sum[base + 1]);
+            }
+        }
+    }
+    __syncthreads();
+
+    // ---- mix + xq 侧输出（每 token 一个 warp；lane = 32 列块）----
+    const int token = (int) threadIdx.y;
+    if (token < t) {
+        const int dl = (int) threadIdx.x;
+        const int d = d0 + dl;
+        const float inv = 1.0f / (float) HC;
+        float acc = 0.0f;
+#pragma unroll
+        for (int c = 0; c < HC; ++c) {
+            const float u = __half2float(up_s[(c * J + token) * DBLK + dl]);
+            const float gate = 1.0f / (1.0f + __expf(-u));
+            const float xv = __half2float(xn[(size_t) token * (size_t) (HC * h) +
+                                             (size_t) c * (size_t) h + (size_t) d]);
+            acc = fmaf(xv, gate, acc);
+        }
+        const __half oh = __float2half(acc * inv);
+        out[(size_t) token * (size_t) h + (size_t) d] = oh;
+
+        const float xi = __half2float(oh);
+        float amax = fabsf(xi);
+        float sumq = xi;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off, 32));
+            sumq += __shfl_xor_sync(0xffffffffu, sumq, off, 32);
+        }
+        const float dq = amax / 127.0f;
+        const int8_t q = amax == 0.0f ? 0 : (int8_t) roundf(xi / dq);
+        char * xb = reinterpret_cast<char *>(xq) +
+                    ((size_t) token * (size_t) (h / 32) + (size_t) (d >> 5)) * 36;
+        xb[4 + (d & 31)] = (char) q;
+        if ((d & 31) == 0) {
+            __half * ds = reinterpret_cast<__half *>(xb);
+            ds[0] = __float2half(dq);
+            ds[1] = __float2half(sumq);
+        }
+    }
+}

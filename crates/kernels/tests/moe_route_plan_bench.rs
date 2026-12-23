@@ -110,8 +110,8 @@ fn moe_route_plan_baseline() {
     let mut d_inv = stream.alloc_zeros::<u32>(N).unwrap();
 
     let cfg_lg = LaunchConfig {
-        grid_dim: ((E + 1).div_ceil(8) as u32, T as u32, 1),
-        block_dim: (256, 1, 1),
+        grid_dim: ((E + 1) as u32, 1, 1),
+        block_dim: ((T * 32) as u32, 1, 1),
         shared_mem_bytes: 0,
     };
     let cfg_tk = LaunchConfig {

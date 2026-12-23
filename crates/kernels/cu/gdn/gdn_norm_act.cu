@@ -50,6 +50,7 @@ extern "C" __global__ void owl_gdn_norm_act_f32(
     size_t rows, size_t value_dim, size_t group_size,
     float eps,
     int act,
+    size_t z_stride, size_t z_off,
     float *__restrict__ out) {           // [rows, value_dim](末参 = 输出)
     const size_t num_groups = value_dim / group_size;
     const size_t units = rows * num_groups;
@@ -62,7 +63,7 @@ extern "C" __global__ void owl_gdn_norm_act_f32(
     const size_t group = unit - row * num_groups;
     const size_t group_offset = row * value_dim + group * group_size;
     const float *x_row = x + group_offset;
-    const float *z_row = z + group_offset;
+    const float *z_row = z + row * z_stride + z_off + group * group_size;
     float *out_row = out + group_offset;
     float sumsq = 0.0f;
     for (size_t i = lane; i < group_size; i += 32) {
@@ -88,6 +89,7 @@ extern "C" __global__ void owl_gdn_norm_act_f16(
     size_t rows, size_t value_dim, size_t group_size,
     float eps,
     int act,
+    size_t z_stride, size_t z_off,
     __half *__restrict__ out) {          // [rows, value_dim](末参 = 输出)
     const size_t num_groups = value_dim / group_size;
     const size_t units = rows * num_groups;
@@ -100,7 +102,7 @@ extern "C" __global__ void owl_gdn_norm_act_f16(
     const size_t group = unit - row * num_groups;
     const size_t group_offset = row * value_dim + group * group_size;
     const __half *x_row = x + group_offset;
-    const __half *z_row = z + group_offset;
+    const __half *z_row = z + row * z_stride + z_off + group * group_size;
     __half *out_row = out + group_offset;
     float sumsq = 0.0f;
     for (size_t i = lane; i < group_size; i += 32) {

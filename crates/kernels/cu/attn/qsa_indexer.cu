@@ -645,14 +645,15 @@ __device__ __forceinline__ void qsa_indexer_select_paged_body(
 // scores[t*G_max + g]（vis 可到 65536），不再受 CAP 窗口限制。
 // 输出 out[0..k) = group id，按 (score desc, g asc) 排序。
 __device__ __forceinline__ int qsa_global_select_topk(
-    const float* __restrict__ sc, int n, int gb,
-    int* __restrict__ out, int* __restrict__ tmp) {
+    const float* __restrict__ sc, int n, int gb, int* __restrict__ out) {
     const int tid = threadIdx.x;
     const int nt = (int)blockDim.x;
     // shared 直接声明在本函数内（不要经 int* __restrict__ 传入；见 big 核同注）
     __shared__ int hist[256];
     __shared__ int state[5];   // valid/pos/eq_total/eq_budget/gthr
     __shared__ int digit, above;
+    __shared__ int s_warp[8], s_warp_excl[8];
+    __shared__ unsigned long long s_key[1024];
     if (tid == 0) {
         state[0] = 0;
         state[1] = 0;
@@ -672,7 +673,6 @@ __device__ __forceinline__ int qsa_global_select_topk(
     if (k <= 0) return 0;
 
     unsigned thr = 0u;
-    int above_n = 0;
     if (valid > gb) {
         unsigned prefix = 0u;
         int ab = 0;
@@ -687,15 +687,44 @@ __device__ __forceinline__ int qsa_global_select_topk(
                 }
             }
             __syncthreads();
-            if (tid == 0) {
-                int cum = ab;
-                int d = 255;
-                for (; d > 0; --d) {
-                    if (cum + hist[d] >= gb) break;
-                    cum += hist[d];
+            // 2026-12-21：256-bin 后缀扫描并行选 digit/above（旧 tid==0 串行
+            // 255 步每趟 ~4-9k cycles）；同时末趟直接给出 eq_total/eq_budget，
+            // 省掉旧代码对 n 的再扫一遍等值计数（连续分数下 eq_total==eq_budget）。
+            int hval = 0, s_incl = 0;
+            if (tid < 256) {
+                hval = hist[tid];
+                s_incl = hval;
+                const int lane = tid & 31;
+#pragma unroll
+                for (int off = 1; off < 32; off <<= 1) {
+                    const int y = __shfl_down_sync(0xffffffffu, s_incl, off);
+                    if (lane + off < 32) s_incl += y;
                 }
-                digit = d;
-                above = cum;
+                if (lane == 0) s_warp[tid >> 5] = s_incl;
+            }
+            __syncthreads();
+            if (tid < 32) {
+                const int lane = tid;
+                const int wt = (lane < 8) ? s_warp[lane] : 0;
+                int sw = wt;
+#pragma unroll
+                for (int off = 1; off < 8; off <<= 1) {
+                    const int y = __shfl_down_sync(0xffffffffu, sw, off);
+                    if (lane + off < 8) sw += y;
+                }
+                if (lane < 8) s_warp_excl[lane] = sw - wt;
+            }
+            __syncthreads();
+            if (tid < 256) {
+                const int after = (s_incl - hval) + s_warp_excl[tid >> 5];
+                if (hval > 0 && ab + after < gb && ab + after + hval >= gb) {
+                    digit = tid;
+                    above = ab + after;
+                    if (shift == 0) {
+                        state[2] = hval;
+                        state[3] = gb - (ab + after);
+                    }
+                }
             }
             __syncthreads();
             prefix |= (unsigned)digit << shift;
@@ -703,83 +732,85 @@ __device__ __forceinline__ int qsa_global_select_topk(
             __syncthreads();
         }
         thr = prefix;
-        above_n = ab;
-        const int eq_budget = gb - above_n;
-        if (tid == 0) state[3] = eq_budget;
-        __syncthreads();
-        if (eq_budget > 0) {
-            int eq_total = 0;
-            for (int i = tid; i < n; i += nt) {
-                if (qsa_order_key(sc[i]) == thr) ++eq_total;
-            }
-            atomicAdd(&state[2], eq_total);
-            __syncthreads();
-            const int eq = state[2];
-            unsigned gthr = 0xffffffffu;
-            if (eq > eq_budget) {
-                unsigned gpref = 0u;
-                int gbelow = 0;
-                for (int shift = 24; shift >= 0; shift -= 8) {
-                    for (int i = tid; i < 256; i += nt) hist[i] = 0;
-                    __syncthreads();
-                    const unsigned hi_mask = (shift == 24) ? 0u : (0xffffffffu << (shift + 8));
-                    for (int i = tid; i < n; i += nt) {
-                        if (qsa_order_key(sc[i]) != thr) continue;
-                        const unsigned gv = (unsigned)i;
-                        if ((gv & hi_mask) == (gpref & hi_mask)) {
-                            atomicAdd(&hist[(gv >> shift) & 255u], 1);
-                        }
+        const int eq_budget = state[3];
+        // 同分 tie-break 只在连续分数下不发生（常态 eq_total==eq_budget==1）。
+        if (eq_budget > 0 && state[2] > eq_budget) {
+            unsigned gpref = 0u;
+            int gbelow = 0;
+            for (int shift = 24; shift >= 0; shift -= 8) {
+                for (int i = tid; i < 256; i += nt) hist[i] = 0;
+                __syncthreads();
+                const unsigned hi_mask = (shift == 24) ? 0u : (0xffffffffu << (shift + 8));
+                for (int i = tid; i < n; i += nt) {
+                    if (qsa_order_key(sc[i]) != thr) continue;
+                    const unsigned gv = (unsigned)i;
+                    if ((gv & hi_mask) == (gpref & hi_mask)) {
+                        atomicAdd(&hist[(gv >> shift) & 255u], 1);
                     }
-                    __syncthreads();
-                    if (tid == 0) {
-                        int cum = gbelow;
-                        int d = 0;
-                        for (; d < 255; ++d) {
-                            if (cum + hist[d] >= eq_budget) break;
-                            cum += hist[d];
-                        }
-                        digit = d;
-                        above = cum;
-                    }
-                    __syncthreads();
-                    gpref |= (unsigned)digit << shift;
-                    gbelow = above;
-                    __syncthreads();
                 }
-                gthr = gpref;
+                __syncthreads();
+                if (tid == 0) {
+                    int cum = gbelow;
+                    int d = 0;
+                    for (; d < 255; ++d) {
+                        if (cum + hist[d] >= eq_budget) break;
+                        cum += hist[d];
+                    }
+                    digit = d;
+                    above = cum;
+                }
+                __syncthreads();
+                gpref |= (unsigned)digit << shift;
+                gbelow = above;
+                __syncthreads();
             }
-            if (tid == 0) state[4] = (int)gthr;
-            __syncthreads();
+            if (tid == 0) state[4] = (int)gpref;
         }
+        __syncthreads();
     }
 
     const unsigned gthr = (unsigned)state[4];
     for (int i = tid; i < n; i += nt) {
+        const unsigned kk = qsa_order_key(sc[i]);
         bool take = false;
         if (valid <= gb) {
             take = sc[i] > QSA_NEG_INF;
         } else {
-            const unsigned kk = qsa_order_key(sc[i]);
             if (kk > thr) take = true;
             else if (kk == thr && state[3] > 0 && ((unsigned)i <= gthr)) take = true;
         }
         if (take) {
             const int pos = atomicAdd(&state[1], 1);
-            tmp[pos] = i;
+            s_key[pos] = ((unsigned long long)kk << 32) | (0xFFFFFFFFu - (unsigned)i);
         }
     }
     __syncthreads();
     const int kn = state[1];
-    for (int i = tid; i < kn; i += nt) {
-        const int ig = tmp[i];
-        const float sv = sc[ig];
-        int rank = 0;
-        for (int j = 0; j < kn; ++j) {
-            const int jg = tmp[j];
-            const float sj = sc[jg];
-            if (sj > sv || (sj == sv && jg < ig)) ++rank;
+    if (kn <= 0) return 0;
+    // 2026-12-21：bitonic 排序（score desc, group asc 的全序键）替代 O(k²)
+    // rank（共享分数缓存下仍 40k cycles；bitonic 512 项 ~15k）。
+    int n2 = 1;
+    while (n2 < kn) n2 <<= 1;
+    for (int i = tid; i < n2; i += nt) {
+        if (i >= kn) s_key[i] = 0ull;
+    }
+    __syncthreads();
+    for (int size = 2; size <= n2; size <<= 1) {
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            if (tid < n2) {
+                const int partner = tid ^ stride;
+                if (partner > tid) {
+                    const unsigned long long a = s_key[tid], b = s_key[partner];
+                    const bool desc = ((tid & size) == 0);
+                    const bool swap = desc ? (a < b) : (a > b);
+                    if (swap) { s_key[tid] = b; s_key[partner] = a; }
+                }
+            }
+            __syncthreads();
         }
-        out[rank] = ig;
+    }
+    for (int i = tid; i < kn; i += nt) {
+        out[i] = (int)(~(unsigned)(s_key[i] & 0xffffffffull));
     }
     __syncthreads();
     return kn;
@@ -822,7 +853,6 @@ __device__ __forceinline__ void qsa_indexer_select_paged_split_body(
     float* q_s = sh_float;  // [Hq*D] f32（scalar 档）
     __shared__ __half q_h[512];  // TC 档 Hq*D
     __shared__ int s_sel[QSA_SPLIT_MAX_GB];
-    __shared__ int s_tmp[QSA_SPLIT_MAX_GB];
 
     if (tc) {
         const __half* qsrc = reinterpret_cast<const __half*>(q);
@@ -942,7 +972,7 @@ __device__ __forceinline__ void qsa_indexer_select_paged_split_body(
 
     // split0：radix 阈值 + 候选 rank（全局 scores 行，vis 可到 65536）
     const int keep = qsa_global_select_topk(scores + (long long)t * G_max, vis, gb,
-                                            s_sel, s_tmp);
+                                            s_sel);
     if (tid < keep) sel[t * gb + tid] = s_sel[tid];
 
     // ── 展开/tail/valid（与小核逐字相同，只是从全局 sel 读）──

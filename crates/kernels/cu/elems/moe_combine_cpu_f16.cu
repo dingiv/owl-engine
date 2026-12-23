@@ -24,6 +24,7 @@
 // 线程 = (token, hidden 元素)；每个线程只扫 N 个 CPU 行（decode N 很小）。
 // ============================================================================
 #include <cuda_fp16.h>
+#include <cstdint>
 
 extern "C" __global__ void owl_moe_combine_cpu_f16(
     const __half* __restrict__ routed,
@@ -37,6 +38,7 @@ extern "C" __global__ void owl_moe_combine_cpu_f16(
     // row/weight 是 host-mapped：每个线程读一遍会变成 2048×n 次 PCIe
     // 标量读（2026-12-13 实测把 CPU 协同拖成串行）。每个 CTA 只读一次到
     // shared，块内复用。
+    (void) dep;
     extern __shared__ unsigned char smem[];
     unsigned* srow = reinterpret_cast<unsigned*>(smem);
     float* sw = reinterpret_cast<float*>(srow + n);
@@ -58,33 +60,82 @@ extern "C" __global__ void owl_moe_combine_cpu_f16(
 }
 
 // f32 parts variant: identical combine expression, but the CPU leg writes its
-// f32 rows directly (no host-side f16 rounding).  Keep the same accumulation
+// f32 rows directly (no host-side f16 rounding). Keep the same accumulation
 // order: routed + Σ weight*cpu in entry order.
+//
+// **2026-12-22**：把 wait 合进本核（每 block thread0 自旋 `*done >= *req`）+
+// 每线程 8 列向量化（H%8==0 且 16B 对齐；否则标量兜底）。每列算术序逐字不变
+// （routed→f16 回读语义由调用方保持：routed 仍是 combine_masked 的 F16 输出）⇒
+// 与旧 `cpu_wait` + `combine_cpu_f32` 两发逐位一致。
 extern "C" __global__ void owl_moe_combine_cpu_f32(
     const __half* __restrict__ routed,
+    const void* __restrict__ dep,
     const float* __restrict__ cpu,
     const unsigned* __restrict__ row,
     const float* __restrict__ weight,
-    const unsigned* __restrict__ dep,
+    const unsigned* __restrict__ done,
+    const unsigned* __restrict__ req,
     const int n, const int T, const int H,
     __half* __restrict__ out) {
-    (void)dep;
+    (void) dep;
     extern __shared__ unsigned char smem[];
     unsigned* srow = reinterpret_cast<unsigned*>(smem);
     float* sw = reinterpret_cast<float*>(srow + n);
-    for (int i = (int)threadIdx.x; i < n; i += (int)blockDim.x) {
+    const int tid = (int)threadIdx.x;
+    if (tid == 0) {
+        volatile const unsigned* d = done;
+        volatile const unsigned* r = req;
+        const unsigned target = *r;
+        while (*d < target) {
+            __nanosleep(64);
+        }
+        __threadfence_system();
+    }
+    for (int i = tid; i < n; i += (int)blockDim.x) {
         srow[i] = row[i];
         sw[i] = weight[i];
     }
     __syncthreads();
     const int t = (int)blockIdx.x;
-    const int h = (int)blockIdx.y * (int)blockDim.x + (int)threadIdx.x;
-    if (t >= T || h >= H) return;
-    float acc = __half2float(routed[(size_t)t * H + h]);
-    for (int i = 0; i < n; ++i) {
-        if ((int)srow[i] == t && sw[i] != 0.0f) {
-            acc += sw[i] * cpu[(size_t)i * H + h];
+    if (t >= T) return;
+    // 每线程 4 列（256 线程/块 = 1024 列；H=2048 ⇒ 2×T 个块）：比 8 列档
+    // 多一倍块数/在飞访存（host-mapped cpu 行延迟大），且 polling 线程仍少。
+    const bool vec_ok = ((H & 3) == 0) &&
+                        ((((uintptr_t)routed | (uintptr_t)out) & 7u) == 0u) &&
+                        (((uintptr_t)cpu & 15u) == 0u);
+    if (vec_ok) {
+        const int c0 = ((int)blockIdx.y * (int)blockDim.x + tid) * 4;
+        if (c0 >= H) return;
+        float acc[4];
+        const uint2 rv = *reinterpret_cast<const uint2*>(routed + (size_t)t * H + c0);
+        const __half* rh = reinterpret_cast<const __half*>(&rv);
+#pragma unroll
+        for (int e = 0; e < 4; ++e) acc[e] = __half2float(rh[e]);
+        for (int i = 0; i < n; ++i) {
+            if ((int)srow[i] == t && sw[i] != 0.0f) {
+                const float w = sw[i];
+                const float4 a = *reinterpret_cast<const float4*>(cpu + (size_t)i * H + c0);
+                acc[0] += w * a.x;
+                acc[1] += w * a.y;
+                acc[2] += w * a.z;
+                acc[3] += w * a.w;
+            }
+        }
+        uint2 ov;
+        __half* oh = reinterpret_cast<__half*>(&ov);
+#pragma unroll
+        for (int e = 0; e < 4; ++e) oh[e] = __float2half(acc[e]);
+        *reinterpret_cast<uint2*>(out + (size_t)t * H + c0) = ov;
+    } else {
+        for (int c = (int)blockIdx.y * (int)blockDim.x + tid; c < H;
+             c += (int)blockDim.x * (int)gridDim.y) {
+            float acc = __half2float(routed[(size_t)t * H + c]);
+            for (int i = 0; i < n; ++i) {
+                if ((int)srow[i] == t && sw[i] != 0.0f) {
+                    acc += sw[i] * cpu[(size_t)i * H + c];
+                }
+            }
+            out[(size_t)t * H + c] = __float2half(acc);
         }
     }
-    out[(size_t)t * H + h] = __float2half(acc);
 }

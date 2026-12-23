@@ -33,8 +33,8 @@ use owl_kernels::family::gguf::GgmlTy;
 use owl_kernels::ops::gguf as ops;
 use owl_kernels::spec::KernelSpec;
 
-/// 4080 SUPER 标称 HBM 峰值（GB/s，口径分母）
-const HBM_PEAK_4080: f64 = 736.0;
+/// 3090 Ti 标称 HBM 峰值（GB/s，口径分母；本台子现跑 42:00 3090 Ti）
+const HBM_PEAK_3090TI: f64 = 936.0;
 
 /// **冷态**计时：每次发射前先冲 L2（4080 = 64 MB）。
 ///
@@ -54,13 +54,23 @@ fn time_us_flush(
     let mut best = f64::MAX;
     for _ in 0..3 {
         let mut tot = 0f64;
+        let start = res
+            .ctx
+            .new_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))
+            .unwrap();
+        let end = res
+            .ctx
+            .new_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))
+            .unwrap();
         for _ in 0..iters {
+            // memset 与 start/kernel/end 同流排队：大 memset 还在跑时 host 已把
+            // 后面的 start/kernel/end 入队 ⇒ event 差只包核时（不含 host launch 税）。
             res.memset(flush_id);
-            res.stream.synchronize().unwrap();
-            let t0 = std::time::Instant::now();
+            start.record(&res.stream).unwrap();
             f(res);
+            end.record(&res.stream).unwrap();
             res.stream.synchronize().unwrap();
-            tot += t0.elapsed().as_secs_f64() * 1e6;
+            tot += start.elapsed_ms(&end).unwrap() as f64 * 1e3;
         }
         best = best.min(tot / iters as f64);
     }
@@ -204,7 +214,7 @@ fn bench_case<T: KernelSpec>(
         waves,
         us,
         gbs,
-        100.0 * gbs / HBM_PEAK_4080,
+        100.0 * gbs / HBM_PEAK_3090TI,
         sym
     );
 }
@@ -763,6 +773,9 @@ fn gguf_mmq2_grp_signatures_match_cu() {
     let mut checked = 0usize;
     for entry in [
         fam::MMQ2_MM_Q8_0_J8,
+        fam::MMQ2_Q8_0_J8_DUAL,
+        fam::MMQ2_GRP2_Q8_0_J8_MMVQ,
+        "owl_gguf_q8_0_pair_m4_f32",
         fam::MMQ2_MM_Q5K_J8,
         fam::MMQ2_MM_Q6K_J8,
         fam::MMQ2_GRP2_Q8_0_J8,
@@ -994,6 +1007,8 @@ fn gguf_mmq2_starved_n_ab() {
         (512, 2048, 4, "control attn_k|v"),
         (2048, 4096, 4, "control ssm_out/attn_output"),
         (4096, 2048, 4, "control shexp gate|up merged"),
+        (2048, 512, 4, "control shexp down"),
+        (8192, 2048, 4, "control attn_q"),
     ];
     for &(n, k, m, tag) in cases {
         let ty = GgmlTy::Q8_0;
@@ -1089,4 +1104,873 @@ fn gguf_mmq2_starved_n_ab() {
             (us_b / us_a - 1.0) * 100.0
         );
     }
+}
+
+// ===========================================================================
+// **算子级正确性门（m=4 生产形状）**
+//
+// 为什么必须单开：`kernel_gate::gpu_gguf_mmq2_matches_cublas` 只覆盖 m=64/128/512，
+// `gpu_gguf_mmq2_small_m` 也只从 m=8 起；verify 实际走的是 m=4 / J=8，且后面所有
+// 性能改动都以"输出不变"为前提。本门用**确定性非零权重 + f16 激活**直接对 CPU
+// f32 参考（Q8_0 解量化 × f16 激活）做相对误差门，不依赖 MMVQ/cuBLAS 路径。
+// ===========================================================================
+fn fill_q8_0_weights_varied(n: usize, k: usize) -> Vec<u8> {
+    const QK: usize = 32;
+    let row_bytes = (k / QK) * 34;
+    let mut v = vec![0u8; n * row_bytes];
+    for r in 0..n {
+        for b in 0..(k / QK) {
+            let off = r * row_bytes + b * 34;
+            let d = 0.004 + (((r * 13 + b * 7) % 19) as f32) * 0.0005;
+            v[off..off + 2].copy_from_slice(&half::f16::from_f32(d).to_bits().to_le_bytes());
+            for j in 0..QK {
+                let q = (((r * 31 + b * 17 + j * 11) % 33) as i32) - 16;
+                v[off + 2 + j] = (q as i8) as u8;
+            }
+        }
+    }
+    v
+}
+
+fn fill_x_f16_varied(m: usize, k: usize) -> Vec<f32> {
+    (0..m * k)
+        .map(|i| {
+            let v = ((i as f32) * 0.0137).sin() * 1.3 + ((i as f32) * 0.0031).cos() * 0.2;
+            half::f16::from_f32(v).to_f32()
+        })
+        .collect()
+}
+
+#[test]
+fn gguf_mmq2_q8_0_m4_matches_cpu_reference() {
+    let Some(ord) = owl_shared::env_reader::parse("OWL_TEST_DEVICE") else {
+        owl_shared::testkit::report::skip("OWL_TEST_DEVICE 未设");
+        return;
+    };
+    use owl_kernels::family::gguf as famg;
+    let mut res = TestRes::new(ord);
+    let mut exec = Exec::new();
+    let m = 4usize;
+    let j = famg::mmq2_j_for(GgmlTy::Q8_0, m);
+    assert_eq!(j, 8, "m=4 应走 J=8");
+    let f_q = exec
+        .load_aot(
+            &mut res,
+            ops::GgufMmq2QuantD4::SRC,
+            ops::GgufMmq2QuantD4::ENTRY,
+            OpId(owl_kernels::spec::NATIVE),
+        )
+        .expect("载 mmq2 quant");
+    let f_g = exec
+        .load_aot(
+            &mut res,
+            ops::GgufMmq2Q8_0J8::SRC,
+            ops::GgufMmq2Q8_0J8::ENTRY,
+            OpId(owl_kernels::spec::NATIVE),
+        )
+        .expect("载 mmq2 q8_0_j8");
+
+    for &(n, k) in &[
+        (2048usize, 4096usize), // ssm_out
+        (8192, 2048),           // QSA q / o_proj
+        (2048, 512),            // shexp down
+        (512, 2048),            // QSA k/v
+    ] {
+        let w_host = fill_q8_0_weights_varied(n, k);
+        let x_host = fill_x_f16_varied(m, k);
+        let x_bytes: Vec<u8> = x_host
+            .iter()
+            .flat_map(|v| half::f16::from_f32(*v).to_le_bytes())
+            .collect();
+        let w_id = res.upload(&w_host).id;
+        let x_id = res.upload(&x_bytes).id;
+        let m_pad = famg::mmq2_xq_tokens(m);
+        let xq_id = res.zeros(famg::mmq2_xq_bytes(m, k)).id;
+        let out_id = res.zeros(m_pad * n * 2).id;
+
+        let qvals = [
+            LaunchVal::Ptr(res.ptr(x_id)),
+            LaunchVal::Ptr(res.ptr(xq_id)),
+            LaunchVal::I32(m_pad as i32),
+            LaunchVal::I32(m as i32),
+            LaunchVal::I32(k as i32),
+        ];
+        let (qg, qb) = famg::mmq2_quant_geom(m, k);
+        exec.launch(
+            &mut res,
+            OpId(owl_kernels::spec::NATIVE),
+            &f_q,
+            ops::GgufMmq2QuantD4::ENTRY,
+            qg,
+            qb,
+            0,
+            &qvals,
+        )
+        .expect("quant 发射");
+
+        let pick = owl_kernels::driver::gguf::mmq2(GgmlTy::Q8_0, m, n);
+        let gvals = [
+            LaunchVal::Ptr(res.ptr(w_id)),
+            LaunchVal::Ptr(res.ptr(xq_id)),
+            LaunchVal::Ptr(res.ptr(out_id)),
+            LaunchVal::I32(n as i32),
+            LaunchVal::I32(m as i32),
+            LaunchVal::I32(k as i32),
+        ];
+        exec.launch(
+            &mut res,
+            OpId(owl_kernels::spec::NATIVE),
+            &f_g,
+            ops::GgufMmq2Q8_0J8::ENTRY,
+            pick.shape.grid,
+            pick.shape.block,
+            pick.shape.smem,
+            &gvals,
+        )
+        .expect("mmq2 发射");
+
+        // 双组 split-K（若该形状走它）：同一 CPU 参考再验一遍
+        let dual_ok = famg::mmq2_q8_0_dual_ok(GgmlTy::Q8_0, m, n, k);
+        let mut out_dual = Vec::new();
+        if dual_ok {
+            let f_d = exec
+                .load_aot(
+                    &mut res,
+                    ops::GgufMmq2Q8_0J8Dual::SRC,
+                    ops::GgufMmq2Q8_0J8Dual::ENTRY,
+                    OpId(owl_kernels::spec::NATIVE),
+                )
+                .expect("载 dual");
+            let out_dual_id = res.zeros(m_pad * n * 2).id;
+            let dvals = [
+                LaunchVal::Ptr(res.ptr(w_id)),
+                LaunchVal::Ptr(res.ptr(xq_id)),
+                LaunchVal::Ptr(res.ptr(out_dual_id)),
+                LaunchVal::I32(n as i32),
+                LaunchVal::I32(m as i32),
+                LaunchVal::I32(k as i32),
+            ];
+            let dsh = owl_kernels::driver::gguf::mmq2_q8_0_j8_dual(GgmlTy::Q8_0, m, n).shape;
+            exec.launch(
+                &mut res,
+                OpId(owl_kernels::spec::NATIVE),
+                &f_d,
+                ops::GgufMmq2Q8_0J8Dual::ENTRY,
+                dsh.grid,
+                dsh.block,
+                dsh.smem,
+                &dvals,
+            )
+            .expect("dual 发射");
+            res.stream.synchronize().expect("同步");
+            out_dual = res.take_u16(out_dual_id);
+        } else {
+            res.stream.synchronize().expect("同步");
+        }
+        let out = res.take_u16(out_id);
+        let mut h = 0xcbf29ce484222325u64;
+        for &b in &out[..m * n] {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        println!("[mmq2-ref] n={n} k={k} m={m}: out_hash={h:016x} dual_ok={dual_ok}");
+
+        // CPU 参考：Q8_0 解量化 × f16 激活（f32 累加）
+        let qk = 32usize;
+        let row_bytes = (k / qk) * 34;
+        let mut max_ref = 0f32;
+        let mut max_diff = 0f32;
+        let mut max_diff_dual = 0f32;
+        let mut worst = (0usize, 0usize);
+        for r in 0..n {
+            let row = &w_host[r * row_bytes..(r + 1) * row_bytes];
+            for t in 0..m {
+                let mut acc = 0f32;
+                for b in 0..(k / qk) {
+                    let off = b * 34;
+                    let d = half::f16::from_bits(u16::from_le_bytes([
+                        row[off],
+                        row[off + 1],
+                    ]))
+                    .to_f32();
+                    for jj in 0..qk {
+                        let q = row[off + 2 + jj] as i8 as f32;
+                        acc += x_host[t * k + b * qk + jj] * d * q;
+                    }
+                }
+                let got = half::f16::from_bits(out[t * n + r]).to_f32();
+                let diff = (got - acc).abs();
+                if acc.abs() > max_ref {
+                    max_ref = acc.abs();
+                }
+                if diff > max_diff {
+                    max_diff = diff;
+                    worst = (t, r);
+                }
+                if dual_ok {
+                    let got_d = half::f16::from_bits(out_dual[t * n + r]).to_f32();
+                    max_diff_dual = max_diff_dual.max((got_d - acc).abs());
+                }
+            }
+        }
+        let rel = max_diff / max_ref.max(1e-12);
+        let rel_dual = if dual_ok {
+            max_diff_dual / max_ref.max(1e-12)
+        } else {
+            0.0
+        };
+        println!("[mmq2-ref] n={n} k={k} m={m}: dual max|Δ|/max = {rel_dual:.3e}");
+        println!(
+            "[mmq2-ref] n={n} k={k} m={m}: max|Δ|/max = {rel:.3e} worst(t={},r={}) ref={max_ref:.3}",
+            worst.0,
+            worst.1
+        );
+        assert!(max_ref > 1e-3, "参考全零，测试数据无效");
+        assert!(
+            rel < 2e-2,
+            "n={n} k={k} m={m}: MMQ2 与 CPU 参考相对误差 {rel:.3e} > 2e-2"
+        );
+        assert!(
+            rel_dual < 2e-2,
+            "n={n} k={k} m={m}: MMQ2 dual 与 CPU 参考相对误差 {rel_dual:.3e} > 2e-2"
+        );
+    }
+}
+
+// ===========================================================================
+// **Q8_0 J=8 双组 split-K 台子**（I=32 × 2 K 半段 × 2 warp/组 = 4 warp/CTA）
+// 基线 = driver 现役单发（I=64 / 128 线程，config）；dual = 新入口（同一 driver 几何）。
+// 判据：① 输出对基线 <5e-3（分段 f32 求和改变加法序）；② 冷态 µs/GB/s。
+// ===========================================================================
+#[test]
+fn gguf_mmq2_q8_0_dual_cta_ab() {
+    let Some(ord) = owl_shared::env_reader::parse("OWL_TEST_DEVICE") else {
+        owl_shared::testkit::report::skip("OWL_TEST_DEVICE 未设");
+        return;
+    };
+    use owl_kernels::family::gguf as famg;
+    let mut res = TestRes::new(ord);
+    let mut exec = Exec::new();
+    let m = 4usize;
+    let f_q = exec
+        .load_aot(
+            &mut res,
+            ops::GgufMmq2QuantD4::SRC,
+            ops::GgufMmq2QuantD4::ENTRY,
+            OpId(owl_kernels::spec::NATIVE),
+        )
+        .expect("quant");
+    let f_base = exec
+        .load_aot(
+            &mut res,
+            ops::GgufMmq2Q8_0J8::SRC,
+            ops::GgufMmq2Q8_0J8::ENTRY,
+            OpId(owl_kernels::spec::NATIVE),
+        )
+        .expect("base");
+    let f_dual = exec
+        .load_aot(
+            &mut res,
+            ops::GgufMmq2Q8_0J8Dual::SRC,
+            ops::GgufMmq2Q8_0J8Dual::ENTRY,
+            OpId(owl_kernels::spec::NATIVE),
+        )
+        .expect("i32");
+    let flush_id = res.zeros(128 << 20).id;
+    let m_pad = famg::mmq2_xq_tokens(m);
+
+    for &(n, k) in &[
+        (2048usize, 4096usize),
+        (8192, 2048),
+        (2048, 512),
+        (512, 2048),
+        (4096, 2048),
+    ] {
+        let wb = weight_bytes(GgmlTy::Q8_0, n, k);
+        let w_host = fill_q8_0_weights_varied(n, k);
+        let x_host = fill_x_f16_varied(m, k);
+        let x_bytes: Vec<u8> = x_host
+            .iter()
+            .flat_map(|v| half::f16::from_f32(*v).to_le_bytes())
+            .collect();
+        let w_id = res.upload(&w_host).id;
+        let x_id = res.upload(&x_bytes).id;
+        let xq_id = res.zeros(famg::mmq2_xq_bytes(m, k)).id;
+        let qvals = [
+            LaunchVal::Ptr(res.ptr(x_id)),
+            LaunchVal::Ptr(res.ptr(xq_id)),
+            LaunchVal::I32(m_pad as i32),
+            LaunchVal::I32(m as i32),
+            LaunchVal::I32(k as i32),
+        ];
+        let (qg, qb) = famg::mmq2_quant_geom(m, k);
+        exec.launch(
+            &mut res,
+            OpId(owl_kernels::spec::NATIVE),
+            &f_q,
+            ops::GgufMmq2QuantD4::ENTRY,
+            qg,
+            qb,
+            0,
+            &qvals,
+        )
+        .expect("quant");
+        res.stream.synchronize().unwrap();
+
+        let base_out = res.zeros(m_pad * n * 2).id;
+        let pick = owl_kernels::driver::gguf::mmq2(GgmlTy::Q8_0, m, n);
+        let bvals = [
+            LaunchVal::Ptr(res.ptr(w_id)),
+            LaunchVal::Ptr(res.ptr(xq_id)),
+            LaunchVal::Ptr(res.ptr(base_out)),
+            LaunchVal::I32(n as i32),
+            LaunchVal::I32(m as i32),
+            LaunchVal::I32(k as i32),
+        ];
+        exec.launch(
+            &mut res,
+            OpId(owl_kernels::spec::NATIVE),
+            &f_base,
+            ops::GgufMmq2Q8_0J8::ENTRY,
+            pick.shape.grid,
+            pick.shape.block,
+            pick.shape.smem,
+            &bvals,
+        )
+        .expect("base");
+        res.stream.synchronize().unwrap();
+        let y_base = res.take_u16(base_out);
+
+        let i32_out = res.zeros(m_pad * n * 2).id;
+        let dvals = [
+            LaunchVal::Ptr(res.ptr(w_id)),
+            LaunchVal::Ptr(res.ptr(xq_id)),
+            LaunchVal::Ptr(res.ptr(i32_out)),
+            LaunchVal::I32(n as i32),
+            LaunchVal::I32(m as i32),
+            LaunchVal::I32(k as i32),
+        ];
+        let dsh = owl_kernels::driver::gguf::mmq2_q8_0_j8_dual(GgmlTy::Q8_0, m, n).shape;
+        exec.launch(
+            &mut res,
+            OpId(owl_kernels::spec::NATIVE),
+            &f_dual,
+            ops::GgufMmq2Q8_0J8Dual::ENTRY,
+            dsh.grid,
+            dsh.block,
+            dsh.smem,
+            &dvals,
+        )
+        .expect("i32");
+        res.stream.synchronize().unwrap();
+        let y_dual = res.take_u16(i32_out);
+        let mut max_ref = 0f32;
+        let mut max_diff = 0f32;
+        for i in 0..m * n {
+            let a = half::f16::from_bits(y_base[i]).to_f32();
+            let b = half::f16::from_bits(y_dual[i]).to_f32();
+            max_ref = max_ref.max(a.abs());
+            max_diff = max_diff.max((a - b).abs());
+        }
+        let rel = max_diff / max_ref.max(1e-12);
+        println!("[dual] n={n} k={k}: rel_base_diff={rel:.3e}");
+        assert!(max_ref > 1e-3, "输出全零");
+        assert!(rel < 5e-3, "dual vs base 相对差 {rel:.3e} > 5e-3");
+
+        let us_base = time_us_flush(&mut res, flush_id, 20, |res| {
+            exec.launch(
+                res,
+                OpId(owl_kernels::spec::NATIVE),
+                &f_base,
+                ops::GgufMmq2Q8_0J8::ENTRY,
+                pick.shape.grid,
+                pick.shape.block,
+                pick.shape.smem,
+                &bvals,
+            )
+            .expect("base");
+        });
+        let us_dual = time_us_flush(&mut res, flush_id, 20, |res| {
+            exec.launch(
+                res,
+                OpId(owl_kernels::spec::NATIVE),
+                &f_dual,
+                ops::GgufMmq2Q8_0J8Dual::ENTRY,
+                dsh.grid,
+                dsh.block,
+                dsh.smem,
+                &dvals,
+            )
+            .expect("i32");
+        });
+        println!(
+            "[dual] n={n} k={k}: base {:>6.2} µs ({:>4.0} GB/s) | i32 {:>6.2} µs ({:>4.0} GB/s) time {:+.1}%",
+            us_base,
+            wb as f64 / (us_base * 1e3),
+            us_dual,
+            wb as f64 / (us_dual * 1e3),
+            (us_dual / us_base - 1.0) * 100.0
+        );
+    }
+}
+
+// ===========================================================================
+// **Strata PAIR MMVQ 原型台子**（2026-12-22）
+//
+// 目标 = 生产 shared gate/up 的 `owl_mmq2_grp2_q8_0_j8`（n=512,k=2048,m=4，
+// 两张同形矩阵读同一份激活；生产 40 发/轮，nsys avg 10.5µs）。
+// A 臂 = 现役 owl MMQ2 group2（int8-MMA, mma.m16n8k16）；
+// B 臂 = 照抄 Strata `native_mmvq_pair`（Q8_0 dp4a MMVQ：grid=2*n_out，每块 1 行
+//        权重 × 4 token 列，4 warp 归约，f32 输出）。
+// 判据：① 输出对 A 的相对误差（激活量化布局不同，允许 int8 噪声）；
+//       ② 冷态单发 µs 与聚合 GB/s。
+// ===========================================================================
+#[test]
+fn gguf_mmvq_pair_proto_ab() {
+    let Some(ord) = owl_shared::env_reader::parse("OWL_TEST_DEVICE") else {
+        owl_shared::testkit::report::skip("OWL_TEST_DEVICE 未设");
+        return;
+    };
+    use owl_kernels::family::gguf as famg;
+    let mut res = TestRes::new(ord);
+    let mut exec = Exec::new();
+    let m = 4usize;
+    let (n, k) = (512usize, 2048usize);
+    let wb = weight_bytes(GgmlTy::Q8_0, n, k);
+    let w_host = fill_q8_0_weights_varied(n, k);
+    let x_host = fill_x_f16_varied(m, k);
+    let x_bytes: Vec<u8> = x_host
+        .iter()
+        .flat_map(|v| half::f16::from_f32(*v).to_le_bytes())
+        .collect();
+    let w0 = res.upload(&w_host).id;
+    let w1 = res.upload(&w_host).id; // 同形状第二张（值相同足够对拍/计时）
+    let x_id = res.upload(&x_bytes).id;
+    let flush_id = res.zeros(128 << 20).id;
+
+    // ---- 激活量化：两套布局 ----
+    // A: MMQ2 D4 布局（block_q8_1_mmq）
+    let m_pad = famg::mmq2_xq_tokens(m);
+    let xq_mmq = res.zeros(famg::mmq2_xq_bytes(m, k)).id;
+    // B: MMVQ q8_1 布局（block_q8_1，36B/32 值，[token][kblock]）
+    let q8_bytes = m * (k / 32) * 36;
+    let xq_q8 = res.zeros(q8_bytes).id;
+
+    let f_q_mmq = exec
+        .load_aot(
+            &mut res,
+            ops::GgufMmq2QuantD4::SRC,
+            ops::GgufMmq2QuantD4::ENTRY,
+            OpId(owl_kernels::spec::NATIVE),
+        )
+        .expect("mmq2 quant");
+    let f_q_act = exec
+        .load_aot(
+            &mut res,
+            ops::GgufQuantActF16::SRC,
+            ops::GgufQuantActF16::ENTRY,
+            OpId(owl_kernels::spec::NATIVE),
+        )
+        .expect("quant_act_f16");
+
+    let qm_vals = [
+        LaunchVal::Ptr(res.ptr(x_id)),
+        LaunchVal::Ptr(res.ptr(xq_mmq)),
+        LaunchVal::I32(m_pad as i32),
+        LaunchVal::I32(m as i32),
+        LaunchVal::I32(k as i32),
+    ];
+    let (qmg, qmb) = famg::mmq2_quant_geom(m, k);
+    exec.launch(
+        &mut res,
+        OpId(owl_kernels::spec::NATIVE),
+        &f_q_mmq,
+        ops::GgufMmq2QuantD4::ENTRY,
+        qmg,
+        qmb,
+        0,
+        &qm_vals,
+    )
+    .expect("mmq2 quant");
+
+    let qa_vals = [
+        LaunchVal::Ptr(res.ptr(x_id)),
+        LaunchVal::Ptr(res.ptr(xq_q8)),
+        LaunchVal::I32(k as i32),
+        LaunchVal::I32(k as i32),
+    ];
+    let (qag, qab) = famg::quant_act_geom(m, k);
+    exec.launch(
+        &mut res,
+        OpId(owl_kernels::spec::NATIVE),
+        &f_q_act,
+        ops::GgufQuantActF16::ENTRY,
+        qag,
+        qab,
+        0,
+        &qa_vals,
+    )
+    .expect("quant_act_f16");
+    res.stream.synchronize().unwrap();
+
+    // ---- A 臂：owl MMQ2 group2 ----
+    let f_grp = exec
+        .load_aot(
+            &mut res,
+            ops::GgufMmq2Grp2Q8_0J8::SRC,
+            ops::GgufMmq2Grp2Q8_0J8::ENTRY,
+            OpId(owl_kernels::spec::NATIVE),
+        )
+        .expect("owl grp2");
+    let out_arena = res.zeros(2 * m * n * 2).id;
+    let gvals = [
+        LaunchVal::Ptr(res.ptr(w0)),
+        LaunchVal::Ptr(res.ptr(w1)),
+        LaunchVal::Ptr(res.ptr(xq_mmq)),
+        LaunchVal::Ptr(res.ptr(out_arena)),
+        LaunchVal::I32(n as i32),
+        LaunchVal::I32(m as i32),
+        LaunchVal::I32(k as i32),
+        LaunchVal::I32(n as i32),
+    ];
+    let gsh = owl_kernels::driver::gguf::group_gemm(GgmlTy::Q8_0, m, n, 2).shape;
+    exec.launch(
+        &mut res,
+        OpId(owl_kernels::spec::NATIVE),
+        &f_grp,
+        ops::GgufMmq2Grp2Q8_0J8::ENTRY,
+        gsh.grid,
+        gsh.block,
+        gsh.smem,
+        &gvals,
+    )
+    .expect("grp2");
+    res.stream.synchronize().unwrap();
+    let y_base = res.take_u16(out_arena);
+
+    // ---- B 臂：Strata PAIR MMVQ ----
+    let f_pair = exec
+        .load_aot(
+            &mut res,
+            ops::GgufQ8_0PairM4F32::SRC,
+            ops::GgufQ8_0PairM4F32::ENTRY,
+            OpId(owl_kernels::spec::NATIVE),
+        )
+        .expect("pair");
+    let y0_id = res.zeros(m * n * 4).id;
+    let y1_id = res.zeros(m * n * 4).id;
+    let pvals = [
+        LaunchVal::Ptr(res.ptr(w0)),
+        LaunchVal::Ptr(res.ptr(w1)),
+        LaunchVal::Ptr(res.ptr(xq_q8)),
+        LaunchVal::Ptr(res.ptr(y0_id)),
+        LaunchVal::Ptr(res.ptr(y1_id)),
+        LaunchVal::I32(k as i32),
+        LaunchVal::I32(n as i32),
+    ];
+    let pgrid = (2 * n as u32, 1, 1);
+    exec.launch(
+        &mut res,
+        OpId(owl_kernels::spec::NATIVE),
+        &f_pair,
+        ops::GgufQ8_0PairM4F32::ENTRY,
+        pgrid,
+        (32, 4, 1),
+        0,
+        &pvals,
+    )
+    .expect("pair");
+    res.stream.synchronize().unwrap();
+    let y0_f32 = res.take_f32(y0_id);
+    let y1_f32 = res.take_f32(y1_id);
+
+    // 对拍：arena 第 z 段 [m,n] f16 vs pair 第 z 张 [m,n] f32
+    let mut max_ref = 0f32;
+    let mut max_diff = 0f32;
+    for z in 0..2 {
+        let seg = &y_base[z * m * n..(z + 1) * m * n];
+        let yf = if z == 0 { &y0_f32 } else { &y1_f32 };
+        for (idx, &bits) in seg.iter().enumerate() {
+            let a = half::f16::from_bits(bits).to_f32();
+            let b = yf[idx];
+            max_ref = max_ref.max(a.abs());
+            max_diff = max_diff.max((a - b).abs());
+        }
+    }
+    let rel = max_diff / max_ref.max(1e-12);
+    println!("[pair] rel_diff vs owl grp2 = {rel:.3e} (max_ref={max_ref:.3})");
+    assert!(max_ref > 1e-3, "参考全零");
+    assert!(rel < 5e-2, "pair vs grp2 相对差 {rel:.3e} > 5e-2");
+
+    // ---- 生产入口：PAIR f16 arena（同 owl grp2 参数/输出布局）----
+    let f_pair16 = exec
+        .load_aot(
+            &mut res,
+            ops::GgufMmq2Grp2Q8_0J8Mmvq::SRC,
+            ops::GgufMmq2Grp2Q8_0J8Mmvq::ENTRY,
+            OpId(owl_kernels::spec::NATIVE),
+        )
+        .expect("pair_f16");
+    let out16 = res.zeros(2 * m * n * 2).id;
+    let p16_vals = [
+        LaunchVal::Ptr(res.ptr(w0)),
+        LaunchVal::Ptr(res.ptr(w1)),
+        LaunchVal::Ptr(res.ptr(xq_q8)),
+        LaunchVal::Ptr(res.ptr(out16)),
+        LaunchVal::I32(n as i32),
+        LaunchVal::I32(m as i32),
+        LaunchVal::I32(k as i32),
+        LaunchVal::I32(n as i32),
+    ];
+    let p16_sh =
+        owl_kernels::driver::gguf::group_pair_q8_0(GgmlTy::Q8_0, m, n, 2).shape;
+    exec.launch(
+        &mut res,
+        OpId(owl_kernels::spec::NATIVE),
+        &f_pair16,
+        ops::GgufMmq2Grp2Q8_0J8Mmvq::ENTRY,
+        p16_sh.grid,
+        p16_sh.block,
+        p16_sh.smem,
+        &p16_vals,
+    )
+    .expect("pair_f16");
+    res.stream.synchronize().unwrap();
+    let y16 = res.take_u16(out16);
+    let mut md16 = 0f32;
+    for i in 0..2 * m * n {
+        let a = half::f16::from_bits(y_base[i]).to_f32();
+        let b = half::f16::from_bits(y16[i]).to_f32();
+        md16 = md16.max((a - b).abs());
+    }
+    let rel16 = md16 / max_ref.max(1e-12);
+    println!("[pair] f16 arena rel_diff vs owl grp2 = {rel16:.3e}");
+    assert!(rel16 < 5e-2, "pair_f16 vs grp2 相对差 {rel16:.3e} > 5e-2");
+
+    let us_grp = time_us_flush(&mut res, flush_id, 40, |res| {
+        exec.launch(
+            res,
+            OpId(owl_kernels::spec::NATIVE),
+            &f_grp,
+            ops::GgufMmq2Grp2Q8_0J8::ENTRY,
+            gsh.grid,
+            gsh.block,
+            gsh.smem,
+            &gvals,
+        )
+        .expect("grp2");
+    });
+    let us_pair = time_us_flush(&mut res, flush_id, 40, |res| {
+        exec.launch(
+            res,
+            OpId(owl_kernels::spec::NATIVE),
+            &f_pair,
+            ops::GgufQ8_0PairM4F32::ENTRY,
+            pgrid,
+            (32, 4, 1),
+            0,
+            &pvals,
+        )
+        .expect("pair");
+    });
+    let us_pair16 = time_us_flush(&mut res, flush_id, 40, |res| {
+        exec.launch(
+            res,
+            OpId(owl_kernels::spec::NATIVE),
+            &f_pair16,
+            ops::GgufMmq2Grp2Q8_0J8Mmvq::ENTRY,
+            p16_sh.grid,
+            p16_sh.block,
+            p16_sh.smem,
+            &p16_vals,
+        )
+        .expect("pair_f16");
+    });
+    let gbs = |us: f64| (2 * wb) as f64 / (us * 1e3);
+    println!(
+        "[pair] A owl grp2: {:>7.2} µs ({:>4.0} GB/s) | B Strata pair f32: {:>7.2} µs ({:>4.0} GB/s, {:+.1}%) | B2 f16 arena: {:>7.2} µs ({:>4.0} GB/s, {:+.1}%)",
+        us_grp,
+        gbs(us_grp),
+        us_pair,
+        gbs(us_pair),
+        (us_pair / us_grp - 1.0) * 100.0,
+        us_pair16,
+        gbs(us_pair16),
+        (us_pair16 / us_grp - 1.0) * 100.0
+    );
+}
+
+// ===========================================================================
+// **Q5_K J=8 双矩阵单发（qkv n1=8192 + z n2=4096）对拍 + 冷态台子**（2026-12-23）
+// 判据：① 与旧两发逐位相同（每 CTA 同一算术）；② 合并 grid 192 vs 两发 128+64。
+// ===========================================================================
+#[test]
+fn gguf_mmq2_q5k_pair_gate_bench() {
+    let Some(ord) = owl_shared::env_reader::parse("OWL_TEST_DEVICE") else {
+        owl_shared::testkit::report::skip("OWL_TEST_DEVICE 未设");
+        return;
+    };
+    use owl_kernels::family::gguf as famg;
+    let mut res = TestRes::new(ord);
+    let mut exec = Exec::new();
+    let m = 4usize;
+    let f_old = exec
+        .load_aot(
+            &mut res,
+            ops::GgufMmq2Q5KJ8::SRC,
+            ops::GgufMmq2Q5KJ8::ENTRY,
+            OpId(owl_kernels::spec::NATIVE),
+        )
+        .expect("载 q5k_j8");
+    let f_pair = exec
+        .load_aot(
+            &mut res,
+            ops::GgufMmq2Q5KPairLd::SRC,
+            ops::GgufMmq2Q5KPairLd::ENTRY,
+            OpId(owl_kernels::spec::NATIVE),
+        )
+        .expect("载 q5k_pair");
+    let flush_id = res.zeros(64 << 20).id;
+    let (n1, n2, k) = (8192usize, 4096usize, 2048usize);
+    let wb1 = weight_bytes(GgmlTy::Q5K, n1, k);
+    let wb2 = weight_bytes(GgmlTy::Q5K, n2, k);
+    let w1 = res.upload(&fill_q8_0_weights(wb1));
+    let w2 = res.upload(&fill_q8_0_weights(wb2));
+    let xq = res.upload(&fill_xq_mmq(famg::mmq2_xq_bytes(m, k)));
+    let out_old = res.zeros(famg::mmq2_xq_tokens(m) * (n1 + n2) * 2);
+    let out_pair = res.zeros(famg::mmq2_xq_tokens(m) * (n1 + n2) * 2);
+    // 旧链两发：分别写 out_old 的 [0..n1) 与 [n1..n1+n2)
+    let mut v1 = [
+        LaunchVal::Ptr(res.ptr(w1.id)),
+        LaunchVal::Ptr(res.ptr(xq.id)),
+        LaunchVal::Ptr(res.ptr(out_old.id)),
+        LaunchVal::I32(n1 as i32),
+        LaunchVal::I32(m as i32),
+        LaunchVal::I32(k as i32),
+    ];
+    let off2 = (n1 * 2) as u64;
+    let mut v2 = [
+        LaunchVal::Ptr(res.ptr(w2.id)),
+        LaunchVal::Ptr(res.ptr(xq.id)),
+        LaunchVal::Ptr(res.ptr(out_old.id) + off2),
+        LaunchVal::I32(n2 as i32),
+        LaunchVal::I32(m as i32),
+        LaunchVal::I32(k as i32),
+    ];
+    let p_old = owl_kernels::driver::gguf::mmq2(GgmlTy::Q5K, m, n1).shape;
+    let p_pair = owl_kernels::driver::gguf::mmq2_q5k_pair_ld(GgmlTy::Q5K, m, n1, n2).shape;
+    let v_pair = [
+        LaunchVal::Ptr(res.ptr(w1.id)),
+        LaunchVal::Ptr(res.ptr(w2.id)),
+        LaunchVal::Ptr(res.ptr(xq.id)),
+        LaunchVal::Ptr(res.ptr(out_pair.id)),
+        LaunchVal::I32(n1 as i32),
+        LaunchVal::I32(n2 as i32),
+        LaunchVal::I32(m as i32),
+        LaunchVal::I32(k as i32),
+    ];
+    // 参考：逐矩阵独立写连续缓冲（避免旧链按行 stride=n1 打包问题）
+    let ref1 = res.zeros(famg::mmq2_xq_tokens(m) * n1 * 2);
+    let ref2 = res.zeros(famg::mmq2_xq_tokens(m) * n2 * 2);
+    v1[2] = LaunchVal::Ptr(res.ptr(ref1.id));
+    v2[2] = LaunchVal::Ptr(res.ptr(ref2.id));
+    exec.launch(
+        &mut res,
+        OpId(owl_kernels::spec::NATIVE),
+        &f_old,
+        ops::GgufMmq2Q5KJ8::ENTRY,
+        p_old.grid,
+        p_old.block,
+        p_old.smem,
+        &v1,
+    )
+    .expect("old1");
+    let p_old2 = owl_kernels::driver::gguf::mmq2(GgmlTy::Q5K, m, n2).shape;
+    exec.launch(
+        &mut res,
+        OpId(owl_kernels::spec::NATIVE),
+        &f_old,
+        ops::GgufMmq2Q5KJ8::ENTRY,
+        p_old2.grid,
+        p_old2.block,
+        p_old2.smem,
+        &v2,
+    )
+    .expect("old2");
+    exec.launch(
+        &mut res,
+        OpId(owl_kernels::spec::NATIVE),
+        &f_pair,
+        ops::GgufMmq2Q5KPairLd::ENTRY,
+        p_pair.grid,
+        p_pair.block,
+        p_pair.smem,
+        &v_pair,
+    )
+    .expect("pair");
+    res.stream.synchronize().unwrap();
+    let a1 = res.take_u16(ref1.id);
+    let a2 = res.take_u16(ref2.id);
+    let b = res.take_u16(out_pair.id);
+    let mut nbit = 0usize;
+    for j in 0..m {
+        for i in 0..n1 {
+            let x = a1[j * n1 + i];
+            let y = b[j * (n1 + n2) + i];
+            if x != y {
+                nbit += 1;
+            }
+        }
+        for i in 0..n2 {
+            let x = a2[j * n2 + i];
+            let y = b[j * (n1 + n2) + n1 + i];
+            if x != y {
+                nbit += 1;
+            }
+        }
+    }
+    let us_old = time_us_flush(&mut res, flush_id, 20, |res| {
+        exec.launch(
+            res,
+            OpId(owl_kernels::spec::NATIVE),
+            &f_old,
+            ops::GgufMmq2Q5KJ8::ENTRY,
+            p_old.grid,
+            p_old.block,
+            p_old.smem,
+            &v1,
+        )
+        .expect("old1");
+        exec.launch(
+            res,
+            OpId(owl_kernels::spec::NATIVE),
+            &f_old,
+            ops::GgufMmq2Q5KJ8::ENTRY,
+            p_old2.grid,
+            p_old2.block,
+            p_old2.smem,
+            &v2,
+        )
+        .expect("old2");
+    });
+    let us_pair = time_us_flush(&mut res, flush_id, 20, |res| {
+        exec.launch(
+            res,
+            OpId(owl_kernels::spec::NATIVE),
+            &f_pair,
+            ops::GgufMmq2Q5KPairLd::ENTRY,
+            p_pair.grid,
+            p_pair.block,
+            p_pair.smem,
+            &v_pair,
+        )
+        .expect("pair");
+    });
+    println!(
+        "[q5k-pair] n1={n1} n2={n2} k={k} m={m}: nbit_diff={nbit} | old two-launch {:.2}µs | pair {:.2}µs ({:+.1}%)",
+        us_old,
+        us_pair,
+        (us_pair / us_old - 1.0) * 100.0
+    );
+    assert_eq!(nbit, 0, "pair vs old two-launch bit diff = {nbit}");
 }

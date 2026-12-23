@@ -24,6 +24,7 @@
 // ============================================================================
 
 #include <cuda_fp16.h>
+#include <math.h>
 
 #define OWL_W4G_WARPS 4
 #define OWL_W4G_LANES 32
@@ -296,5 +297,90 @@ extern "C" __global__ void owl_moe_expert_gemv_w4a16_gsrc_f16(
             }
         }
         __syncthreads();
+    }
+}
+
+/// **gate|up|SiLU 单发 GEMV（decode T=1 的 gsrc 档）**：与
+/// `gate gsrc GEMV + up gsrc GEMV + owl_silu_and_mul_f16` **逐位相同**。
+/// 同一个 warp 行先算 gate 再算 up（同一 `owl_w4g_lane_acc` 累加/归约序），
+/// lane0 用与 silu_mul 核相同的 f16 舍入 → f32 silu·up → f16 写入；
+/// x 行只 stage 一次、三发并一发（生产 decode 40 层/步）。
+extern "C" __global__ void owl_moe_expert_gemv_w4a16_gsrc_gu_silu_f16(
+    const __half* __restrict__ xe,        // [T, cols]（token 序，行由 src_row 取）
+    const float* __restrict__ off,        // [E+1]
+    const float* __restrict__ src_row,    // [n]（entry → token 行）
+    const unsigned char* __restrict__ wg, // [E*rows, cols/2]
+    const unsigned short* __restrict__ sg,
+    const unsigned* __restrict__ zg,
+    const unsigned char* __restrict__ wu,
+    const unsigned short* __restrict__ su,
+    const unsigned* __restrict__ zu,
+    const int n, const int rows, const int cols, const int groups, const int e,
+    const int rpw, __half* __restrict__ ye) {
+    extern __shared__ unsigned char xs_raw[];
+    __half* xs = reinterpret_cast<__half*>(xs_raw);
+
+    const int r = (int)blockIdx.y;
+    if (r >= n) return;
+    int lo = 0, hi = e;
+    while (lo + 1 < hi) {
+        const int mid = (lo + hi) >> 1;
+        if ((int)off[mid] <= r) lo = mid; else hi = mid;
+    }
+    const int ex = lo;
+    if ((float)r >= off[ex + 1]) return;
+
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    // qsplit == 1（driver 恒为 1）：4 warp × blockDim.y，每 warp 串行 rpw 行。
+    const int rows_per_cta = 4 * (int)blockDim.y * rpw;
+    const int row0 = (int)blockIdx.x * rows_per_cta;
+    const int stid = tid + (int)threadIdx.y * (int)blockDim.x;
+    const int snthreads = (int)(blockDim.x * blockDim.y);
+    {
+        const int rr = (int)src_row[r];
+        if (r >= 0 && (rr < 0 || rr >= n)) {
+            if (atomicAdd(&g_gsrc_bad_row, 1u) < 8u) {
+                printf("[moe-gsrc-gu] src_row 越界: r=%d val=%d (n=%d rows=%d cols=%d)\n",
+                       r, rr, n, rows, cols);
+            }
+            return;
+        }
+    }
+    owl_w4g_stage(xe + (size_t)(int)src_row[r] * cols, xs, cols, stid, snthreads);
+    __syncthreads();
+
+    const int row_local = (int)threadIdx.y * 4 + warp;
+    const int row_base = row0 + row_local * rpw;
+    for (int k = 0; k < rpw; ++k) {
+        const int row = row_base + k;
+        if (row >= rows) break;
+        const size_t bank_row = (size_t)ex * (size_t)rows + (size_t)row;
+        const unsigned* zrow_g =
+            zg + (size_t)ex * (size_t)((rows + 7) / 8) * (size_t)groups +
+            (size_t)(row >> 3) * (size_t)groups;
+        const unsigned* zrow_u =
+            zu + (size_t)ex * (size_t)((rows + 7) / 8) * (size_t)groups +
+            (size_t)(row >> 3) * (size_t)groups;
+        const int zshift = 4 * (row & 7);
+        float acc_g = owl_w4g_lane_acc(wg + bank_row * (size_t)(cols / 2),
+                                       sg + bank_row * (size_t)groups, zrow_g, xs, cols,
+                                       groups, lane, 0, 1, zshift);
+        float acc_u = owl_w4g_lane_acc(wu + bank_row * (size_t)(cols / 2),
+                                       su + bank_row * (size_t)groups, zrow_u, xs, cols,
+                                       groups, lane, 0, 1, zshift);
+#pragma unroll
+        for (int off2 = 16; off2 > 0; off2 >>= 1) {
+            acc_g += __shfl_down_sync(0xffffffffu, acc_g, off2);
+            acc_u += __shfl_down_sync(0xffffffffu, acc_u, off2);
+        }
+        if (lane == 0) {
+            const __half gh = __float2half(acc_g);
+            const __half uh = __float2half(acc_u);
+            const float g = __half2float(gh);
+            const float u = __half2float(uh);
+            ye[(size_t)r * rows + row] = __float2half((g / (1.0f + expf(-g))) * u);
+        }
     }
 }
