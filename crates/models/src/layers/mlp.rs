@@ -336,6 +336,61 @@ impl Mlp {
             .forward_g32_add_shared_silu(&both, routed, sg, sg_stride, sg_col)
     }
 
+    /// **GGUF Q8_0 shared MLP 单发融合**：`pair(gate/up) → silu·mul+MMQ2 D4 量化 → Q8_0 down`
+    /// （旧链：pair → `silu_and_mul` → `gguf.mmq2_quant_d4` → down）。
+    /// 仅当 pair 路径命中（Q8_0/N=2/m=4）且 down 命中 `GgufMmq2Q8_0J8Dual` 时返回 Some；
+    /// 否则返回 None（零节点），调用方保持原链。数值与旧链逐位同（fused quant 同式）。
+    pub(crate) fn forward_gate_up_down_gguf_q8_fused(
+        &self,
+        xs: &TensorOps,
+        ctx: &ForwardCtx,
+    ) -> Option<TensorOps> {
+        if self.act != MlpAct::Silu {
+            return None;
+        }
+        let sh = xs.shape();
+        if sh.len() != 2 || xs.dtype != crate::contract::Dtype::F16 {
+            return None;
+        }
+        let (m, k) = (sh[0], self.inter);
+        if k == 0 || !self.down_proj.gguf_q8_0_dual_prequant_eligible(
+            m, k, &ctx.env.gguf,
+        ) {
+            return None;
+        }
+        let (gp, up) = match (&self.gate_proj, &self.up_proj) {
+            (Some(g), Some(u)) => (g, u),
+            _ => return None,
+        };
+        let v = crate::layers::linear::gguf_group_gemm(&[gp, up], xs, &ctx.env.gguf)?;
+        if v.len() != 2 {
+            return None;
+        }
+        let (gate, up) = (&v[0], &v[1]);
+        if gate.dtype != crate::contract::Dtype::F16
+            || up.dtype != crate::contract::Dtype::F16
+            || gate.shape() != [m, k]
+            || up.shape() != [m, k]
+        {
+            return None;
+        }
+        use owl_kernels::family::gguf as famg;
+        let m_pad = famg::mmq2_xq_tokens(m);
+        let xq = TensorOps::call(crate::ops::SemanticKernel::GgufSiluMulQuantD4)
+            .arg(gate)
+            .arg(up)
+            .arg_i32(m_pad as i32)
+            .arg_i32(m as i32)
+            .arg_i32(k as i32)
+            .aux(&[m, k])
+            .with_shape(
+                crate::contract::Dtype::U8,
+                vec![k / famg::MMQ2_QK, m_pad * famg::MMQ2_Q8_1_BLOCK_BYTES],
+            );
+        self.down_proj
+            .forward_gguf_q8_0_dual_xq(&xq, m, k, &ctx.env.gguf)
+    }
+
     /// 只做 down（供 shared expert 的 g32 down 分流复用）。
     pub(crate) fn forward_down(&self, h: &TensorOps, ctx: &ForwardCtx) -> TensorOps {
         self.down_proj.forward(h, ctx)
@@ -355,6 +410,19 @@ impl Mlp {
     ) -> Option<TensorOps> {
         self.down_proj
             .forward_g32_add_shared(h, routed, sg, sg_stride, sg_col)
+    }
+
+    /// 同 [`Self::forward_down_add_shared`]，但 routed-first 参数序（K64 重叠档）。
+    pub(crate) fn forward_down_add_shared_rev(
+        &self,
+        h: &TensorOps,
+        routed: &TensorOps,
+        sg: &TensorOps,
+        sg_stride: usize,
+        sg_col: usize,
+    ) -> Option<TensorOps> {
+        self.down_proj
+            .forward_g32_add_shared_rev(h, routed, sg, sg_stride, sg_col)
     }
 }
 
@@ -393,6 +461,79 @@ mod tests {
         tmp_path, Src,
     };
     use std::collections::HashMap;
+
+    /// **GGUF shared MLP：silu·mul + MMQ2 D4 单发 vs 旧两发逐字节对拍**。
+    /// 输入/输出都含 f16 落点与补齐行（m=4, m_pad=8）；判据 = 整个 q8_1_mmq
+    /// 缓冲逐字节 0 差异（含 d4 与尾行 0）。
+    #[tokio::test]
+    async fn gpu_gguf_silu_mul_quant_matches_chain() {
+        use crate::contract::DeviceClient;
+        use crate::testkit::gpu_client;
+        if !crate::testkit::gpu_enabled() {
+            owl_shared::testkit::report::skip("OWL_TEST_DEVICE 未设");
+            return;
+        }
+        let (m, k) = (4usize, 512usize);
+        let m_pad = owl_kernels::family::gguf::mmq2_xq_tokens(m);
+        let f16b = |v: &[f32]| -> Vec<u8> {
+            v.iter()
+                .flat_map(|x| half::f16::from_f32(*x).to_le_bytes())
+                .collect()
+        };
+        let g: Vec<f32> = (0..m * k)
+            .map(|i| ((i as f32) * 0.017).sin() * 1.7 - 0.2)
+            .collect();
+        let u: Vec<f32> = (0..m * k)
+            .map(|i| ((i as f32) * 0.023 + 0.4).cos() * 0.9)
+            .collect();
+        let gate = TensorOps::from_host(Dtype::F16, vec![m, k], &f16b(&g));
+        let up = TensorOps::from_host(Dtype::F16, vec![m, k], &f16b(&u));
+        let shape = vec![
+            k / owl_kernels::family::gguf::MMQ2_QK,
+            m_pad * owl_kernels::family::gguf::MMQ2_Q8_1_BLOCK_BYTES,
+        ];
+        let fused = TensorOps::call(crate::ops::SemanticKernel::GgufSiluMulQuantD4)
+            .arg(&gate)
+            .arg(&up)
+            .arg_i32(m_pad as i32)
+            .arg_i32(m as i32)
+            .arg_i32(k as i32)
+            .aux(&[m, k])
+            .with_shape(Dtype::U8, shape.clone());
+        let act = TensorOps::call(crate::ops::SemanticKernel::SiluAndMul)
+            .aux(&[m * k])
+            .arg(&gate)
+            .arg(&up)
+            .arg_usize(m * k)
+            .with_shape(Dtype::F16, vec![m, k]);
+        let chain = TensorOps::call(crate::ops::SemanticKernel::GgufMmq2QuantD4)
+            .arg(&act)
+            .arg_i32(m_pad as i32)
+            .arg_i32(m as i32)
+            .arg_i32(k as i32)
+            .aux(&[m, k])
+            .with_shape(Dtype::U8, shape);
+        async fn harvest_u8(
+            face: &mut impl DeviceClient,
+            t: &TensorOps,
+        ) -> Vec<u8> {
+            let n: usize = t.shape().iter().product();
+            let bytes = crate::interpreters::eval_ops(t.step(), face)
+                .await
+                .expect("eval");
+            let mut buf = vec![0u8; n];
+            face.dtoh(&bytes, &mut buf).await.expect("dtoh");
+            buf
+        }
+        let mut gpu = gpu_client().await;
+        let a = harvest_u8(&mut gpu, &fused).await;
+        let b = harvest_u8(&mut gpu, &chain).await;
+        let diffs = a.iter().zip(&b).filter(|(x, y)| x != y).count();
+        assert_eq!(a.len(), b.len());
+        assert_eq!(diffs, 0, "fused vs silu_and_mul→quant 差异字节 {diffs}");
+        eprintln!("[gguf-silu-quant] {k}×m{m}/m_pad{m_pad}: 差异字节 0/{}", a.len());
+        gpu.close().await.expect("server 关机");
+    }
 
     /// **shared expert 的 TP 规则 = 单源**（2026-12-17 复核）：
     /// `with_replicated_tp()` 只改 `Linear.tp_role` 一处 —— 运行面的 AR 判定

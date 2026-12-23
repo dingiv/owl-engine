@@ -132,6 +132,8 @@ pub(crate) fn gguf_quant_gemm(
     arms: &crate::env::GgufEnv,
     // **激活量化缓存的宿主**（`None` = 本调用点不参与复用，例如 lm_head 单发）。
     act_ctx: Option<&crate::module::ForwardCtx<'_>>,
+    // GGUF 臂的 `scale·silu` epilogue（HC down；只接 Q8_0 MMVQ）
+    scale_silu: Option<f32>,
 ) -> TensorOps {
     // 形状律:xs = [.., in](空形状 = 声明失守 ⇒ **毒化**,不 panic)
     if xs.shape().is_empty() {
@@ -152,20 +154,6 @@ pub(crate) fn gguf_quant_gemm(
     // 现在改成:在 f16 激活上做**一次块级 gather**(m×k×2B 拷贝 ≈ 20 µs),
     // 置换后与普通层**完全同路** ⇒ 臂集不再分叉(各臂的门原样适用)。
     // bf16 档仍走既有 tiled 量化折叠(不新增 bf16 gather 臂)。
-    let permuted;
-    let (xs, col_index) = match col_index {
-        Some(t) if xs.dtype == Dtype::F16 => {
-            permuted = TensorOps::call(SemanticKernel::GgufGatherCols)
-                .arg(xs)
-                .arg(&t.decl())
-                .arg_i32(m as i32)
-                .arg_i32(k as i32)
-                .aux(&[m, k])
-                .with_shape(Dtype::F16, xs.shape().to_vec());
-            (&permuted, None)
-        }
-        other => (xs, other),
-    };
     // **m ≤ 8 verify GEMM 已试并撤回**（2026-12-13 W17 负结果）：
     // 自写"一个 warp 一行权重 × m 行"的 MMVQ 扩展档（`gguf_gemm_m8.cu`）在
     // **台子上**比"逐行 MMVQ × m"省 25~57%，但台子的对照基座本身是错的
@@ -180,7 +168,7 @@ pub(crate) fn gguf_quant_gemm(
     // (llama.cpp)对 cuBLAS 的 66,而且**省掉"权重→f16 解量化"那 10.4%**
     // (设计 §21.2)。`OWL_GGUF_MMQ2=0` 一键回退。
     // **大权重档把 mmq2 的 m 门槛降到 2**（2026-12-13 W21）：depth=1 的 verify
-    // 是 m=2，落在 `MMQ2_SMALL_M(4)` 以下 ⇒ MMVQ 按 `grid.y=m` **每 token 各读
+    // 是 m=2，落在 `MMQ2_SMALL_M(3)` 以下 ⇒ MMVQ 按 `grid.y=m` **每 token 各读
     // 一遍权重**。对 `output.weight`（Q6_K 508 M 元素 = 340 MB）这一遍就是
     // 0.46 ms ⇒ m=2 白读 340 MB。而 `hc_*_up`（2 M 元素、grid 仅 32 列 CTA）
     // 是**延迟受限**，降门槛更慢（实测 12.21→12.98 ms）⇒ 只放"够大"的权重。
@@ -189,10 +177,16 @@ pub(crate) fn gguf_quant_gemm(
     } else {
         owl_kernels::family::gguf::mmq2_ok(ty, m, out_dim, k)
     };
+    let col_tiled_ok = col_index.is_some()
+        && xs.dtype == Dtype::F16
+        && matches!(
+            owl_kernels::family::gguf::mmq2_quant_entry_for_act(ty, false),
+            Some(owl_kernels::family::gguf::MMQ2_QUANT_D4)
+        );
     if m >= GGUF_MMQ2_MIN_M.min(if mmq2_ready && out_dim * k >= GGUF_MMQ2_BIG_ELEMS { 2 } else { GGUF_MMQ2_MIN_M })
         // 激活 ∈ {F16, BF16}(BF16 = DFlash2 草稿域;量化手有 `*_bf16` 变体)
         && matches!(xs.dtype, Dtype::F16 | Dtype::BF16)
-        && col_index.is_none()
+        && (col_index.is_none() || col_tiled_ok)
         && arms.mmq2
         && mmq2_ready
         // **反饥饿闸**（W27，2026-12-13）：CTA 数 < 16 的形状一颗 CTA 只能抽
@@ -202,28 +196,59 @@ pub(crate) fn gguf_quant_gemm(
     {
         use owl_kernels::family::gguf as famg;
         let bf16 = xs.dtype == Dtype::BF16;
-        let quant = match famg::mmq2_quant_entry_for_act(ty, bf16) {
-            Some(famg::MMQ2_QUANT_DS4) => SemanticKernel::GgufMmq2QuantDs4,
-            Some(famg::MMQ2_QUANT_DS4_BF16) => SemanticKernel::GgufMmq2QuantDs4Bf16,
-            Some(famg::MMQ2_QUANT_D4_BF16) => SemanticKernel::GgufMmq2QuantD4Bf16,
-            _ => SemanticKernel::GgufMmq2QuantD4,
+        let (quant, arm_id) = match famg::mmq2_quant_entry_for_act(ty, bf16) {
+            Some(famg::MMQ2_QUANT_DS4) => (SemanticKernel::GgufMmq2QuantDs4, 2u8),
+            Some(famg::MMQ2_QUANT_DS4_BF16) => (SemanticKernel::GgufMmq2QuantDs4Bf16, 3u8),
+            Some(famg::MMQ2_QUANT_D4_BF16) => (SemanticKernel::GgufMmq2QuantD4Bf16, 4u8),
+            _ => (SemanticKernel::GgufMmq2QuantD4, 5u8),
+        };
+        let quant = if col_index.is_some() {
+            SemanticKernel::GgufMmq2QuantD4Tiled
+        } else {
+            quant
         };
         // 激活 → q8_1_mmq([k/128][token] × 144B;展平成 U8 二秩)
         // 行向 = **m_pad**(ceil(m/J)·J;尾行由量化核写 0)——
         // 见 `family::gguf::mmq2_xq_tokens`:核每 tile 无条件读 J 行,
         // 按 m 铺缓冲会让最后一个 k 块的尾 tile 越界读。
         let m_pad = famg::mmq2_xq_tokens(m);
-        let xq = TensorOps::call(quant)
-            .arg(xs)
-            .arg_i32(m_pad as i32)
-            .arg_i32(m as i32)
-            .arg_i32(k as i32)
-            .aux(&[m, k])
-            .with_shape(
-                Dtype::U8,
-                vec![k / famg::MMQ2_QK, m_pad * famg::MMQ2_Q8_1_BLOCK_BYTES],
-            );
-        return TensorOps::call(SemanticKernel::GgufMmq2)
+        let build_xq = || {
+            let call = TensorOps::call(quant).arg(xs);
+            let call = match col_index {
+                Some(t) => call.arg(&t.decl()),
+                None => call,
+            };
+            call.arg_i32(m_pad as i32)
+                .arg_i32(m as i32)
+                .arg_i32(k as i32)
+                .aux(&[m, k])
+                .with_shape(
+                    Dtype::U8,
+                    vec![k / famg::MMQ2_QK, m_pad * famg::MMQ2_Q8_1_BLOCK_BYTES],
+                )
+        };
+        // **mmq2 布局的跨投影复用**：同一 `xs`（典型 = GDN `in_proj_qkv` 与
+        // `in_proj_z`，均为 Q5_K/DS4）只需量化一次。旧代码只缓存 MMVQ 的 q8_1，
+        // 这两发各量化一次（每层白付 1 发 + 一次 ABI 缓冲）。arm_id 用 2..5
+        // 与 MMVQ 的 0/1 隔离，避免两种布局混用。
+        let cacheable = col_index.is_none() && m <= 16;
+        let xq = match act_ctx.filter(|_| cacheable) {
+            Some(c) => match c.gguf_q8_get(xs, m, k, arm_id) {
+                Some(hit) => hit,
+                None => {
+                    let q = build_xq();
+                    c.gguf_q8_put(xs, m, k, arm_id, &q);
+                    q
+                }
+            },
+            None => build_xq(),
+        };
+        let kernel = if famg::mmq2_q8_0_dual_ok(ty, m, out_dim, k) {
+            SemanticKernel::GgufMmq2Q8_0J8Dual
+        } else {
+            SemanticKernel::GgufMmq2
+        };
+        return TensorOps::call(kernel)
             .arg(&w.decl())
             .arg(&xq)
             .arg_i32(out_dim as i32)
@@ -232,6 +257,20 @@ pub(crate) fn gguf_quant_gemm(
             .aux(&[ty.code() as usize, m, out_dim])
             .with_shape(Dtype::F16, vec![m, out_dim]);
     }
+    let permuted;
+    let (xs, col_index) = match col_index {
+        Some(t) if xs.dtype == Dtype::F16 => {
+            permuted = TensorOps::call(SemanticKernel::GgufGatherCols)
+                .arg(xs)
+                .arg(&t.decl())
+                .arg_i32(m as i32)
+                .arg_i32(k as i32)
+                .aux(&[m, k])
+                .with_shape(Dtype::F16, xs.shape().to_vec());
+            (&permuted, None)
+        }
+        other => (xs, other),
+    };
     // **dequant + cuBLAS 臂**(W-2d;llama.cpp 的 prefill 正路 —— 见设计 §十九)
     //
     // 形态(与上游同构):把权重按**行窗**反量化成 f16 scratch,再逐窗 cuBLAS
@@ -437,16 +476,28 @@ pub(crate) fn gguf_quant_gemm(
     } else {
         SemanticKernel::GgufGemm
     };
-    TensorOps::call(gemm)
-        .arg(&w.decl())
-        .arg(&xq)
-        .arg_i32(m as i32)
-        .arg_i32(out_dim as i32)
-        .arg_i32(k as i32)
-        .arg_i32(k as i32)
-        .arg_i32(0)
-        .arg_i32(out_dim as i32)
-        .aux(&[ty.code() as usize, m, out_dim])
+    let fuse_ss = matches!(gemm, SemanticKernel::GgufGemm)
+        && ty == GgmlTy::Q8_0
+        && scale_silu.is_some();
+    let call = if fuse_ss {
+        TensorOps::call(SemanticKernel::GgufGemmScaleSilu)
+    } else {
+        TensorOps::call(gemm)
+    }
+    .arg(&w.decl())
+    .arg(&xq)
+    .arg_i32(m as i32)
+    .arg_i32(out_dim as i32)
+    .arg_i32(k as i32)
+    .arg_i32(k as i32)
+    .arg_i32(0)
+    .arg_i32(out_dim as i32);
+    let call = if fuse_ss {
+        call.arg_f32(scale_silu.unwrap_or(1.0))
+    } else {
+        call
+    };
+    call.aux(&[ty.code() as usize, m, out_dim])
         .with_shape(Dtype::F16, vec![m, out_dim])
 }
 
@@ -495,6 +546,74 @@ pub(crate) fn gguf_group_gemm(
         return None;
     }
     use owl_kernels::family::gguf as famg;
+    let n_mats = ls.len();
+    // **PAIR MMVQ（Strata native_mmvq_pair 照抄）**：Q8_0、N=2、m=4、F16 激活，
+    // 走 MMVQ q8_1 布局（36B/32 值，按 token 行）。
+    if xs.dtype == Dtype::F16 && famg::mmq2_grp2_pair_ok(ty, m, n, k, n_mats) {
+        let xq_row = k / 32 * crate::formats::gguf::Q8_1_BLOCK_BYTES;
+        let xq = TensorOps::call(SemanticKernel::GgufQuantActF16)
+            .arg(xs)
+            .arg_i32(k as i32)
+            .arg_i32(k as i32)
+            .aux(&[m, k])
+            .with_shape(Dtype::U8, vec![m, xq_row]);
+        let mut call = TensorOps::call(SemanticKernel::GgufMmq2GroupPair);
+        for l in ls {
+            call = call.arg(&l.w.decl());
+        }
+        let out = call
+            .arg(&xq)
+            .arg_i32(n as i32)
+            .arg_i32(m as i32)
+            .arg_i32(k as i32)
+            .arg_i32(n as i32)
+            .aux(&[ty.code() as usize, m, n, n_mats])
+            .with_shape(Dtype::F16, vec![n_mats * m, n]);
+        return Some(
+            (0..n_mats)
+                .map(|z| out.slice_view(z * m * n, vec![m, n]))
+                .collect(),
+        );
+    }
+    // **Q8_0 组2 + CTA 内双组 split-K**（verify 的 shared gate|up：grid 16→32）
+    if ty == GgmlTy::Q8_0
+        && n_mats == 2
+        && famg::mmq2_q8_0_dual_ok(GgmlTy::Q8_0, m, n, k)
+        && matches!(xs.dtype, Dtype::F16 | Dtype::BF16)
+    {
+        let bf16 = xs.dtype == Dtype::BF16;
+        let quant = match famg::mmq2_quant_entry_for_act(ty, bf16)? {
+            famg::MMQ2_QUANT_D4 => SemanticKernel::GgufMmq2QuantD4,
+            famg::MMQ2_QUANT_D4_BF16 => SemanticKernel::GgufMmq2QuantD4Bf16,
+            _ => return None,
+        };
+        let m_pad = famg::mmq2_xq_tokens(m);
+        let xq = TensorOps::call(quant)
+            .arg(xs)
+            .arg_i32(m_pad as i32)
+            .arg_i32(m as i32)
+            .arg_i32(k as i32)
+            .aux(&[m, k])
+            .with_shape(
+                Dtype::U8,
+                vec![k / famg::MMQ2_QK, m_pad * famg::MMQ2_Q8_1_BLOCK_BYTES],
+            );
+        let out = TensorOps::call(SemanticKernel::GgufMmq2Grp2Q8_0J8Dual)
+            .arg(&ls[0].w.decl())
+            .arg(&ls[1].w.decl())
+            .arg(&xq)
+            .arg_i32(n as i32)
+            .arg_i32(m as i32)
+            .arg_i32(k as i32)
+            .arg_i32(n as i32)
+            .aux(&[ty.code() as usize, m, n, n_mats])
+            .with_shape(Dtype::F16, vec![n_mats * m, n]);
+        return Some(
+            (0..n_mats)
+                .map(|z| out.slice_view(z * m * n, vec![m, n]))
+                .collect(),
+        );
+    }
     // 激活 → q8_1_mmq：**组内只做一次**（这正是组批的另一半收益）。
     let bf16 = xs.dtype == Dtype::BF16;
     let quant = famg::mmq2_quant_entry_for_act(ty, bf16)?;
@@ -515,7 +634,6 @@ pub(crate) fn gguf_group_gemm(
             Dtype::U8,
             vec![k / famg::MMQ2_QK, m_pad * famg::MMQ2_Q8_1_BLOCK_BYTES],
         );
-    let n_mats = ls.len();
     // 输出 arena：`[N·m, n]`，第 z 段 = 第 z 张（核内按 `zt·m·n` 偏移）。
     // **不把 arena 当 `.arg` 传**：输出块由装配器按 `O` 槽追加（`t_out`），
     // 传成第 4 个父依赖会让 lower 的 T 槽数对不上（2026-12-13 实测：
@@ -539,6 +657,88 @@ pub(crate) fn gguf_group_gemm(
         (0..n_mats)
             .map(|z| out.slice_view(z * m * n, vec![m, n]))
             .collect(),
+    )
+}
+
+/// **Q5_K 双矩阵单发（同激活，打包行输出）**：GDN `in_proj_qkv` + `in_proj_z`
+/// 专用。两张矩阵均满足单发 mmq2 资格（Q5_K / 同 k / 无列序与 epilogue）时，
+/// 用一发 `owl_mmq2_q5k_pair_ld_f16` 算完，输出 `[m, n1+n2]`（前 n1 列=qkv、
+/// 后 n2 列=z）；调用方按 Merged 臂同款从尾段 narrow 出 z。
+/// 每个 CTA 与单发 `owl_mmq2_q5k_j8` 逐指令同（仅多 CTA 级选矩阵分支）⇒ 逐位同。
+pub(crate) fn gguf_q5k_pair_ld_gemm(
+    a: &Linear,
+    b: &Linear,
+    xs: &TensorOps,
+    arms: &crate::env::GgufEnv,
+) -> Option<TensorOps> {
+    use owl_kernels::family::gguf as famg;
+    if !arms.mmq2 || a.gguf_ty != Some(GgmlTy::Q5K) || b.gguf_ty != Some(GgmlTy::Q5K) {
+        return None;
+    }
+    if a.in_dim != b.in_dim
+        || a.gguf_col_index.is_some()
+        || b.gguf_col_index.is_some()
+        || a.quant_group.is_some()
+        || b.quant_group.is_some()
+        || a.out_dt.is_some()
+        || b.out_dt.is_some()
+    {
+        return None;
+    }
+    if !matches!(xs.dtype, Dtype::F16 | Dtype::BF16) {
+        return None;
+    }
+    let sh = xs.shape();
+    let k = *sh.last()?;
+    if a.in_dim != k || sh.is_empty() {
+        return None;
+    }
+    let m: usize = sh[..sh.len() - 1].iter().product::<usize>().max(1);
+    let (n1, n2) = (a.out_dim, b.out_dim);
+    let single_ok = |n: usize| -> bool {
+        let big = n.saturating_mul(k) >= GGUF_MMQ2_BIG_ELEMS;
+        let ready = if big && m >= 2 {
+            famg::mmq2_ok_any_m(GgmlTy::Q5K, m, n, k)
+        } else {
+            famg::mmq2_ok(GgmlTy::Q5K, m, n, k)
+        };
+        let floor = GGUF_MMQ2_MIN_M.min(if ready && big { 2 } else { GGUF_MMQ2_MIN_M });
+        m >= floor && ready && !gguf_mmq2_cta_starved(m, n)
+    };
+    if !single_ok(n1)
+        || !single_ok(n2)
+        || !famg::mmq2_q5k_pair_ok(GgmlTy::Q5K, m, n1, n2, k)
+    {
+        return None;
+    }
+    let bf16 = xs.dtype == Dtype::BF16;
+    let quant = match famg::mmq2_quant_entry_for_act(GgmlTy::Q5K, bf16)? {
+        famg::MMQ2_QUANT_DS4 => SemanticKernel::GgufMmq2QuantDs4,
+        famg::MMQ2_QUANT_DS4_BF16 => SemanticKernel::GgufMmq2QuantDs4Bf16,
+        _ => return None,
+    };
+    let m_pad = famg::mmq2_xq_tokens(m);
+    let xq = TensorOps::call(quant)
+        .arg(xs)
+        .arg_i32(m_pad as i32)
+        .arg_i32(m as i32)
+        .arg_i32(k as i32)
+        .aux(&[m, k])
+        .with_shape(
+            Dtype::U8,
+            vec![k / famg::MMQ2_QK, m_pad * famg::MMQ2_Q8_1_BLOCK_BYTES],
+        );
+    Some(
+        TensorOps::call(SemanticKernel::GgufMmq2Q5KPairLd)
+            .arg(&a.w.decl())
+            .arg(&b.w.decl())
+            .arg(&xq)
+            .arg_i32(n1 as i32)
+            .arg_i32(n2 as i32)
+            .arg_i32(m as i32)
+            .arg_i32(k as i32)
+            .aux(&[GgmlTy::Q5K.code() as usize, m, n1, n2])
+            .with_shape(Dtype::F16, vec![m, n1 + n2]),
     )
 }
 
@@ -860,6 +1060,63 @@ impl Linear {
         )
     }
 
+    /// 同 [`Self::forward_g32_add_shared`]，但参数序 routed-first（图求值顺序：
+    /// routed 分支先于 `xs`，供 K64 CPU-bridge 重叠把 shared gate_up 插在
+    /// routed hit 与 combine wait 之间；同一 tile body/逐位同）。
+    pub(crate) fn forward_g32_add_shared_rev(
+        &self,
+        xs: &TensorOps,
+        routed: &TensorOps,
+        sg: &TensorOps,
+        sg_stride: usize,
+        sg_col: usize,
+    ) -> Option<TensorOps> {
+        let (q, s, z) = self.g32_bank_tensors()?;
+        let sh = xs.shape();
+        if sh.len() != 2 || sh[1] != self.in_dim || xs.dtype != Dtype::F16 {
+            return None;
+        }
+        let m = sh[0];
+        let gemm = match self.dense_decode_arm {
+            DenseDecodeArm::AllM => true,
+            DenseDecodeArm::Gemm8 => m <= 8,
+            DenseDecodeArm::None => false,
+        };
+        let rs = routed.shape();
+        let gs = sg.shape();
+        if !gemm
+            || rs.len() != 2
+            || rs[0] != m
+            || rs[1] != self.out_dim
+            || routed.dtype != Dtype::F16
+            || gs.len() != 2
+            || gs[0] != m
+            || gs[1] != sg_stride
+            || sg_col >= sg_stride
+            || sg.dtype != Dtype::F32
+        {
+            return None;
+        }
+        let groups = self.in_dim / 32;
+        Some(
+            TensorOps::call(SemanticKernel::DenseGemmW4a16G32AddSharedRevF16)
+                .arg(routed)
+                .arg(xs)
+                .arg(&q)
+                .arg(&s)
+                .arg(&z)
+                .arg_i32(m as i32)
+                .arg_i32(self.out_dim as i32)
+                .arg_i32(self.in_dim as i32)
+                .arg_i32(groups as i32)
+                .arg(sg)
+                .arg_i32(sg_stride as i32)
+                .arg_i32(sg_col as i32)
+                .aux(&[m, self.out_dim, self.in_dim, groups])
+                .with_shape(Dtype::F16, vec![m, self.out_dim]),
+        )
+    }
+
     /// **A 现算 silu 档**（2026-12-15）：`xs` = gate_up 的**打包输出** `[m, 2·in_dim]`
     /// （gate 半区在前、up 半区在后），down GEMM 的 A staging 现算
     /// `f16(silu(g)·u)` ⇒ 省掉 `silu_and_mul_merged` 一发（每层 −1 节点）。
@@ -1112,6 +1369,197 @@ impl Linear {
     ///
     /// ⚠️ 量化臂（g32 / W8A16 / W4 marlin）**不声明 `w`** ⇒ 本函数只对 f16 臂
     /// 有意义，量化层调它只能拿到未声明槽（毒化）。需要“本层权重在不在”
+    /// **GGUF Q8_0 down 的预量化激活快路**：判据与 `gguf_quant_gemm` 的 mmq2 臂逐条同源
+    /// （仅当它确实会选 `GgufMmq2Q8_0J8Dual` 且权重母输入可由调用方直接给出 xq）。
+    pub(crate) fn gguf_q8_0_dual_prequant_eligible(
+        &self,
+        m: usize,
+        k: usize,
+        arms: &crate::env::GgufEnv,
+    ) -> bool {
+        use owl_kernels::family::gguf as famg;
+        if self.gguf_ty != Some(GgmlTy::Q8_0)
+            || self.in_dim != k
+            || self.gguf_col_index.is_some()
+            || !arms.mmq2
+        {
+            return false;
+        }
+        let ty = GgmlTy::Q8_0;
+        let mmq2_ready = if self.out_dim.saturating_mul(k) >= GGUF_MMQ2_BIG_ELEMS && m >= 2 {
+            famg::mmq2_ok_any_m(ty, m, self.out_dim, k)
+        } else {
+            famg::mmq2_ok(ty, m, self.out_dim, k)
+        };
+        let min_m = GGUF_MMQ2_MIN_M.min(
+            if mmq2_ready && self.out_dim * k >= GGUF_MMQ2_BIG_ELEMS {
+                2
+            } else {
+                GGUF_MMQ2_MIN_M
+            },
+        );
+        m >= min_m
+            && mmq2_ready
+            && !gguf_mmq2_cta_starved(m, self.out_dim)
+            && famg::mmq2_q8_0_dual_ok(ty, m, self.out_dim, k)
+    }
+
+    /// **GGUF Q8_0 MMVQ + scale_silu 的预量化激活资格**：与 `gguf_quant_gemm`
+    /// 的 MMVQ 臂（m<8、无列序表、Q8_0、epilogue 已挂）逐条同源。
+    pub(crate) fn gguf_q8_0_scale_silu_prequant_eligible(
+        &self,
+        m: usize,
+        k: usize,
+        arms: &crate::env::GgufEnv,
+    ) -> bool {
+        let _ = arms;
+        self.gguf_ty == Some(GgmlTy::Q8_0)
+            && self.in_dim == k
+            && self.gguf_col_index.is_none()
+            && (1..GGUF_TILE_MIN_M).contains(&m)
+            && self.marlin_scale_silu_applies(m)
+            && gguf_mmq2_cta_starved(m, self.out_dim)
+    }
+
+    /// 用**已经量化的 MMVQ q8_1 xq**（`[m, k/32×36B]`）直接发 `GgufGemmScaleSilu`。
+    pub(crate) fn forward_gguf_q8_0_scale_silu_xq(
+        &self,
+        xq: &TensorOps,
+        m: usize,
+        k: usize,
+        arms: &crate::env::GgufEnv,
+    ) -> Option<TensorOps> {
+        if !self.gguf_q8_0_scale_silu_prequant_eligible(m, k, arms) {
+            return None;
+        }
+        let scale = self.marlin_scale_silu?;
+        let want = vec![m, k / 32 * 36];
+        if xq.shape() != want.as_slice() || xq.dtype != Dtype::U8 {
+            return None;
+        }
+        Some(
+            TensorOps::call(SemanticKernel::GgufGemmScaleSilu)
+                .arg(&self.w.decl())
+                .arg(xq)
+                .arg_i32(m as i32)
+                .arg_i32(self.out_dim as i32)
+                .arg_i32(k as i32)
+                .arg_i32(k as i32)
+                .arg_i32(0)
+                .arg_i32(self.out_dim as i32)
+                .arg_f32(scale)
+                .aux(&[GgmlTy::Q8_0.code() as usize, m, self.out_dim])
+                .with_shape(Dtype::F16, vec![m, self.out_dim]),
+        )
+    }
+
+    /// 用**已经量化的 MMQ2 D4 xq**（`[k/128][m_pad]×144B`）直接发 `GgufMmq2Q8_0J8Dual`。
+    pub(crate) fn forward_gguf_q8_0_dual_xq(
+        &self,
+        xq: &TensorOps,
+        m: usize,
+        k: usize,
+        arms: &crate::env::GgufEnv,
+    ) -> Option<TensorOps> {
+        use owl_kernels::family::gguf as famg;
+        if !self.gguf_q8_0_dual_prequant_eligible(m, k, arms) {
+            return None;
+        }
+        let m_pad = famg::mmq2_xq_tokens(m);
+        let want = vec![
+            k / famg::MMQ2_QK,
+            m_pad * famg::MMQ2_Q8_1_BLOCK_BYTES,
+        ];
+        if xq.shape() != want.as_slice() || xq.dtype != Dtype::U8 {
+            return None;
+        }
+        Some(
+            TensorOps::call(SemanticKernel::GgufMmq2Q8_0J8Dual)
+                .arg(&self.w.decl())
+                .arg(xq)
+                .arg_i32(self.out_dim as i32)
+                .arg_i32(m as i32)
+                .arg_i32(k as i32)
+                .aux(&[GgmlTy::Q8_0.code() as usize, m, self.out_dim])
+                .with_shape(Dtype::F16, vec![m, self.out_dim]),
+        )
+    }
+
+    /// **GGUF Q6_K HC up+mix 单核资格**（2026-12-23）：只接 Q6_K、k=256、
+    /// `out_dim == 4h`、m≤8 的 HC 低秩 up；其它形状回落旧链。
+    pub(crate) fn gguf_hc_up_mix_q6k_eligible(
+        &self,
+        m: usize,
+        h: usize,
+        k: usize,
+        arms: &crate::env::GgufEnv,
+    ) -> bool {
+        self.gguf_ty == Some(GgmlTy::Q6K)
+            && arms.mmq2
+            && self.in_dim == k
+            && self.out_dim == 4 * h
+            && k == 256
+            && h > 0
+            && h.is_multiple_of(32)
+            && (1..=8).contains(&m)
+            && self.gguf_col_index.is_none()
+            && self.out_dt.is_none()
+            && self.quant_group.is_none()
+    }
+
+    /// **HC up(Q6_K)+mix+inject+xq 单核**（2026-12-23）。返回 `None` = 资格不符，
+    /// 调用方回落旧链（不静默改语义）。
+    pub(crate) fn forward_gguf_hc_up_mix_q6k(
+        &self,
+        low: &TensorOps,
+        normed: &TensorOps,
+        winj: &TensorOps,
+        inj: &TensorOps,
+        xq: &TensorOps,
+        m: usize,
+        h: usize,
+        k: usize,
+        arms: &crate::env::GgufEnv,
+    ) -> Option<TensorOps> {
+        if !self.gguf_hc_up_mix_q6k_eligible(m, h, k, arms) {
+            return None;
+        }
+        let want_low = vec![m, k];
+        let want_xn = vec![m, 4 * h];
+        let want_winj = vec![4, 4 * h];
+        let want_inj = vec![4, m];
+        let want_xq = vec![m, h / 32 * 36];
+        if low.dtype != Dtype::F16
+            || normed.dtype != Dtype::F16
+            || winj.dtype != Dtype::F16
+            || inj.dtype != Dtype::F16
+            || xq.dtype != Dtype::U8
+            || low.shape() != want_low.as_slice()
+            || normed.shape() != want_xn.as_slice()
+            || winj.shape() != want_winj.as_slice()
+            || inj.shape() != want_inj.as_slice()
+            || xq.shape() != want_xq.as_slice()
+        {
+            return None;
+        }
+        Some(
+            TensorOps::call(SemanticKernel::GgufHcUpMixQ6K)
+                // 先 normed（其生产者写 normed_xq）再 low（down 读 normed_xq）：
+                // 解释器按参数顺序求值，顺序反了会读未写 xq。
+                .arg(normed)
+                .arg(low)
+                .arg(&self.w.decl())
+                .arg(winj)
+                .arg(inj)
+                .arg(xq)
+                .arg_i32(m as i32)
+                .arg_i32(h as i32)
+                .arg_i32(k as i32)
+                .aux(&[m, h])
+                .with_shape(Dtype::F16, vec![m, h]),
+        )
+    }
+
     /// **GGUF 块权重的行前缀打分**（`[spec] mtp_head_rows` 的 GGUF 臂；2026-12-14）。
     ///
     /// 只把 `out_dim` 换成 `rows_prefix`（行序 = token id 序 ⇒ 输出下标直接是真 id）；
@@ -1138,6 +1586,7 @@ impl Linear {
             self.in_dim,
             self.gguf_col_index.as_ref(),
             arms,
+            None,
             None,
         ))
     }
@@ -1637,8 +2086,12 @@ impl Linear {
     /// 2026-12-12：旧实现还要排除「m=1 的 g32 GEMV 档」（那条臂的 silu 折在
     /// GEMV epilogue 里）。GEMV 档已按「一个权重一个核」删掉 ⇒ HC down 现在
     /// **任何 m 都走 marlin** ⇒ epilogue 恒适用（`_t` 保留形参供调用方口径）。
-    pub(crate) fn marlin_scale_silu_applies(&self, _t: usize) -> bool {
-        self.marlin_scale_silu.is_some() && self.quant_group.is_some() && self.zs.is_some()
+    pub(crate) fn marlin_scale_silu_applies(&self, t: usize) -> bool {
+        (self.marlin_scale_silu.is_some() && self.quant_group.is_some() && self.zs.is_some())
+            || (self.marlin_scale_silu.is_some()
+                && matches!(self.gguf_ty, Some(GgmlTy::Q8_0))
+                && self.gguf_col_index.is_none()
+                && t < GGUF_TILE_MIN_M)
     }
 
     /// ctx 无关前向(Embedding::lm_head_matmul 复用;臂集由调用方显式传入)。
@@ -1977,6 +2430,7 @@ impl Linear {
                 self.gguf_col_index.as_ref(),
                 arms,
                 act_ctx,
+                self.marlin_scale_silu,
             );
         }
         // ---- W4A8 × AWQ 臂(S2):激活量化 → a8 GEMM ----
@@ -3158,6 +3612,58 @@ mod gguf_grp_tests {
         assert!(!gguf_mmq2_cta_starved(16, 512));
         assert!(!gguf_mmq2_cta_starved(64, 128));
         assert!(!gguf_mmq2_cta_starved(32, 2048));
+    }
+
+    /// 同层两个 GGUF Linear 吃同一 xs（b/a、k/v）时，公共 xq 缓存应只留一发
+    /// `gguf.quant_act_f16`（否则 `grid.y=m` 每次重读权重 + 每次重量化）。
+    #[test]
+    fn gguf_xq_cache_hits_within_layer() {
+        use crate::module::ForwardCtx;
+        fn collect_quant(t: &TensorOps, seen: &mut std::collections::HashSet<u64>, n: &mut usize) {
+            if !seen.insert(t.id) { return; }
+            if let crate::ops::Op::Call { op, .. } = &t.op {
+                if op.op_id().0.to_string() == "gguf.quant_act_f16" { *n += 1; }
+            }
+            for p in &t.parents { collect_quant(p, seen, n); }
+        }
+        let b = Linear::new("in_proj_b", 32, 2048, QuantPlan::Gguf(GgmlTy::Q8_0));
+        let a = Linear::new("in_proj_a", 32, 2048, QuantPlan::Gguf(GgmlTy::Q8_0));
+        let xs = TensorOps::zeros(Dtype::F16, vec![4, 2048]);
+        let ctx = ForwardCtx::minimal(4);
+        let env = crate::env::GgufEnv::default();
+        let yb = b.forward_inner_cached(&xs, &env, Some(&ctx));
+        let ya = a.forward_inner_cached(&xs, &env, Some(&ctx));
+        let mut seen = std::collections::HashSet::new();
+        let mut n = 0usize;
+        collect_quant(&yb, &mut seen, &mut n);
+        collect_quant(&ya, &mut seen, &mut n);
+        assert_eq!(n, 1, "同 xs 的 b/a 应命中同一发 quant_act（实得 {n}）");
+    }
+
+    /// 同层两个 **mmq2** Linear 吃同一 xs（GDN `in_proj_qkv` + `in_proj_z`，
+    /// 都是 Q5_K）时，DS4 激活量化缓存应只留一发 `gguf.mmq2_quant_ds4`。
+    #[test]
+    fn gguf_mmq2_xq_cache_hits_within_layer() {
+        use crate::module::ForwardCtx;
+        fn collect_quant(t: &TensorOps, seen: &mut std::collections::HashSet<u64>, n: &mut usize) {
+            if !seen.insert(t.id) { return; }
+            if let crate::ops::Op::Call { op, .. } = &t.op {
+                if op.op_id().0.to_string() == "gguf.mmq2_quant_ds4" { *n += 1; }
+            }
+            for p in &t.parents { collect_quant(p, seen, n); }
+        }
+        let qkv = Linear::new("in_proj_qkv", 8192, 2048, QuantPlan::Gguf(GgmlTy::Q5K));
+        let z = Linear::new("in_proj_z", 4096, 2048, QuantPlan::Gguf(GgmlTy::Q5K));
+        let xs = TensorOps::zeros(Dtype::F16, vec![4, 2048]);
+        let ctx = ForwardCtx::minimal(4);
+        let env = crate::env::GgufEnv::default();
+        let yq = qkv.forward_inner_cached(&xs, &env, Some(&ctx));
+        let yz = z.forward_inner_cached(&xs, &env, Some(&ctx));
+        let mut seen = std::collections::HashSet::new();
+        let mut n = 0usize;
+        collect_quant(&yq, &mut seen, &mut n);
+        collect_quant(&yz, &mut seen, &mut n);
+        assert_eq!(n, 1, "同 xs 的 qkv/z 应命中同一发 mmq2 ds4 量化（实得 {n}）");
     }
 
     /// **k/v 组资格**（2026-12-13 W24）：512×2048 Q8_0、m=4 必须过门。

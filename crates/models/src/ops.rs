@@ -204,6 +204,8 @@ pub enum SemanticKernel {
     MoeExpertGemvW4a16F16,
     /// GEMV 的 A 行映射版（gather 折进 decode；src_row F32）
     MoeExpertGemvW4a16GsrcF16,
+    /// decode T=1：gate|up|SiLU 单发 gsrc GEMV（逐位同 gsrc×2+silu_mul）
+    MoeExpertGemvW4a16GsrcGuSiluF16,
     /// 同上，scale = F16（dense g32 bank；HC down 小矩阵）
     MoeExpertGemvW4a16F16Scale,
     /// HC down 专用：单 expert、无 off
@@ -221,6 +223,8 @@ pub enum SemanticKernel {
     /// **同上 + add_shared_gated epilogue**（F2b；MoE shared-down 专用，
     /// 逐位等于 `dense_gemm → cast_16 → add_shared_gated` 旧链）
     DenseGemmW4a16G32AddSharedF16,
+    /// 同上，routed-first 参数序（图求值顺序：routed 分支先于 h）
+    DenseGemmW4a16G32AddSharedRevF16,
     /// **同上 + A 现算 silu**（`hiddens` 吃 gate_up 打包输出 [T,2I]）：
     /// 逐位等于 `silu_and_mul_merged → add_shared` 旧链，但少一发
     DenseGemmW4a16G32AddSharedSiluF16,
@@ -277,6 +281,8 @@ pub enum SemanticKernel {
     MoeWaitFlagU32,
     /// graph 内发布 CPU-miss 请求（host-mapped req/ids/x）
     MoeCpuPublish,
+    /// 静态桥单波前端：plan + publish + slot_ids 三合一（2026-12-22）
+    MoePagedBridgeFrontF32,
     /// graph 内等待 CPU 完成（done >= req，动态 target）
     MoeCpuWaitU32,
     /// prefill CPU share：每层动态挑最省的非驻留专家进 cpu_flag / stream_list
@@ -315,12 +321,17 @@ pub enum SemanticKernel {
     HcMixGate,
     /// HC mix_gate + inject 合流（2026-12-09；segment 0 额外写 [HC,T] 标量表）
     HcMixGateInject,
+    HcMixGateInjectQuant,
     /// **HC up（g32）+ mix 单核**（F3）：up fragment 不落盘，逐位等价旧两发
     HcUpMix,
     /// **HC combine4 + 4-stream norm_concat 单核**（F1a）
     HcCombineNorm,
     /// 4-stream group RMSNorm×(1+w) 直接写 [T,4H]
     HcNormConcat,
+    /// 同上 + q8_1 侧输出（HC down 预量化）
+    HcNormConcatQuant,
+    /// 4-stream combine+norm + q8_1 侧输出
+    HcCombineNormQuant,
     /// 4-stream `stream[c]+block_out*injection[c]` 单核
     HcCombine,
     /// verify 设备端 greedy 接受：target×drafts → `m/bonus/emitted`
@@ -577,6 +588,10 @@ pub enum SemanticKernel {
     /// 块型住 `aux[0]`(ggml 型码)→ driver 经 `family::gguf::entry_for` 单一
     /// 映射拾取入口(H3:逐型一条准入声明)
     GgufGemm,
+    /// **GGUF Q8_0 MMVQ + scale_silu epilogue**（HC down）
+    GgufGemmScaleSilu,
+    /// Q8_0 MMVQ + scale·silu（CTA 内双 K 半段；HC down verify）
+    GgufGemmScaleSiluKs2,
     /// **GGUF 专家 GEMM（槽间接 MMVQ）**（2026-12-13）：Qwen4 routed expert 的
     /// 逐 entry 形态 —— `weights` = 槽 bank（逐槽整块）、`slot_of_entry` 给
     /// entry→槽、激活 = dispatch 序 q8_1。块型住 `aux[0]`（ggml 型码）。
@@ -624,6 +639,14 @@ pub enum SemanticKernel {
     /// **GGUF int8-MMA MMQ**(W-2f;head 版 llama.cpp):权重块字节直读 +
     /// q8_1_mmq 激活 → f16 —— 走 `mma.sync.m16n8k16.s8`(sm80+ int8 张量核)
     GgufMmq2,
+    /// Q8_0 J=8 双组 split-K（I=32×2 K 半段，单发）
+    GgufMmq2Q8_0J8Dual,
+    /// Q5_K J=8 双矩阵单发（同激活，打包行输出）
+    GgufMmq2Q5KPairLd,
+    /// Q8_0 J=8 组2 + CTA 内双组 split-K（同激活，arena 输出）
+    GgufMmq2Grp2Q8_0J8Dual,
+    /// HC up(Q6_K)+mix+inject+q8_1 侧输出 单核（2026-12-23）
+    GgufHcUpMixQ6K,
     /// **GGUF 异构组批 GEMM**（2026-12-13 W26）：同 (型,k) 同激活、n 各不同
     /// （QSA q|k|v）。aux = `[ty, m, k, max_n, n_mats]`。
     GgufMmq2GroupHetero,
@@ -631,10 +654,16 @@ pub enum SemanticKernel {
     /// **同一份** `xq`（k/v、gate/up 就是这种），一发算出 → arena `[N·m, n]`
     /// 的第 z 行段。aux = `[ty, m, n, n_mats]`；调用方按行段 `slice_view` 取回。
     GgufMmq2Group,
+    /// Q8_0 N=2/m=4 PAIR MMVQ（Strata native_mmvq_pair 照抄）
+    GgufMmq2GroupPair,
     /// 同上:**激活量化** f16 → `block_q8_1_mmq`(DS4 布局;Q4_K/Q5_K)
     GgufMmq2QuantDs4,
     /// 同上(D4 布局;Q8_0/Q6_K)
     GgufMmq2QuantD4,
+    /// 同上(D4 + 内维列序 gather 折叠)
+    GgufMmq2QuantD4Tiled,
+    /// silu(gate)⊙up + MMQ2 D4 量化单发（shared MLP）
+    GgufSiluMulQuantD4,
     /// MMQ2 激活量化(BF16 入;DFlash2 草稿线 2026-10-21)
     GgufMmq2QuantDs4Bf16,
     /// MMQ2 激活量化(BF16 入;D4)
@@ -761,6 +790,9 @@ impl SemanticKernel {
             SemanticKernel::DenseGemmW4a16G32AddSharedF16 => {
                 "elems.dense_gemm_w4a16_g32_add_shared_f16"
             }
+            SemanticKernel::DenseGemmW4a16G32AddSharedRevF16 => {
+                "elems.dense_gemm_w4a16_g32_add_shared_rev_f16"
+            }
             SemanticKernel::DenseGemmW4a16G32AddSharedSiluF16 => {
                 "elems.dense_gemm_w4a16_g32_add_shared_silu_f16"
             }
@@ -787,6 +819,9 @@ impl SemanticKernel {
             }
             SemanticKernel::MoeExpertGemvW4a16F16 => "elems.moe_expert_gemv_w4a16_f16",
             SemanticKernel::MoeExpertGemvW4a16GsrcF16 => "elems.moe_expert_gemv_w4a16_gsrc_f16",
+            SemanticKernel::MoeExpertGemvW4a16GsrcGuSiluF16 => {
+                "elems.moe_expert_gemv_w4a16_gsrc_gu_silu_f16"
+            }
             SemanticKernel::MoeExpertGemvW4a16F16Scale => {
                 "elems.moe_expert_gemv_w4a16_f16scale_f16"
             }
@@ -812,6 +847,7 @@ impl SemanticKernel {
             SemanticKernel::MoePagedPlanF32 => "elems.moe_paged_plan_f32",
             SemanticKernel::MoeWaitFlagU32 => "elems.moe_wait_flag_u32",
             SemanticKernel::MoeCpuPublish => "elems.moe_cpu_publish_f32",
+            SemanticKernel::MoePagedBridgeFrontF32 => "elems.moe_paged_bridge_front_f32",
             SemanticKernel::MoeCpuWaitU32 => "elems.moe_cpu_wait_u32",
             SemanticKernel::MoePagedSelectCpuF32 => "elems.moe_paged_select_cpu_f32",
             SemanticKernel::MoePagedPrefillPublish => "elems.moe_paged_prefill_publish_f32",
@@ -832,9 +868,12 @@ impl SemanticKernel {
             SemanticKernel::HcInject => "elems.hc_inject_f16",
             SemanticKernel::HcMixGate => "elems.hc_mix_gate_f16",
             SemanticKernel::HcMixGateInject => "elems.hc_mix_gate_inject_f16",
+            SemanticKernel::HcMixGateInjectQuant => "elems.hc_mix_gate_inject_quant_f16",
             SemanticKernel::HcUpMix => "elems.hc_up_mix_f16",
             SemanticKernel::HcCombineNorm => "elems.hc_combine_norm_f16",
             SemanticKernel::HcNormConcat => "elems.hc_norm_concat_f16",
+            SemanticKernel::HcNormConcatQuant => "elems.hc_norm_concat_quant_f16",
+            SemanticKernel::HcCombineNormQuant => "elems.hc_combine_norm_quant_f16",
             SemanticKernel::HcCombine => "elems.hc_combine4_f16",
             SemanticKernel::SpecAcceptGreedy => "spec.accept_greedy",
             SemanticKernel::GemmI8wA8TcMtF16 => "elems.gemm_i8w_a8_tc_mt_f16",
@@ -963,6 +1002,8 @@ impl SemanticKernel {
             SemanticKernel::GgufQuantActF16 => "gguf.quant_act_f16",
             SemanticKernel::GgufQuantActBf16 => "gguf.quant_act_bf16",
             SemanticKernel::GgufGemm => "gguf.gemm",
+            SemanticKernel::GgufGemmScaleSilu => "gguf.gemm_scale_silu",
+            SemanticKernel::GgufGemmScaleSiluKs2 => "gguf.gemm_scale_silu_ks2",
             SemanticKernel::GgufExpertGemm => "gguf.expert_gemm",
             SemanticKernel::GgufExpertGemmEntry => "gguf.expert_gemm_entry",
             SemanticKernel::GgufExpertGemmDisp => "gguf.expert_gemm_disp",
@@ -980,10 +1021,17 @@ impl SemanticKernel {
             SemanticKernel::GgufGemmSmem => "gguf.gemm_smem",
             SemanticKernel::GgufMmq => "gguf.mmq",
             SemanticKernel::GgufMmq2 => "gguf.mmq2",
+            SemanticKernel::GgufMmq2Q8_0J8Dual => "gguf.mmq2_q8_0_j8_dual",
+            SemanticKernel::GgufMmq2Q5KPairLd => "gguf.mmq2_q5k_pair_ld",
+            SemanticKernel::GgufMmq2Grp2Q8_0J8Dual => "gguf.group_q8_0_dual",
+            SemanticKernel::GgufHcUpMixQ6K => "gguf.hc_up_mix_q6k_f16",
             SemanticKernel::GgufMmq2Group => "gguf.group_gemm",
+            SemanticKernel::GgufMmq2GroupPair => "gguf.group_pair_q8_0",
             SemanticKernel::GgufMmq2GroupHetero => "gguf.group_hetero",
             SemanticKernel::GgufMmq2QuantDs4 => "gguf.mmq2_quant_ds4",
             SemanticKernel::GgufMmq2QuantD4 => "gguf.mmq2_quant_d4",
+            SemanticKernel::GgufMmq2QuantD4Tiled => "gguf.mmq2_quant_d4_tiled",
+            SemanticKernel::GgufSiluMulQuantD4 => "gguf.silu_mul_quant_mmq2_d4",
             SemanticKernel::GgufMmq2QuantDs4Bf16 => "gguf.mmq2_quant_ds4_bf16",
             SemanticKernel::GgufMmq2QuantD4Bf16 => "gguf.mmq2_quant_d4_bf16",
             SemanticKernel::GgufCvtRange => "gguf.dequant_range",

@@ -1997,6 +1997,82 @@ pub fn moe_expert_gemv_w4a16_gsrc(
         .with_shape(Dtype::F16, vec![n, rows])
 }
 
+/// **decode T=1 的 gate|up|SiLU 单发 gsrc GEMV**：与
+/// `gate gsrc + up gsrc + silu_mul` **逐位相同**（同一累加/归约序 + 同 f16 舍入）。
+#[allow(clippy::too_many_arguments)]
+pub fn moe_expert_gemv_w4a16_gsrc_gu_silu(
+    xe: &TensorOps,
+    off: &TensorOps,
+    src_row: &TensorOps,
+    wg: &TensorOps,
+    sg: &TensorOps,
+    zg: &TensorOps,
+    wu: &TensorOps,
+    su: &TensorOps,
+    zu: &TensorOps,
+    n: usize,
+    rows: usize,
+    cols: usize,
+    experts: usize,
+) -> TensorOps {
+    let bad = |detail: String| TensorOps::poisoned(Dtype::F16, vec![n, rows], detail);
+    if !cols.is_multiple_of(32) || !rows.is_multiple_of(8) {
+        return bad(format!(
+            "moe_expert_gemv_w4a16_gsrc_gu_silu: cols % 32 与 rows % 8 必须为 0，得 {cols}/{rows}"
+        ));
+    }
+    let groups = cols / 32;
+    let want_w = [experts * rows, cols / 2];
+    let want_s = [experts * rows, groups];
+    let want_z = [experts * rows.div_ceil(8), groups];
+    for (name, w, s, z) in [("gate", wg, sg, zg), ("up", wu, su, zu)] {
+        if w.dtype != Dtype::U8 || s.dtype != Dtype::BF16 || z.dtype != Dtype::U32 {
+            return bad(format!(
+                "moe_expert_gemv_w4a16_gsrc_gu_silu: {name} dtype 必须是 U8/BF16/U32，得到 {:?}/{:?}/{:?}",
+                w.dtype, s.dtype, z.dtype
+            ));
+        }
+        if w.shape() != want_w || s.shape() != want_s || z.shape() != want_z {
+            return bad(format!(
+                "moe_expert_gemv_w4a16_gsrc_gu_silu: {name} bank 形状不符（w {:?}/{:?}, s {:?}/{:?}, zp {:?}/{:?}）",
+                w.shape(), want_w, s.shape(), want_s, z.shape(), want_z
+            ));
+        }
+    }
+    if xe.shape().len() != 2 || xe.shape()[1] != cols {
+        return bad(format!(
+            "moe_expert_gemv_w4a16_gsrc_gu_silu: xe {:?} 末维必须是 cols={cols}",
+            xe.shape()
+        ));
+    }
+    if src_row.shape() != [n] || src_row.dtype() != Dtype::F32 {
+        return bad(format!(
+            "moe_expert_gemv_w4a16_gsrc_gu_silu: src_row {:?}/{:?} 必须是 [n] F32",
+            src_row.shape(),
+            src_row.dtype()
+        ));
+    }
+    let rpw = owl_kernels::driver::elems::gemv_w4a16_rpw(cols, n, rows);
+    TensorOps::call(SemanticKernel::MoeExpertGemvW4a16GsrcGuSiluF16)
+        .arg(xe)
+        .arg(off)
+        .arg(src_row)
+        .arg(wg)
+        .arg(sg)
+        .arg(zg)
+        .arg(wu)
+        .arg(su)
+        .arg(zu)
+        .arg_i32(n as i32)
+        .arg_i32(rows as i32)
+        .arg_i32(cols as i32)
+        .arg_i32(groups as i32)
+        .arg_i32(experts as i32)
+        .arg_i32(rpw as i32)
+        .aux(&[n, rows, cols, groups, experts])
+        .with_shape(Dtype::F16, vec![n, rows])
+}
+
 /// **MoE expert GEMV**（decode 形态；与 grouped GEMM 同语义同 bank 布局）。
 ///
 /// 每个 dispatch 行做一次单 token GEMV —— decode 时每个 expert 通常只有

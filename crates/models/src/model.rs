@@ -193,14 +193,18 @@ pub trait CausalModel: Send + Sync {
         false
     }
 
+    /// **spec fold 是否按 4 层一组提交**（Qwen4 快路；默认 false = 逐层）。
+    fn fold_group4(&self) -> bool {
+        false
+    }
+
     fn embed(&self) -> &Embedding;
     fn num_layers(&self) -> usize;
     fn vocab_size(&self) -> usize;
     fn logits_vocab(&self) -> usize;
-    /// **turn 末热度档落盘**（P0，2026-12-13）：有 paged experts 且开了
-    /// `[store.moe] heat_dump` 的模型在这里把累积路由热度写成 STRP。
+    /// **turn 末专家缓存诊断**（只读探针；无任何文件 I/O）：
     /// 默认 no-op；不改变 forward / 图。失败由调用方记 WARN，不杀 turn。
-    fn flush_expert_profile(&self) -> Result<(), ModelError> {
+    fn log_expert_cache_diag(&self) -> Result<(), ModelError> {
         Ok(())
     }
     fn forward(&self, ids: &TensorOps, ctx: &ForwardCtx) -> TensorOps;

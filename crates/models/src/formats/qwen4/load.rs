@@ -376,11 +376,8 @@ fn build_awq_mtp<S: crate::module::WeightSource + crate::module::PlanTable>(
         quant: mtp_quant,
         experts: cfg.text.moe.num_experts,
         slots: cfg.text.moe.num_experts, // K=E：全驻留
-        // **MTP 的槽序 = 专家序**（2026-12-17 复核）：`..base.clone()` 会把
-        // trunk 的 `ranks`（profile）带进来，而 K=E 运行面按 expert id 直接
-        // 寻址槽 bank ⇒ 播种按热度序 = 读错专家（只伤草稿 AL，不伤最终文本，
-        // 但仍是静默错）。MTP 全驻留，热度放置没有意义 ⇒ 显式清掉。
-        rank: None,
+        active_slots: cfg.text.moe.num_experts,
+        // MTP 的槽序 = 专家序；全驻留且不参与自适应换槽。
         adaptive: crate::layers::qwen4::moe::paged::AdaptiveCfg {
             enabled: false,
             swaps: 0,
@@ -1874,6 +1871,7 @@ mod gguf_gpu {
             page: TensorOps::zeros(Dtype::U32, vec![e]),
             stat: PagedStat {
                 tensor: TensorOps::zeros(Dtype::U32, vec![PagedStat::host_words(e)]),
+                dev: None,
                 host: 0,
                 experts: e,
             },
@@ -2371,6 +2369,82 @@ mod gguf_gpu {
                 let diffs = got.iter().zip(&want).filter(|(a, b)| a != b).count();
                 eprintln!("[gguf-gu] layer {layer} src_row 非恒等: 差异字节 {diffs}");
                 assert_eq!(diffs, 0, "layer {layer}: gsrc 臂不逐位相等（{diffs} 字节）");
+            }
+            // 臂③：**同槽 grouped（weight-reuse）**——route 有重复槽号，
+            // 与旧四发（off 分段派发）逐位相同。生产 verify T=4 的 route 就是
+            // 非降且可重复（一个专家被多 token 命中）。
+            {
+                let route = [0usize, 0, 2, 2];
+                let route_bytes: Vec<u8> =
+                    route.iter().flat_map(|v| (*v as f32).to_le_bytes()).collect();
+                let route_t = TensorOps::from_host(Dtype::F32, vec![n], &route_bytes);
+                let off_group: Vec<u8> = [0usize, 2, 2, 4, 4]
+                    .iter()
+                    .flat_map(|v| (*v as f32).to_le_bytes())
+                    .collect();
+                let off_group_t =
+                    TensorOps::from_host(Dtype::F32, vec![n + 1], &off_group);
+                let got_t = crate::layers::qwen4::moe::expert_gemm::expert_gguf_gemm_gu_entry(
+                    &gate_bank,
+                    &up_bank,
+                    efg.ty,
+                    &route_t,
+                    None,
+                    &xq,
+                    n,
+                    n,
+                    rows,
+                    k,
+                    k,
+                    n,
+                );
+                let got = harvest_u8(&mut gpu, &got_t).await;
+                let g_ref = expert_gguf_gemm_disp(
+                    &gate_bank,
+                    efg.ty,
+                    &off_group_t,
+                    None,
+                    &xq,
+                    n,
+                    n,
+                    rows,
+                    k,
+                    k,
+                    n,
+                    0,
+                    rows,
+                );
+                let u_ref = expert_gguf_gemm_disp(
+                    &up_bank,
+                    efg.ty,
+                    &off_group_t,
+                    None,
+                    &xq,
+                    n,
+                    n,
+                    rows,
+                    k,
+                    k,
+                    n,
+                    0,
+                    rows,
+                );
+                let act_ref = TensorOps::call(SemanticKernel::SiluAndMul)
+                    .aux(&[n * rows])
+                    .arg(&g_ref)
+                    .arg(&u_ref)
+                    .arg_usize(n * rows)
+                    .with_shape(Dtype::F16, vec![n, rows]);
+                let want_t = gguf_quant_act_f16(&act_ref, n, rows);
+                let want = harvest_u8(&mut gpu, &want_t).await;
+                let diffs = got.iter().zip(&want).filter(|(a, b)| a != b).count();
+                eprintln!(
+                    "[gguf-gu] layer {layer} 同槽 grouped route=[0,0,2,2]: 差异字节 {diffs}"
+                );
+                assert_eq!(
+                    diffs, 0,
+                    "layer {layer}: 同槽 grouped gu_entry 与旧四发不逐位相等（{diffs} 字节）"
+                );
             }
         }
         gpu.close().await.expect("server 关机");

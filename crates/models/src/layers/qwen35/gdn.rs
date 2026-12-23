@@ -846,6 +846,24 @@ pub fn norm_act(
     eps: f32,
     act_silu: bool,
 ) -> TensorOps {
+    norm_act_strided(x, z, gamma, rows, value_dim, group_size, eps, act_silu, value_dim, 0)
+}
+
+/// 同 [`norm_act`]，但 `z` 从行跨距 `z_stride`、列偏移 `z_off` 处读
+/// （GDN q5k_pair 融合输出把 qkv 与 z 打包在同一行；省一次 narrow 拷贝）。
+#[allow(clippy::too_many_arguments)]
+pub fn norm_act_strided(
+    x: &TensorOps,
+    z: &TensorOps,
+    gamma: &TensorOps,
+    rows: usize,
+    value_dim: usize,
+    group_size: usize,
+    eps: f32,
+    act_silu: bool,
+    z_stride: usize,
+    z_off: usize,
+) -> TensorOps {
     let dt = x.dtype;
     TensorOps::call(SemanticKernel::GdnNormAct)
         .aux(&[rows, value_dim, group_size])
@@ -858,6 +876,8 @@ pub fn norm_act(
         .arg_f32(eps)
         // 核约定沿旧世界:act=0 → silu,act=1 → sigmoid
         .arg_i32(if act_silu { 0 } else { 1 })
+        .arg_usize(z_stride)
+        .arg_usize(z_off)
         .with_shape(dt, vec![rows, value_dim])
 }
 
@@ -889,8 +909,11 @@ struct GdnProjOut {
     qkv: TensorOps,
     /// 上面那个张量的行宽(元素;Merged = 2K+2V,Split = 2K+V)
     qkv_w: usize,
-    /// z 段([T, V])
+    /// z 段([T, V])；当 `z_packed=Some((stride, off))` 时 z 数据实际在
+    /// `qkv` 的同一行尾段（q5k_pair 融合输出），此字段仅占位。
     z: TensorOps,
+    /// `Some((z_stride, z_off))` ⇒ norm_act 直接从 `qkv` 行内读 z（免窄切）
+    z_packed: Option<(usize, usize)>,
 }
 
 /// GDN 的两处族间差异（Qwen3.5 vs Qwen4）。
@@ -958,6 +981,15 @@ impl GatedDeltaNet {
     /// fold replay 是否走 q/k/v 三段 conv 单发(仅 Qwen4 sigmoid 档)。
     pub fn fold_replay3(&self) -> bool {
         !self.act_silu && self.hk_dim == 128 && self.hv_dim == 128
+    }
+
+    /// **fold 4 层一组**的快路几何 `(nv, nk, kd, hv)`（`None` = 不支持）。
+    pub(crate) fn fold_group_dims(&self) -> Option<(usize, usize, usize, usize)> {
+        if self.fold_replay3() && self.hv_dim.is_multiple_of(32) {
+            Some((self.nv, self.nk, self.hk_dim, self.hv_dim))
+        } else {
+            None
+        }
     }
 
     pub fn new<'a>(
@@ -1126,13 +1158,31 @@ impl GatedDeltaNet {
                     qkv: qkvz,
                     qkv_w,
                     z,
+                    z_packed: None,
                 }
             }
-            GdnProj::Split { qkv, z } => GdnProjOut {
-                qkv: qkv.forward(xs, ctx), // [T, 2K+V]
-                qkv_w: conv_dim,
-                z: z.forward(xs, ctx), // [T, V]
-            },
+            GdnProj::Split { qkv, z } => {
+                if let Some(packed) = crate::layers::linear::gguf_q5k_pair_ld_gemm(
+                    qkv,
+                    z,
+                    xs,
+                    &ctx.env.gguf,
+                ) {
+                    let qkv_w = conv_dim + value_dim;
+                    return GdnProjOut {
+                        qkv: packed.clone(),
+                        qkv_w,
+                        z: packed,
+                        z_packed: Some((qkv_w, conv_dim)),
+                    };
+                }
+                GdnProjOut {
+                    qkv: qkv.forward(xs, ctx), // [T, 2K+V]
+                    qkv_w: conv_dim,
+                    z: z.forward(xs, ctx), // [T, V]
+                    z_packed: None,
+                }
+            }
         }
     }
 
@@ -1228,7 +1278,7 @@ impl GatedDeltaNet {
             value_dim,
             vec![tokens, value_dim],
         );
-        let z = pr.z;
+        let z = pr.z.clone();
 
         // cu_seqlens = [0, T](单序列;vLLM 契约形态,M2 packed 直用)。
         // E5-M4:verify 图注入(捕获期禁 Htod);eager 路自建不变。
@@ -1600,16 +1650,30 @@ impl GatedDeltaNet {
         };
 
         // 门控归一化(T 批量)+ 出投影
-        let gated = norm_act(
-            &y.reshape(vec![tokens, value_dim]),
-            &z,
-            &self.norm_w.decl(),
-            tokens,
-            value_dim,
-            self.hv_dim,
-            self.eps,
-            self.act_silu,
-        );
+        let gated = match pr.z_packed {
+            Some((z_stride, z_off)) => norm_act_strided(
+                &y.reshape(vec![tokens, value_dim]),
+                &pr.qkv,
+                &self.norm_w.decl(),
+                tokens,
+                value_dim,
+                self.hv_dim,
+                self.eps,
+                self.act_silu,
+                z_stride,
+                z_off,
+            ),
+            None => norm_act(
+                &y.reshape(vec![tokens, value_dim]),
+                &z,
+                &self.norm_w.decl(),
+                tokens,
+                value_dim,
+                self.hv_dim,
+                self.eps,
+                self.act_silu,
+            ),
+        };
         self.out_proj.forward(&gated, ctx)
     }
 
@@ -1633,7 +1697,7 @@ impl GatedDeltaNet {
         let pr = self.project(xs, ctx);
         let b = self.in_proj_b.forward(xs, ctx); // [T, HV]
         let a = self.in_proj_a.forward(xs, ctx); // [T, HV]
-        let z = pr.z;
+        let z = pr.z.clone();
 
         // 逐 token 段(conv 滑窗 / rec 递推链式;slot 恒 gdn_slot)
         let mut ys: Vec<TensorOps> = Vec::with_capacity(tokens);
@@ -1739,16 +1803,30 @@ impl GatedDeltaNet {
         // → 出投影(T 批量)
         let refs: Vec<&TensorOps> = ys.iter().collect();
         let y_all = concat_rows(&refs, 1, value_dim);
-        let gated = norm_act(
-            &y_all,
-            &z,
-            &self.norm_w.decl(),
-            tokens,
-            value_dim,
-            self.hv_dim,
-            self.eps,
-            self.act_silu,
-        );
+        let gated = match pr.z_packed {
+            Some((z_stride, z_off)) => norm_act_strided(
+                &y_all,
+                &pr.qkv,
+                &self.norm_w.decl(),
+                tokens,
+                value_dim,
+                self.hv_dim,
+                self.eps,
+                self.act_silu,
+                z_stride,
+                z_off,
+            ),
+            None => norm_act(
+                &y_all,
+                &z,
+                &self.norm_w.decl(),
+                tokens,
+                value_dim,
+                self.hv_dim,
+                self.eps,
+                self.act_silu,
+            ),
+        };
         self.out_proj.forward(&gated, ctx)
     }
 
@@ -1843,7 +1921,7 @@ impl GatedDeltaNet {
             value_dim,
             vec![tokens, value_dim],
         );
-        let z = pr.z;
+        let z = pr.z.clone();
 
         // conv 三段独立发射(零拼接算子;state 原地滑窗;段基址 = w_offset)
         // D1 融合臂(env.gdn.fused_decode):v 段之后的六算子合一(v-conv +
@@ -1921,11 +1999,26 @@ impl GatedDeltaNet {
         // 融合核的 norm_act 现由 `act_silu` 标量选臂（2026-12-09）：
         // Qwen3.5 = silu，Qwen4 = sigmoid；语义显式过线，不做静默改写。
         let gated = if fused_decode {
+            let z_contig;
+            let z_arg = match pr.z_packed {
+                Some((z_stride, z_off)) => {
+                    z_contig = narrow_strided(
+                        &pr.qkv,
+                        tokens,
+                        z_stride,
+                        z_off,
+                        value_dim,
+                        vec![tokens, value_dim],
+                    );
+                    &z_contig
+                }
+                None => &z,
+            };
             let y = decode_step_fused(
                 &q_c,
                 &k_c,
                 &v,
-                &z,
+                z_arg,
                 &b,
                 &a,
                 &self.conv_w.decl(),
@@ -2001,16 +2094,30 @@ impl GatedDeltaNet {
             );
 
             // 门控归一化(×w 非零中心 × act(z);per-head 组)
-            norm_act(
-                &y.reshape(vec![tokens, value_dim]),
-                &z,
-                &self.norm_w.decl(),
-                tokens,
-                value_dim,
-                self.hv_dim,
-                self.eps,
-                self.act_silu,
-            )
+            match pr.z_packed {
+                Some((z_stride, z_off)) => norm_act_strided(
+                    &y.reshape(vec![tokens, value_dim]),
+                    &pr.qkv,
+                    &self.norm_w.decl(),
+                    tokens,
+                    value_dim,
+                    self.hv_dim,
+                    self.eps,
+                    self.act_silu,
+                    z_stride,
+                    z_off,
+                ),
+                None => norm_act(
+                    &y.reshape(vec![tokens, value_dim]),
+                    &z,
+                    &self.norm_w.decl(),
+                    tokens,
+                    value_dim,
+                    self.hv_dim,
+                    self.eps,
+                    self.act_silu,
+                ),
+            }
         };
         self.out_proj.forward(&gated, ctx)
     }
@@ -4445,6 +4552,8 @@ mod f16_tests {
             .arg_usize(gs)
             .arg_f32(1e-6)
             .arg_i32(0)
+            .arg_usize(vd)
+            .arg_usize(0)
             .with_shape(Dtype::F16, vec![rows, vd]);
         let out = crate::interpreters::eval_ops(decl.step(), &mut gpu)
             .await
