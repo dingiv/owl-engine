@@ -371,7 +371,9 @@ fn distribution_core(logits: &mut [f32], cfg: &SamplerCfg) -> Vec<(u32, f32)> {
 
     // ── top-k 选择(k=20 量级:有界 Vec + 线性 min 追踪;替换稀疏,
     //   均摊每元素 ~O(1);f32 非 Ord 故不走 BinaryHeap)──
-    let k = cfg.topk.min(n).max(1);
+    // OpenAI/vLLM/llama.cpp 同口径：`topk == 0` = 关闭 top-k（保留全表），
+    // 不是 top-1（旧 `.max(1)` 会把 top_k=0 静默变成 greedy）。
+    let k = if cfg.topk == 0 { n } else { cfg.topk.min(n).max(1) };
     let mut cand: Vec<(f32, u32)> = Vec::with_capacity(k);
     let mut min_pos = 0usize;
     for (i, &v) in logits.iter().enumerate() {
@@ -543,6 +545,55 @@ pub fn sample_with_penalties(
         .max_by(|a, b| a.1.total_cmp(&b.1))
         .map(|(idx, _)| *idx)
         .unwrap_or(0)
+}
+
+/// 生成重复检测常量（与 Strata `reasoning_repeat_coverage` 同量级；
+/// 这里是 token 域近似：8-token shingle 出现 ≥3 次覆盖最近 1024 token）。
+pub(crate) const REPEAT_WINDOW_TOKENS: usize = 1024;
+pub(crate) const REPEAT_SHINGLE_TOKENS: usize = 8;
+pub(crate) const REPEAT_MIN_OCCURRENCES: usize = 3;
+pub(crate) const REPEAT_COVERAGE_MIN: f32 = 0.25;
+pub(crate) const REPEAT_CHECK_EVERY_TOKENS: usize = 256;
+
+/// **生成重复覆盖率**（引擎侧 reasoning/正文循环检测的纯函数）。
+///
+/// 取最近 `window` 个已生成 token，把每个 `shingle` 长度的片段计数；
+/// 出现次数 >= `min_count` 的片段所覆盖的 token 比例即覆盖率。
+/// 正常文本/代码的 8-token 片段重复率极低；复读段落/循环代码会接近 1。
+/// `tokens.len() < window` 或参数非法 ⇒ 0（不误报短输出）。
+pub(crate) fn repeat_coverage(
+    tokens: &[u32],
+    window: usize,
+    shingle: usize,
+    min_count: usize,
+) -> f32 {
+    if window == 0 || shingle == 0 || shingle > window || min_count < 2 {
+        return 0.0;
+    }
+    if tokens.len() < window {
+        return 0.0;
+    }
+    let tail = &tokens[tokens.len() - window..];
+    let n = window - shingle + 1;
+    let mut counts: std::collections::HashMap<&[u32], usize> =
+        std::collections::HashMap::new();
+    for i in 0..n {
+        *counts.entry(&tail[i..i + shingle]).or_insert(0) += 1;
+    }
+    let mut covered = vec![false; window];
+    let mut any = false;
+    for i in 0..n {
+        if counts.get(&tail[i..i + shingle]).copied().unwrap_or(0) >= min_count {
+            for c in &mut covered[i..i + shingle] {
+                *c = true;
+            }
+            any = true;
+        }
+    }
+    if !any {
+        return 0.0;
+    }
+    covered.iter().filter(|&&c| c).count() as f32 / window as f32
 }
 
 #[cfg(test)]
@@ -1039,5 +1090,34 @@ mod tests {
             })
             .count();
         assert!(head_hits >= 295, "top-p 后应集中头部:hits={head_hits}/300");
+    }
+}
+
+
+#[cfg(test)]
+mod repeat_coverage_tests {
+    use super::repeat_coverage;
+
+    #[test]
+    fn repeated_passage_is_covered_normal_is_not() {
+        let pat: Vec<u32> = (0..16).collect();
+        let looped: Vec<u32> = pat.iter().copied().cycle().take(1024).collect();
+        assert!(repeat_coverage(&looped, 1024, 8, 3) > 0.9);
+        let normal: Vec<u32> = (0..1024).collect();
+        assert_eq!(repeat_coverage(&normal, 1024, 8, 3), 0.0);
+        assert_eq!(repeat_coverage(&[1, 2, 3], 1024, 8, 3), 0.0);
+    }
+
+    #[test]
+    fn topk_zero_means_no_topk_not_top1() {
+        let mut logits = vec![2.0f32, 1.0, 0.5, 0.1];
+        let cfg = crate::sampling::SamplerCfg {
+            temp: 1.0,
+            topk: 0,
+            topp: 1.0,
+            ..Default::default()
+        };
+        let d = crate::sampling::distribution(&mut logits, &cfg, &[]);
+        assert!(d.len() > 1, "top_k=0 必须关闭 top-k（不能退化成 top-1）: {d:?}");
     }
 }

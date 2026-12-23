@@ -237,99 +237,22 @@ fn prefix_bytes(addr: u64, bytes: usize) -> &'static [u8] {
     unsafe { std::slice::from_raw_parts(addr as *const u8, bytes) }
 }
 
-/// **槽 seed 的 host 视图**（2026-12-05 `[store.moe] profile`）：
-///
-/// - `rank = None`：槽 s ← expert s（旧行为，host 段前缀）；
-/// - `rank = Some(r)`：槽 s ← expert `r[s]`（按路由热度放置），在 host 上
-///   逐 expert 收集成连续 staging，再一次性 htod（boot 期一次性，~10 MiB/层）。
-fn slot_staging(addr: u64, part: usize, k: usize, rank: Option<&[u32]>) -> Vec<u8> {
-    match rank {
-        None => prefix_bytes(addr, k * part).to_vec(),
-        Some(r) => {
-            let mut v = Vec::with_capacity(k * part);
-            for &slot_ex in r.iter().take(k) {
-                let ex = slot_ex as usize;
-                // SAFETY：host 段常驻；expert 段 [ex*part, ex*part+part) 在段内。
-                let src =
-                    unsafe { std::slice::from_raw_parts((addr as *const u8).add(ex * part), part) };
-                v.extend_from_slice(src);
-            }
-            v
-        }
-    }
-}
-
-/// **profile 的层行校验**（2026-12-17 复核）。
-///
-/// `rank[l]` 是「槽序 = 热度序」的专家号列表：`slot_staging` 按它算 host 偏移
-/// （`addr + ex*part`），`build_state` 按它写 `res_slot[ex]` ⇒ 值越界 = **host
-/// 越界读 + Rust 越界索引**（不是静默降级）。行短于 K、或前 K 个里有重复
-/// （两个槽指向同一专家 ⇒ 另一个 expert 永远无槽）也必须响亮拒。
-fn check_rank_row(row: &[u32], e: usize, k: usize, layer: Option<usize>) -> Result<(), ModelError> {
-    let at = match layer {
-        Some(l) => format!("层 {l} "),
-        None => String::new(),
-    };
-    if row.len() < k {
-        return Err(ModelError::Msg(format!(
-            "Paged Experts: {at}profile 只给 {} 个专家号 < K={k}",
-            row.len()
-        )));
-    }
-    let mut seen = vec![false; e];
-    for (s, &ex) in row.iter().take(k).enumerate() {
-        if ex as usize >= e {
-            return Err(ModelError::Msg(format!(
-                "Paged Experts: {at}槽 {s} 的 profile 专家号 {ex} 越界（本 bank E={e}）——\
-                 STRP 的专家号必须是**全局 id**；EP 窗口档要在读入时减 expert_base"
-            )));
-        }
-        if seen[ex as usize] {
-            return Err(ModelError::Msg(format!(
-                "Paged Experts: {at}profile 专家号 {ex} 重复（槽序必须是前 K 个互异专家）"
-            )));
-        }
-        seen[ex as usize] = true;
-    }
-    Ok(())
-}
-
-/// **`profile`(rank) × K=E = 语义矛盾**（2026-12-17 复核）：`rank` 的语义是
-/// 「槽 s ← 专家 r[s]」（`slot_staging` 按它播种），而 **K=E 全驻留分支不走
-/// plan/slot_ids**（`routed_forward_paged_impl` 的 all_resident 臂）——它把
-/// `off` 的 expert bin 直接当槽号寻址 bank ⇒ 槽序被置换 = **读到别人的专家**
-/// （静默错值）。`rank` 只对 K<E 搬页档有意义。
-fn check_rank_needs_paging(spec: &PagedSpec) -> Result<(), ModelError> {
-    if spec.rank.is_some() && spec.slots == spec.experts {
-        return Err(ModelError::Msg(format!(
-            "Paged Experts: profile(rank) 只在 K<E 搬页档有意义（得 K=E={}：全驻留按 \
-             expert id 直接寻址槽 bank，槽序被热度档置换会读错专家）",
-            spec.experts
-        )));
-    }
-    Ok(())
-}
-
 /// 每层驻留状态（U32；res_slot/res_expert 初始 = 恒等，其余零）。
 async fn build_state<D: DeviceClient>(
     face: &mut D,
     tag: &impl Fn(&str) -> String,
     e: usize,
     k: usize,
-    rank: Option<&[u32]>,
+    active: usize,
 ) -> Result<PagedState, ModelError> {
-    if let Some(r) = rank {
-        check_rank_row(r, e, k, None)?;
-    }
     let res_slot = face.alloc(Dtype::U32, e, &tag("state.res_slot")).await?;
-    // expert → slot（u32::MAX = 不在槽里）；expert → 槽的顺序由 rank 决定。
+    // expert → slot（u32::MAX = 不在槽里）；初始驻留 = 前 active 个 expert，
+    // 槽容量 k ≥ active（变槽档 k-active 个槽初始为空哨兵）。
     let mut res_slot_v: Vec<u32> = vec![u32::MAX; e];
-    let res_expert_v: Vec<u32> = match rank {
-        None => (0..k as u32).collect(),
-        Some(r) => r[..k].to_vec(),
-    };
-    for (s, &ex) in res_expert_v.iter().enumerate() {
-        res_slot_v[ex as usize] = s as u32;
+    let mut res_expert_v: Vec<u32> = vec![u32::MAX; k];
+    for s in 0..active {
+        res_expert_v[s] = s as u32;
+        res_slot_v[s] = s as u32;
     }
     upload_u32(face, &res_slot, &res_slot_v, &tag("state.res_slot")).await?;
     let res_expert = face.alloc(Dtype::U32, k, &tag("state.res_expert")).await?;
@@ -354,6 +277,16 @@ async fn build_state<D: DeviceClient>(
         .await?;
     // 环头（容量/步长）必须由 host 写：内核只认 host 声明的布局（防两侧常量脱钩）。
     PagedStat::init_ring(stat_host as usize, e);
+    // **设备侧同布局镜像**（2026-12-21 投机 verify）：plan 核写显存（避免每层
+    // 数十次 host-mapped 写穿 PCIe）；adaptive 轮边界 D2H 回灌 host 镜像。
+    let stat_dev = face
+        .alloc(Dtype::U32, PagedStat::host_words(e), &tag("state.stat"))
+        .await?;
+    let mut stat_init = vec![0u32; PagedStat::host_words(e)];
+    let base = 16 + e;
+    stat_init[base + 1] = owl_models::layers::qwen4::moe::paged::MOE_EVICT_CAP as u32;
+    stat_init[base + 2] = owl_models::layers::qwen4::moe::paged::MOE_EVICT_STRIDE as u32;
+    upload_u32(face, &stat_dev, &stat_init, &tag("state.stat")).await?;
     Ok(PagedState {
         res_slot: TensorOps::of_block(res_slot.id, Dtype::U32, vec![e]),
         res_expert: TensorOps::of_block(res_expert.id, Dtype::U32, vec![k]),
@@ -367,6 +300,11 @@ async fn build_state<D: DeviceClient>(
         page: TensorOps::of_block(page.id, Dtype::U32, vec![e]),
         stat: PagedStat {
             tensor: TensorOps::of_block(stat_blk.id, Dtype::U32, vec![PagedStat::host_words(e)]),
+            dev: Some(TensorOps::of_block(
+                stat_dev.id,
+                Dtype::U32,
+                vec![PagedStat::host_words(e)],
+            )),
             host: stat_host as usize,
             experts: e,
         },
@@ -398,22 +336,6 @@ pub(crate) async fn build_qwen4_paged<D: DeviceClient>(
         return Err(ModelError::Msg(format!(
             "Paged Experts: slots {k} > experts {e}"
         )));
-    }
-    check_rank_needs_paging(&spec)?;
-    // **profile 的层数必须与本次装载的层表同尺**（2026-12-17 复核）：
-    // `build_*` 用 `spec.rank[l]` 的 **段内局部 l** 取行 —— 层切档（PP）下
-    // 会把热度档第 0..n 行贴到末段（绝对层号 20..40）的层上，**静默错位**。
-    // 段档的 profile 尚未接线（行号应带 layer_base），这里先响亮拒。
-    if let Some(r) = &spec.rank {
-        if r.len() != t.num_hidden_layers {
-            return Err(ModelError::Msg(format!(
-                "Paged Experts: profile 给 {} 层 ≠ 本次装载 {} 层（层切/段档的 profile 未接线：\
-                 行号必须按绝对层号取；单卡档请给全 {} 层）",
-                r.len(),
-                t.num_hidden_layers,
-                full.text.num_hidden_layers
-            )));
-        }
     }
     let src = open_qwen4_source_sharded(dir, full, slice.0, slice.1)?;
     match spec.quant {
@@ -497,7 +419,6 @@ async fn build_qwen4_paged_gguf_layers<D: DeviceClient>(
     let h = t.hidden_size;
     let i = t.moe.intermediate_size;
     let (e, k) = (spec.experts, spec.slots);
-    check_rank_needs_paging(&spec)?;
     // **专家窗口（EP；2026-12-17）**：bank 只装 `[lo, lo+e)` 这一段（GGML 的
     // expert 是最外维 ⇒ 一段连续字节）。`e` = **本地**专家数；`t.moe.num_experts`
     // 仍是文件事实（全局），bank 的槽号 = `全局 id − lo`。
@@ -652,7 +573,7 @@ async fn build_qwen4_paged_gguf_layers<D: DeviceClient>(
             parts.push((blk, rows, ef.row_bytes, t_ops));
         }
         let ts = std::time::Instant::now();
-        let state = build_state(face, &tag, e, k, None).await?;
+        let state = build_state(face, &tag, e, k, k).await?;
         t_state += ts.elapsed().as_secs_f64();
         let [g, u, d] = [&parts[0], &parts[1], &parts[2]];
         out.push(PagedExpertLayer {
@@ -713,14 +634,8 @@ async fn build_qwen4_paged_gguf_layers<D: DeviceClient>(
         },
         dma_pieces.iter().cloned().fold(0.0f64, f64::max) * 1e3
     );
-    // **放置**：K=E 档 = 前缀 `0..k`（与 seed 的窗口 `[0,+k)` 逐位一致）；
-    // 给了热度 `rank` 的档 = 每层前 k 名（与 `slot_staging` 的槽序一致）。
-    let placement: Vec<Vec<u32>> = (0..out.len())
-        .map(|l| match spec.rank.as_ref().and_then(|r| r.get(l)) {
-            Some(row) => row.iter().take(k).copied().collect(),
-            None => (0..k as u32).collect(),
-        })
-        .collect();
+    // **放置**：初始驻留 = 前 K 个 expert。
+    let placement: Vec<Vec<u32>> = (0..out.len()).map(|_| (0..k as u32).collect()).collect();
     Ok(PagedRuntime {
         spec,
         layers: out,
@@ -743,9 +658,6 @@ pub(crate) async fn build_qwen4_mtp_paged<D: DeviceClient>(
     spec: PagedSpec,
     slice: (usize, usize),
 ) -> Result<PagedRuntime, ModelError> {
-    // MTP bank 恒 K=E（一张 3D 张量）：带 rank 的 spec 会按热度序播种槽，
-    // 而运行面按 expert id 寻址 ⇒ 静默错专家。构造期就拒。
-    check_rank_needs_paging(&spec)?;
     let src = open_qwen4_source_sharded(dir, full, slice.0, slice.1)?;
     match spec.quant {
         PagedQuant::AwqG32 | PagedQuant::AwqG32A8 => {
@@ -774,7 +686,7 @@ async fn build_fp8<D: DeviceClient>(
     let layers = t.num_hidden_layers;
     let h = t.hidden_size;
     let i = t.moe.intermediate_size;
-    let (e, k) = (spec.experts, spec.slots);
+    let (e, k, active) = (spec.experts, spec.slots, spec.active_slots);
     if !h.is_multiple_of(F8_SCALE_BLOCK) || !i.is_multiple_of(F8_SCALE_BLOCK) {
         return Err(ModelError::Msg(format!(
             "Paged Experts: hidden/inter 必须是 {F8_SCALE_BLOCK} 的整倍（得 {h}/{i}）"
@@ -911,30 +823,22 @@ async fn build_fp8<D: DeviceClient>(
         let sds = device_segment(face, kds * 4, &tag("slot.down_scale")).await?;
         slot_total += kg * 3 + kgs * 2 * 4 + kds * 4;
 
-        // ── seed：K 个槽（`profile` ⇒ 按热度；否则前 K 个 expert）──
-        let rank_l = spec.rank.as_ref().map(|r| r[l].as_slice());
-        if let Some(r) = rank_l {
-            check_rank_row(r, e, k, Some(l))?;
-        }
-        // ⚠️ `slot_staging(.., part, k, ..)` 的 `part` 是**单 expert**字节数
-        // （函数内部再乘 k 拼 K 槽）。三个 scale 段此前传了 `kgs*4`/`kds*4`
-        // （已含 k）⇒ 暂存长度 = k²·scale，TP1 首次 boot 即 `htod 越界`
-        // （2026-12-07 修：块 k×16384，暂存 64×16384）。
+        // ── seed：K 个槽 = host 段前 K 个 expert ──
         let st = [
-            slot_staging(g_addr, i * h, k, rank_l),
-            slot_staging(u_addr, i * h, k, rank_l),
-            slot_staging(d_addr, h * i, k, rank_l),
-            slot_staging(gs_addr, sr * sc * 4, k, rank_l),
-            slot_staging(us_addr, sr * sc * 4, k, rank_l),
-            slot_staging(ds_addr, dr * dc * 4, k, rank_l),
+            prefix_bytes(g_addr, active * i * h),
+            prefix_bytes(u_addr, active * i * h),
+            prefix_bytes(d_addr, active * h * i),
+            prefix_bytes(gs_addr, active * sr * sc * 4),
+            prefix_bytes(us_addr, active * sr * sc * 4),
+            prefix_bytes(ds_addr, active * dr * dc * 4),
         ];
         face.htod_batch(&[
-            (&sg, 0, &st[0]),
-            (&su, 0, &st[1]),
-            (&sd, 0, &st[2]),
-            (&sgs, 0, &st[3]),
-            (&sus, 0, &st[4]),
-            (&sds, 0, &st[5]),
+            (&sg, 0, st[0]),
+            (&su, 0, st[1]),
+            (&sd, 0, st[2]),
+            (&sgs, 0, st[3]),
+            (&sus, 0, st[4]),
+            (&sds, 0, st[5]),
         ])
         .await
         .map_err(|e| ModelError::Msg(format!("Paged Experts: 层 {l} seed 失败: {e}")))?;
@@ -943,17 +847,17 @@ async fn build_fp8<D: DeviceClient>(
             face,
             l,
             &[
-                (&sg, &st[0], "gate"),
-                (&su, &st[1], "up"),
-                (&sd, &st[2], "down"),
-                (&sgs, &st[3], "gate_scale"),
-                (&sus, &st[4], "up_scale"),
-                (&sds, &st[5], "down_scale"),
+                (&sg, st[0], "gate"),
+                (&su, st[1], "up"),
+                (&sd, st[2], "down"),
+                (&sgs, st[3], "gate_scale"),
+                (&sus, st[4], "up_scale"),
+                (&sds, st[5], "down_scale"),
             ],
         )
         .await?;
 
-        let state = build_state(face, &tag, e, k, rank_l).await?;
+        let state = build_state(face, &tag, e, k, active).await?;
         out.push(PagedExpertLayer {
             host: PagedHost::Fp8(PagedHostBank {
                 gate: TensorOps::of_block(hg.id, Dtype::F8E4M3, vec![e * i, h]),
@@ -997,14 +901,8 @@ async fn build_fp8<D: DeviceClient>(
         slice.0,
         slice.1
     );
-    // **放置**：K=E 档 = 前缀 `0..k`（与 seed 的窗口 `[0,+k)` 逐位一致）；
-    // 给了热度 `rank` 的档 = 每层前 k 名（与 `slot_staging` 的槽序一致）。
-    let placement: Vec<Vec<u32>> = (0..layers)
-        .map(|l| match spec.rank.as_ref().and_then(|r| r.get(l)) {
-            Some(row) => row.iter().take(k).copied().collect(),
-            None => (0..k as u32).collect(),
-        })
-        .collect();
+    // **放置**：初始驻留 = 前 K 个 expert。
+    let placement: Vec<Vec<u32>> = (0..layers).map(|_| (0..active as u32).collect()).collect();
     Ok(PagedRuntime {
         spec,
         layers: out,
@@ -1028,7 +926,7 @@ async fn build_awq<D: DeviceClient>(
     let t = &local.text;
     let h = t.hidden_size;
     let i = t.moe.intermediate_size;
-    let (e, k) = (spec.experts, spec.slots);
+    let (e, k, active) = (spec.experts, spec.slots, spec.active_slots);
     if !h.is_multiple_of(64) || !i.is_multiple_of(64) {
         return Err(ModelError::Msg(format!(
             "Paged Experts(awq): hidden/inter 必须是 64 的整倍（得 {h}/{i}）"
@@ -1062,7 +960,7 @@ async fn build_awq<D: DeviceClient>(
     // **全局 ring staging（2026-12-12）**：R 个槽只分配一次，所有层共用；
     // 每层 prefill 前把该层 host expert copy 进同一份 bank，算完覆盖给下一层。
     // 旧实现每层一份 R 槽 ⇒ 40×R×1.8MiB（R=32 时 2.3GiB），纯属重复。
-    let ring_r = if spec.ring_slots > 0 && k < e {
+    let ring_r = if spec.ring_slots > 0 && active < e {
         spec.ring_slots.min(k)
     } else {
         0
@@ -1106,12 +1004,8 @@ async fn build_awq<D: DeviceClient>(
 
     for l in 0..layers {
         let tag = |what: &str| format!("paged.awq.{what}.{l}");
-        let rank_l = spec.rank.as_ref().map(|r| r[l].as_slice());
-        if let Some(r) = rank_l {
-            check_rank_row(r, e, k, Some(l))?;
-        }
-        // **K=E 且无热度重排** ⇒ host bank 只用于 seed，直种设备、免 pinned store。
-        let resident = k == e && rank_l.is_none() && !spec.cpu_share;
+        // **K=E** ⇒ host bank 只用于 seed，直种设备、免 pinned store。
+        let resident = active == e && !spec.cpu_share;
         let mut host: Vec<(Bytes, u64)> = Vec::with_capacity(9);
         if !resident {
             let t0 = std::time::Instant::now();
@@ -1134,7 +1028,7 @@ async fn build_awq<D: DeviceClient>(
             let tg0 = std::time::Instant::now();
             for (ix, (proj, suffix, _dtype, part)) in parts.iter().enumerate() {
                 let key = bank_key(prefix, l, proj, suffix);
-                for ex in [0usize, k, e - 1] {
+                for ex in [0usize, active, e - 1] {
                     if ex >= e {
                         continue;
                     }
@@ -1171,21 +1065,21 @@ async fn build_awq<D: DeviceClient>(
                 let key = bank_key(prefix, l, proj, suffix);
                 let part_elems = part / dtype.size_bytes();
                 let (t_sl, t_dm) =
-                    seed_direct(face, src, &key, part_elems, *part, k, &slot[ix]).await?;
+                    seed_direct(face, src, &key, part_elems, *part, active, &slot[ix]).await?;
                 t_staging += t_sl;
                 t_htod += t_dm;
             }
-        } else if rank_l.is_none() {
+        } else {
             // **零 CPU 拷贝直种**（2026-12-11，用户裁：启动要快）：K<E 档的槽内容
             // = host store 的**前缀**（同一段 pinned host-mapped 内存，连续）⇒
             // 直接把这段地址交给 `htod_borrowed`（`memcpyHtoDAsync` 从 pinned
             // 出发 ≈ 20 GB/s）。
             //
-            // 旧路 = `slot_staging().to_vec()`（pageable 12 GiB）+ `htod_batch`
+            // 旧路 = 临时 staging 拷贝（pageable 12 GiB）+ `htod_batch`
             // （客户端 `to_vec` + 服务端 pinned staging 各再拷一次）⇒ 实测
             // **21.84 s（0.55 GB/s）**：三遢 CPU 拷贝 + pageable DMA。
             for (ix, (_, _, _, part)) in parts.iter().enumerate() {
-                let srcb = prefix_bytes(host[ix].1, k * *part);
+                let srcb = prefix_bytes(host[ix].1, active * *part);
                 let t1 = std::time::Instant::now();
                 // **不排空**：源 = pinned host store（进程生命周期常驻）⇒ 9 段
                 // 全入队后**一次** sync。旧路每段一次流同步，每发固定成本 ~100 ms。
@@ -1204,37 +1098,10 @@ async fn build_awq<D: DeviceClient>(
                 .map(|ix| {
                     (
                         &slot[ix],
-                        prefix_bytes(host[ix].1, k * parts[ix].3),
+                        prefix_bytes(host[ix].1, active * parts[ix].3),
                         parts[ix].0,
                     )
                 })
-                .collect();
-            let t_p0 = std::time::Instant::now();
-            seed_and_probe(face, l, &probes).await?;
-            t_probe += t_p0.elapsed().as_secs_f64();
-        } else {
-            // seed：K 个槽的原始字节（nibble/scale/zp 都是纯字节搬运）；
-            // `profile` 在场时槽序 = 路由热度序（`[store.moe] profile`）。
-            let t_st = std::time::Instant::now();
-            let st: Vec<Vec<u8>> = host
-                .iter()
-                .zip(parts.iter())
-                .map(|((_, addr), (_, _, _, part))| slot_staging(*addr, *part, k, rank_l))
-                .collect();
-            t_staging += t_st.elapsed().as_secs_f64();
-            let t_ht = std::time::Instant::now();
-            let batch: Vec<(&Bytes, usize, &[u8])> = slot
-                .iter()
-                .zip(st.iter())
-                .map(|(s, bytes)| (s, 0, bytes.as_slice()))
-                .collect();
-            face.htod_batch(&batch).await.map_err(|e| {
-                ModelError::Msg(format!("Paged Experts(awq): 层 {l} seed 失败: {e}"))
-            })?;
-            t_htod += t_ht.elapsed().as_secs_f64();
-
-            let probes: Vec<(&Bytes, &[u8], &str)> = (0..slot.len())
-                .map(|ix| (&slot[ix], st[ix].as_slice(), parts[ix].0))
                 .collect();
             let t_p0 = std::time::Instant::now();
             seed_and_probe(face, l, &probes).await?;
@@ -1243,20 +1110,7 @@ async fn build_awq<D: DeviceClient>(
         t_seed += t_seed0.elapsed().as_secs_f64();
 
         let t_st0 = std::time::Instant::now();
-        let state = build_state(face, &tag, e, k, rank_l).await?;
-        // **驻留表 vs 档 对拍**（2026-12-19）：装载期打一行，确认设备侧
-        // `res_expert` 真的是"按热度档前 k 名"而不是 id 前缀 `0..k`。
-        if l < 2 {
-            let head: Vec<u32> = rank_l
-                .map(|r| r[..r.len().min(4)].to_vec())
-                .unwrap_or_else(|| (0..4).collect());
-            owl_shared::log_info!(
-                "paged",
-                "[seed-check] 层 {l}: rank={} res_expert 期望前4 = {:?}",
-                rank_l.is_some(),
-                head
-            );
-        }
+        let state = build_state(face, &tag, e, k, active).await?;
         t_state += t_st0.elapsed().as_secs_f64();
         let mk = |ix: usize, dtype: Dtype, rows: usize, cols: usize| {
             TensorOps::of_block(slot[ix].id, dtype, vec![rows, cols])
@@ -1340,13 +1194,10 @@ async fn build_awq<D: DeviceClient>(
                 cpu,
             }
         };
-        // **第二刀 ring**：只分配 R 个槽的九段；host expert 列表 = rank 的
-        // 后半段（无 rank = K..E）。内容由 `copy_ring_awq` 按批写入。
+        // **第二刀 ring**：只分配 R 个槽的九段；host expert 列表 = K..E。
+        // 内容由 `copy_ring_awq` 按批写入。
         let ring = if !resident && ring_r > 0 {
-            let host_ids: Vec<u32> = match rank_l {
-                Some(rank) => rank[k..e].to_vec(),
-                None => (k..e).map(|x| x as u32).collect(),
-            };
+            let host_ids: Vec<u32> = (active..e).map(|x| x as u32).collect();
             let hb = face
                 .alloc(Dtype::U32, host_ids.len(), &tag("ring.host_experts"))
                 .await?;
@@ -1427,14 +1278,8 @@ async fn build_awq<D: DeviceClient>(
         slice.0,
         slice.1
     );
-    // **放置**：K=E 档 = 前缀 `0..k`（与 seed 的窗口 `[0,+k)` 逐位一致）；
-    // 给了热度 `rank` 的档 = 每层前 k 名（与 `slot_staging` 的槽序一致）。
-    let placement: Vec<Vec<u32>> = (0..layers)
-        .map(|l| match spec.rank.as_ref().and_then(|r| r.get(l)) {
-            Some(row) => row.iter().take(k).copied().collect(),
-            None => (0..k as u32).collect(),
-        })
-        .collect();
+    // **放置**：初始驻留 = 前 K 个 expert。
+    let placement: Vec<Vec<u32>> = (0..layers).map(|_| (0..active as u32).collect()).collect();
     Ok(PagedRuntime {
         spec,
         layers: out,
@@ -1447,40 +1292,7 @@ async fn build_awq<D: DeviceClient>(
 
 #[cfg(test)]
 mod pp_bank_tests {
-    use super::{check_rank_row, gguf_bank_layer_ids};
-
-    /// **profile 行校验**（2026-12-17 复核）：行短 / 值越界 / 重复都必须响亮拒
-    /// —— 三者都会在 `slot_staging` 或 `build_state` 里变成越界访问。
-    #[test]
-    fn profile_rows_are_validated() {
-        assert!(check_rank_row(&[3, 1, 2, 0], 4, 2, Some(0)).is_ok());
-        let err = |row: &[u32], k: usize| {
-            check_rank_row(row, 4, k, Some(9))
-                .expect_err("非法 profile 行必须被拒")
-                .to_string()
-        };
-        for (row, needle) in [
-            (&[0u32][..], "只给 1 个"),
-            (&[0u32, 4][..], "越界"),
-            (&[2u32, 2][..], "重复"),
-        ] {
-            let msg = err(row, 2);
-            assert!(msg.contains(needle), "{needle} 不在 {msg}");
-        }
-    }
-
-    /// **rank × K=E 互斥**（2026-12-17 复核）：K=E 全驻留按 expert id 寻址，
-    /// profile 的「槽 s ← 专家 r[s]」会把它变成错位读。
-    #[test]
-    fn rank_is_rejected_on_all_resident() {
-        use owl_models::layers::qwen4::moe::paged::PagedSpec;
-        let rank = vec![vec![3u32, 1, 2, 0]];
-        let all = PagedSpec::new(4, 4).unwrap().with_rank(rank.clone());
-        assert!(super::check_rank_needs_paging(&all).is_err());
-        let paged = PagedSpec::new(4, 2).unwrap().with_rank(rank);
-        assert!(super::check_rank_needs_paging(&paged).is_ok());
-        assert!(super::check_rank_needs_paging(&PagedSpec::new(4, 4).unwrap()).is_ok());
-    }
+    use super::gguf_bank_layer_ids;
 
     /// **bank 层号必须是绝对区间**（PP M1）：末段从 20 起，不能从 0 起。
     #[test]

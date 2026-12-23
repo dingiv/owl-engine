@@ -428,6 +428,8 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             }
         }
         let d_tail = t_complete.elapsed();
+        crate::utils::mrec("turn.complete.tail", d_tail);
+        let t_mid = std::time::Instant::now();
         let mut act = self
             .ingress
             .take_exec()
@@ -482,8 +484,13 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         );
         self.store.note_turn_finished(act.id);
         ledger?;
+        let d_ledger = t_mid.elapsed();
+        crate::utils::mrec("turn.complete.ledger", d_ledger);
         // A3：会话账已收口，释放本 turn 的快照硬 pin（最后一个 holder 才清内容）。
+        let t_rel_snaps = std::time::Instant::now();
         self.release_turn_snaps(act.id)?;
+        let d_rel_snaps = t_rel_snaps.elapsed();
+        let t_pre_hook = std::time::Instant::now();
         // ⚠️ **不在这里对账**（2026-12-21 现场：TTFT 从 0.2s 涨到 11~20s）：
         // 本 turn 的 KV 链要到紧随其后的 `StoreHook::Release(...)` 才发布，
         // 此刻它自己的新快照边界还不在树里 ⇒ 对账会把它们判成孤儿**强制作废**
@@ -525,6 +532,8 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         );
         // **VLM merged 根块显式归还**（先于 Release/N4；缓存块不动）。
         self.device.free_vlm_merged(&act).await;
+        let d_pre_hook = t_pre_hook.elapsed();
+        let t_hook = std::time::Instant::now();
         let released = self
             .store_hook(crate::mem::StoreHook::turn_end(
                 act.id,
@@ -532,14 +541,21 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                 act.gdn_slot,
             ))
             .await;
+        let d_store_hook = t_hook.elapsed();
         // 准入账同步(S3b §23.2):turn 生死 = 保留额生死
+        let t_admit = std::time::Instant::now();
         self.close_admission(act.id);
+        let d_admit = t_admit.elapsed();
         released?;
-        // P0: turn 末热度档落盘（paged experts + `heat_dump` 才生效）。
-        // 诊断性 I/O；失败不改 turn 结果，但必须显式出声。
-        if let Err(e) = self.device.dev.boot.model.flush_expert_profile() {
-            owl_shared::log_warn!("paged", "turn {} 热度档落盘失败: {e}", act.id);
+        crate::utils::mrec("turn.complete.release", t_mid.elapsed().saturating_sub(d_ledger));
+        // turn 末专家缓存诊断探针（只读、无文件 I/O）；失败不改 turn 结果。
+        let t_diag = std::time::Instant::now();
+        if self.device.dev.boot.probes.expert_cache_diag {
+            if let Err(e) = self.device.dev.boot.model.log_expert_cache_diag() {
+                owl_shared::log_warn!("paged", "turn {} 专家缓存诊断失败: {e}", act.id);
+            }
         }
+        let d_diag = t_diag.elapsed();
         // **MoE 换页审计**（`[probes] moe_audit`；2026-12-11）：只读、零 D2H ——
         // 内核把"本步 miss 数"与"专家路由行数"写在 host-mapped `stat` 块里，
         // 这里连同 store 的专家账一起打一行，供人审计"换页是否合理"。
@@ -553,6 +569,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         }
         // P1: turn 边界 decayed-LFU 重平衡（Qwen4 paged + 显式 adaptive 才生效）。
         // 失败只 WARN：turn 已收口，旧槽表仍自洽；下一 turn 继续用旧表。
+        let t_adapt = std::time::Instant::now();
         let model = std::sync::Arc::clone(&self.device.dev.boot.model);
         if let Some(q4) = model
             .as_any()
@@ -578,6 +595,8 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                 );
             }
         }
+        let d_adapt = t_adapt.elapsed();
+        crate::utils::mrec("turn.complete.adapt", d_adapt);
         owl_shared::log_info!(
             "ttft",
             "turn {} end: tail={:?} total_setup_release={:?}",
@@ -588,6 +607,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         // **B-3d**:选择层视图态随 turn 收口(视图是 turn 域资源 —— 下一 turn
         // 的召回点重新产出;不清 = 用旧视图读新会话的块,静默错值)
         self.telemetry.sel.clear_view();
+        let t_text = std::time::Instant::now();
         let mut text = self.boot.tok.decode(&act.out);
         // stop 串命中(AGT-06):终了文本较交付给客户端的输出多了一截停止串 ⇒
         // 截回命中位置(char 边界安全,不命中则原样)
@@ -595,6 +615,25 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             let n = crate::utils::floor_boundary(&text, n);
             text.truncate(n);
         }
+        let d_text = t_text.elapsed();
+        let d_total = t_complete.elapsed();
+        crate::utils::mrec("turn.complete.text", d_text);
+        crate::utils::mrec("turn.complete.total", d_total);
+        owl_shared::log_debug!(
+            "turn-prof",
+            "turn={} total={:.3}ms tail={:.3} ledger={:.3} rel_snaps={:.3} pre_hook={:.3} store_hook={:.3} admit={:.3} diag={:.3} adapt={:.3} text={:.3}",
+            act.id,
+            d_total.as_secs_f64() * 1e3,
+            d_tail.as_secs_f64() * 1e3,
+            d_ledger.as_secs_f64() * 1e3,
+            d_rel_snaps.as_secs_f64() * 1e3,
+            d_pre_hook.as_secs_f64() * 1e3,
+            d_store_hook.as_secs_f64() * 1e3,
+            d_admit.as_secs_f64() * 1e3,
+            d_diag.as_secs_f64() * 1e3,
+            d_adapt.as_secs_f64() * 1e3,
+            d_text.as_secs_f64() * 1e3,
+        );
         Ok(TurnEvent::Completed {
             turn: act.id,
             text,
@@ -615,24 +654,27 @@ impl<D: owl_iface::contract::DeviceClient> crate::engine::Engine<D> {
     /// turn 末一拍等于“128 轮才学一次”—— 实测命中率不动（台账 §23.3）；
     /// Strata 缺省每 4 轮一拍（覆盖率 15~65% 档改成每 2 轮）。
     pub(crate) async fn moe_adapt_round(&mut self) {
+        let t_adapt = std::time::Instant::now();
         let model = std::sync::Arc::clone(&self.device.dev.boot.model);
-        let Some(q4) = model
+        if let Some(q4) = model
             .as_any()
             .downcast_ref::<owl_models::layers::qwen4::Qwen4Model>()
-        else {
-            return;
-        };
-        let env = self.device.dev.env();
-        let tp = self.device.dev.boot.tp.clone();
-        let face = self.device.dev.graphs.session.face_mut();
-        match q4.rebalance_expert_cache(face, env, tp.as_ref()).await {
-            Ok(0) => {}
-            Ok(n) => owl_shared::log_info!(
-                "paged",
-                "adaptive 轮内重排: {n} 次换槽（host 侧配对搬页；不在内核换页事件环里）"
-            ),
-            Err(e) => owl_shared::log_warn!("paged", "轮内 adaptive 重平衡失败（继续用旧槽）: {e}"),
+        {
+            let env = self.device.dev.env();
+            let tp = self.device.dev.boot.tp.clone();
+            let face = self.device.dev.graphs.session.face_mut();
+            match q4.rebalance_expert_cache(face, env, tp.as_ref()).await {
+                Ok(0) => {}
+                Ok(n) => owl_shared::log_info!(
+                    "paged",
+                    "adaptive 轮内重排: {n} 次换槽（host 侧配对搬页；不在内核换页事件环里）"
+                ),
+                Err(e) => {
+                    owl_shared::log_warn!("paged", "轮内 adaptive 重平衡失败（继续用旧槽）: {e}")
+                }
+            }
         }
+        crate::utils::mrec("engine.adapt", t_adapt.elapsed());
     }
 
     /// **MoE 换页审计行**（`[probes] moe_audit`；只读、零 D2H）。

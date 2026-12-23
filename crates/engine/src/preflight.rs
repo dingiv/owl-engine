@@ -123,6 +123,39 @@ fn model_decl(
     intent: &LoadIntent,
 ) -> Result<String, String> {
     intent.check_arm(arm)?;
+    // **Qwen4 GGUF (`qwen4exp`) 走独立格式解析**（与 runtime loader 分派同源）：
+    // 它不走通用 qwen35 `open_decl/spec_from_gguf`（否则 `--check` 伪 FAIL、
+    // 真 boot 正常）。这里只做 KV 事实自证 + 摘要；不冒充 qwen35 几何对账。
+    if spec.path.extension().and_then(|e| e.to_str()) == Some("gguf") {
+        let arch = owl_models::formats::gguf::Gguf::open(spec.path)
+            .and_then(|g| g.arch().map(str::to_string))
+            .map_err(|e| format!("打开 GGUF {} 失败: {e}", spec.path.display()))?;
+        if arch == "qwen4exp" {
+            let set = owl_models::formats::qwen4::gguf::GgufSet::open_any(spec.path)
+                .map_err(|e| format!("{}: {e}", spec.path.display()))?;
+            let kv = owl_models::formats::qwen4::gguf::Qwen4GgufKv::read(&set)
+                .map_err(|e| format!("{}: {e}", spec.path.display()))?;
+            let full = kv.recurrent_layers.iter().filter(|&&r| !r).count();
+            let gdn = kv.recurrent_layers.iter().filter(|&&r| r).count();
+            return Ok(format!(
+                "{} ✓ qwen4exp({}) · {} 层（GDN {} / full {}）· H={} hq={} hkv={} hd={} · E={} top{} ff={} shexp={} · mtp={}",
+                spec.path.display(),
+                kv.arch,
+                kv.block_count,
+                gdn,
+                full,
+                kv.embedding_length,
+                kv.head_count,
+                kv.head_count_kv,
+                kv.key_length,
+                kv.expert_count,
+                kv.expert_used,
+                kv.expert_ff,
+                kv.expert_ff_shared,
+                kv.mtp_layers
+            ));
+        }
+    }
     let Some(decl) = open_decl(spec.path, arm.decl_source())? else {
         return Ok(format!(
             "{} 不可读(config.json 缺失)—— 几何校验跳过(真启动会失败)",

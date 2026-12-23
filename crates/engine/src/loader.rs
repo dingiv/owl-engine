@@ -194,10 +194,10 @@ fn attach_cpu_share(
             cpu.gpu_experts, runtime.spec.experts
         )));
     }
-    if cpu.gpu_experts != runtime.spec.slots {
+    if cpu.gpu_experts != runtime.spec.active_slots {
         return Err(ModelError::Msg(format!(
             "[store.moe] cpu_gpu_experts={} 必须等于 device_slots={}（GPU 子 bank 与 CPU 分界同源）",
-            cpu.gpu_experts, runtime.spec.slots
+            cpu.gpu_experts, runtime.spec.active_slots
         )));
     }
     // CPU 只在 TP rank0 算；rank1 仍用同一 N 槽 GPU 子 bank，CPU 区 expert
@@ -293,10 +293,10 @@ async fn attach_cpu_bridge<D: DeviceClient>(
             "[store.moe] cpu_bridge: hidden={hidden} top_k={top_k} 非法"
         )));
     }
-    if cpu.gpu_experts != runtime.spec.slots {
+    if cpu.gpu_experts != runtime.spec.active_slots {
         return Err(ModelError::Msg(format!(
-            "[store.moe] cpu_bridge: cpu_gpu_experts={} 必须等于 device_slots={}",
-            cpu.gpu_experts, runtime.spec.slots
+            "[store.moe] cpu_bridge: cpu_gpu_experts={} 必须等于 active_slots={}",
+            cpu.gpu_experts, runtime.spec.active_slots
         )));
     }
     if cpu.gpu_experts == 0 || cpu.gpu_experts >= runtime.spec.experts {
@@ -304,13 +304,6 @@ async fn attach_cpu_bridge<D: DeviceClient>(
             "[store.moe] cpu_bridge: cpu_gpu_experts={} 必须在 [1, {})",
             cpu.gpu_experts, runtime.spec.experts
         )));
-    }
-    if runtime.spec.rank.is_some()
-        && runtime.spec.evict != owl_models::layers::qwen4::moe::paged::EvictPolicy::Static
-    {
-        return Err(ModelError::Msg(
-            "[store.moe] cpu_bridge 阈值 mask 只支持 id 前缀；配 profile 请用 evict=static".into(),
-        ));
     }
     let threads = if cpu.threads == 0 {
         default_cpu_threads()
@@ -406,6 +399,12 @@ async fn attach_cpu_bridge<D: DeviceClient>(
         let (x_b, x_h) = bridge_host_alloc(face, i, "x", CPU_BRIDGE_MAX_T * hidden * 4).await?;
         let (parts_b, parts_h) =
             bridge_host_alloc(face, i, "parts", max_entries * hidden * 4).await?;
+        let row_dev = face
+            .alloc(Dtype::U32, max_entries, &format!("cpu-bridge.{i}.row_dev"))
+            .await?;
+        let weight_dev = face
+            .alloc(Dtype::F32, max_entries, &format!("cpu-bridge.{i}.weight_dev"))
+            .await?;
         for (addr, bytes) in [
             (req_h, 4),
             (done_h, 4),
@@ -439,6 +438,8 @@ async fn attach_cpu_bridge<D: DeviceClient>(
             expert: TensorOps::of_block(ex_b.id, Dtype::U32, vec![max_entries]),
             row: TensorOps::of_block(row_b.id, Dtype::U32, vec![max_entries]),
             weight: TensorOps::of_block(w_b.id, Dtype::F32, vec![max_entries]),
+            row_dev: TensorOps::of_block(row_dev.id, Dtype::U32, vec![max_entries]),
+            weight_dev: TensorOps::of_block(weight_dev.id, Dtype::F32, vec![max_entries]),
             x: TensorOps::of_block(x_b.id, Dtype::F32, vec![CPU_BRIDGE_MAX_T, hidden]),
             parts: TensorOps::of_block(parts_b.id, Dtype::F32, vec![max_entries, hidden]),
             host_req: req_h as usize,
@@ -1069,13 +1070,9 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
         residency: Option<f32>,
         quant: owl_models::layers::qwen4::moe::paged::PagedQuant,
         evict: owl_shared::config::MoeEvict,
-        profile: &str,
-        heat_dump: &str,
     ) -> Result<LoadedModel> {
-        self.load_qwen4_paged_with_cpu(
-            dir, enable_ple, slots, residency, quant, evict, profile, heat_dump, 0, None,
-        )
-        .await
+        self.load_qwen4_paged_with_cpu(dir, enable_ple, slots, residency, quant, evict, 0, None)
+            .await
     }
 
     /// P2：带 CPU share 的 Paged 装载（旧签名 = CPU None，测试零改动）。
@@ -1088,8 +1085,6 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
         residency: Option<f32>,
         quant: owl_models::layers::qwen4::moe::paged::PagedQuant,
         evict: owl_shared::config::MoeEvict,
-        profile: &str,
-        heat_dump: &str,
         ring_slots: usize,
         cpu: Option<PagedCpuCfg>,
     ) -> Result<LoadedModel> {
@@ -1100,12 +1095,11 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
             residency,
             quant,
             evict,
-            profile,
-            heat_dump,
             ring_slots,
             cpu,
             owl_models::layers::qwen4::moe::paged::AdaptiveCfg::default(),
             0.0,
+            false,
         )
         .await
     }
@@ -1120,12 +1114,11 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
         residency: Option<f32>,
         quant: owl_models::layers::qwen4::moe::paged::PagedQuant,
         evict: owl_shared::config::MoeEvict,
-        profile: &str,
-        heat_dump: &str,
         ring_slots: usize,
         cpu: Option<PagedCpuCfg>,
         adaptive: owl_models::layers::qwen4::moe::paged::AdaptiveCfg,
         pcie_frac: f32,
+        variable_slots: bool,
     ) -> Result<LoadedModel> {
         let cfg = owl_models::formats::qwen4::Qwen4Cfg::from_path(&dir.join("config.json"))?;
         // `[store.moe] residency` → 每层槽数（唯一换算点：这里才知道 E）。
@@ -1175,44 +1168,28 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
                 )));
             }
         }
+        let e_total = cfg.text.moe.num_experts;
+        let cap = if variable_slots && slots * 4 <= e_total {
+            (slots * 2).min(e_total)
+        } else {
+            slots
+        };
         let spec = owl_models::layers::qwen4::moe::paged::PagedSpec::new_with_quant(
-            cfg.text.moe.num_experts,
-            slots,
-            quant,
+            e_total, slots, quant,
         )
-        .map_err(ModelError::Msg)?
-        .with_evict(policy);
-        // `[store.moe] heat_dump`：在线热度档落点（空 = 关）。
-        let spec = if heat_dump.trim().is_empty() {
-            spec
+        .map_err(ModelError::Msg)?;
+        let spec = if cap != slots {
+            owl_shared::log_info!(
+                "boot",
+                "[store.moe] variable_slots: 每层活跃预算 {slots}，bank 容量 {cap}（总活跃 {}，容量 {}）",
+                slots * cfg.text.num_hidden_layers,
+                cap * cfg.text.num_hidden_layers
+            );
+            spec.with_capacity(cap).map_err(ModelError::Msg)?
         } else {
-            spec.with_heat_dump(Some(std::path::PathBuf::from(heat_dump)))
-        };
-        // `[store.moe] profile`：按路由热度放置（STRP v1；Strata 兼容）。
-        // ⚠️ STRP 的专家号是**全局 id**、行宽 = 全局 E；这与 `PagedSpec.experts`
-        // （单卡 = 全局 E，**EP 下 = 本地窗口**）只在单卡档同尺。EP 档要么在
-        // 读入时减 `expert_base`、要么拒 —— 目录档 EP 已在 model 之前被拒，
-        // GGUF 档没有 profile（`[store.moe]` 只收 format=qwen4）。
-        let spec = if profile.trim().is_empty() {
-            spec
-        } else {
-            let rank = read_expert_profile(
-                Path::new(profile),
-                cfg.text.num_hidden_layers,
-                cfg.text.moe.num_experts,
-            )?;
-            let spec = spec.with_rank(rank);
-            // **K=E 全驻留 + profile = 语义矛盾**（2026-12-17 复核）：全驻留
-            // 分支不走 plan/slot_ids，按 expert id 直接寻址槽 bank，而 profile
-            // 会把槽序置换 ⇒ 读错专家。这里在装载之前就拒（不等 build 期）。
-            if spec.slots == spec.experts {
-                return Err(ModelError::Msg(format!(
-                    "[store.moe] profile 只在 K<E 搬页档有意义（得 device_slots/residency = K=E={}）",
-                    spec.experts
-                )));
-            }
             spec
         };
+        let spec = spec.with_evict(policy);
         // **prefill CPU share 守卫**（2026-12-20）：需要 cpu_bridge + ring≥2 +
         // K<E + A8（CPU i8 腿与 W4A8 同口径）+ chunk 上限 ∈ [17, 4096]。
         let (pf_share, pf_max_t) = cpu
@@ -1400,9 +1377,14 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
         let mut moe_facts: Option<MoeLoad> = None;
         // **一个族一个装载类 + 一份参数**（2026-12-19）：原来这里是
         // `{dir,gguf} × {ple,head,paged}` 的 5 个自由函数分支 —— 组合写在函数名里。
+        // **GGUF 档必须把文件事实的 paged spec 交给 model build**（2026-12-22 修）：
+        // 旧重构后这里传了调用方的 `paged`（GGUF 入口 = None）⇒ model 走 E-bank
+        // 键（`mlp.experts.gate_proj`），而 GGUF 源只认逐专家键 ⇒ 装载期
+        // “未映射的键”当场死。GGUF 的专家槽数/块型只能从文件事实定。
+        let build_paged = paged.clone().or_else(|| gguf_spec.clone());
         let plan = owl_models::formats::qwen4::load::Qwen4LoadPlan {
             enable_ple,
-            paged: paged.clone(),
+            paged: build_paged,
             head_plan: self.head_plan,
             dense_plan: self.dense_plan,
             mtp_dense_plan: self.mtp_dense_plan,
@@ -1455,7 +1437,7 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
                 host_bytes: runtime.host_bytes,
                 layers: runtime.layers.len(),
                 experts: runtime.spec.experts,
-                slots: runtime.spec.slots,
+                slots: runtime.spec.active_slots,
                 expert_bytes: runtime
                     .device_bytes
                     .checked_div(runtime.layers.len().max(1) * runtime.spec.slots.max(1))
@@ -1533,7 +1515,7 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
                 host_bytes: runtime.host_bytes,
                 layers: runtime.layers.len(),
                 experts: runtime.spec.experts,
-                slots: runtime.spec.slots,
+                slots: runtime.spec.active_slots,
                 expert_bytes: runtime
                     .device_bytes
                     .checked_div(runtime.layers.len().max(1) * runtime.spec.slots.max(1))
@@ -1963,11 +1945,6 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
     }
 }
 
-/// **STRP v1 profile 读取**（`[store.moe] profile`；与 Strata 的
-/// `tools/make_profile.py` / `--expert-profile` 同格式）：
-///
-/// ```text
-/// magic "STRP" | u32 version=1 | u32 n_layers | u32 n_experts |
 /// **Qwen4 的权重来源**（2026-12-13）：HF 目录 vs GGUF 单文件（可 split）。
 #[derive(Clone, Copy, Debug)]
 pub enum Qwen4Src<'a> {
@@ -1996,114 +1973,5 @@ impl Qwen4Src<'_> {
                     .into(),
             )),
         }
-    }
-}
-
-/// u32 want | u32 n_ranked | n_ranked × (u16 layer, u16 expert)
-/// ```
-///
-/// 语义：pair 的**文件顺序 = 路由热度降序**；本函数把它折成每层一条排名
-/// （长度 n_experts，未被列出的 expert 按 id 升序补尾 —— 不静默丢）。
-/// 维度不符 / 版本不符 / pair 越界 ⇒ 响亮拒（不静默降级成"按 id 填"）。
-pub fn read_expert_profile(path: &Path, layers: usize, experts: usize) -> Result<Vec<Vec<u32>>> {
-    use std::io::Read;
-    let mut f = std::fs::File::open(path)
-        .map_err(|e| ModelError::Msg(format!("profile {}: 打不开: {e}", path.display())))?;
-    let mut head = [0u8; 24];
-    f.read_exact(&mut head)
-        .map_err(|e| ModelError::Msg(format!("profile {}: 头部读失败: {e}", path.display())))?;
-    if &head[0..4] != b"STRP" {
-        return Err(ModelError::Msg(format!(
-            "profile {}: 不是 STRP v1（magic 不符）",
-            path.display()
-        )));
-    }
-    let u = |i: usize| {
-        u32::from_le_bytes([
-            head[4 + i * 4],
-            head[5 + i * 4],
-            head[6 + i * 4],
-            head[7 + i * 4],
-        ])
-    };
-    let (version, nl, ne, _want, n_ranked) = (u(0), u(1), u(2), u(3), u(4));
-    if version != 1 {
-        return Err(ModelError::Msg(format!(
-            "profile {}: 版本 {version} ≠ 1",
-            path.display()
-        )));
-    }
-    if nl as usize != layers || ne as usize != experts {
-        return Err(ModelError::Msg(format!(
-            "profile {}: {nl}×{ne} 与模型 {layers}×{experts} 不符",
-            path.display()
-        )));
-    }
-    let mut raw = vec![0u8; n_ranked as usize * 4];
-    f.read_exact(&mut raw)
-        .map_err(|e| ModelError::Msg(format!("profile {}: 排名段读失败: {e}", path.display())))?;
-    let mut rank: Vec<Vec<u32>> = vec![Vec::with_capacity(experts); layers];
-    for i in 0..n_ranked as usize {
-        let l = u16::from_le_bytes([raw[i * 4], raw[i * 4 + 1]]) as usize;
-        let e = u16::from_le_bytes([raw[i * 4 + 2], raw[i * 4 + 3]]) as usize;
-        if l >= layers || e >= experts {
-            return Err(ModelError::Msg(format!(
-                "profile {}: 第 {i} 对 (layer {l}, expert {e}) 越界",
-                path.display()
-            )));
-        }
-        if rank[l].contains(&(e as u32)) {
-            continue; // 重复 pair：首个出现位置即热度位置
-        }
-        rank[l].push(e as u32);
-    }
-    for (l, r) in rank.iter_mut().enumerate() {
-        r.truncate(experts);
-        let mut seen = vec![false; experts];
-        for &x in r.iter() {
-            seen[x as usize] = true;
-        }
-        for (e, s) in seen.iter().enumerate() {
-            if !s {
-                r.push(e as u32);
-            }
-        }
-        debug_assert_eq!(r.len(), experts, "层 {l} 排名补齐后必须 = E");
-    }
-    Ok(rank)
-}
-
-#[cfg(test)]
-mod profile_tests {
-    use super::read_expert_profile;
-
-    fn write_strp(path: &std::path::Path, nl: u32, ne: u32, pairs: &[(u16, u16)]) {
-        let mut v = Vec::new();
-        v.extend_from_slice(b"STRP");
-        for x in [1u32, nl, ne, pairs.len() as u32, pairs.len() as u32] {
-            v.extend_from_slice(&x.to_le_bytes());
-        }
-        for (l, e) in pairs {
-            v.extend_from_slice(&l.to_le_bytes());
-            v.extend_from_slice(&e.to_le_bytes());
-        }
-        std::fs::write(path, v).unwrap();
-    }
-
-    #[test]
-    fn strp_v1_ranking_and_tail_fill() {
-        let p = std::env::temp_dir().join("owl-strp-test.bin");
-        // 层1：expert 3 最热、其次 1；层0：只有 2 被列出 ⇒ 其余按 id 升序补尾
-        write_strp(&p, 2, 4, &[(1, 3), (1, 1), (0, 2)]);
-        let r = read_expert_profile(&p, 2, 4).expect("读 profile");
-        assert_eq!(r[0], vec![2, 0, 1, 3]);
-        assert_eq!(r[1], vec![3, 1, 0, 2]);
-        // 维度不符 ⇒ 拒
-        assert!(read_expert_profile(&p, 3, 4).is_err());
-        assert!(read_expert_profile(&p, 2, 8).is_err());
-        // magic 不符 ⇒ 拒
-        std::fs::write(&p, b"NOPE").unwrap();
-        assert!(read_expert_profile(&p, 2, 4).is_err());
-        let _ = std::fs::remove_file(&p);
     }
 }

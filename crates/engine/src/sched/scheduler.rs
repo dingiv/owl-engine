@@ -560,6 +560,68 @@ fn queue_admission(
 }
 
 impl<D: DeviceClient> Engine<D> {
+    /// **生成重复保护**（turn 内采样侧）：最近 1024 token 中 8-gram 出现
+    /// ≥3 次的覆盖率 ≥ 0.25 时，把采样抬到 `temp>=1.0, presence>=1.5`
+    /// （第二次命中再抬到 `temp>=1.2, presence>=2.0`），最多两次/ turn。
+    /// 只改当前 turn 的 sampler，不改请求/配置；greedy 档也会切到采样
+    /// （decode/verify 图恒有 logits 输出，cand 缺席时走整行 logits 路）。
+    fn repetition_guard(&mut self) -> Result<()> {
+        use crate::sampling::{
+            repeat_coverage, REPEAT_CHECK_EVERY_TOKENS, REPEAT_COVERAGE_MIN,
+            REPEAT_MIN_OCCURRENCES, REPEAT_SHINGLE_TOKENS, REPEAT_WINDOW_TOKENS,
+        };
+        let act = self.ingress.active_turn_mut()?;
+        let n = act.out.len();
+        if n < REPEAT_WINDOW_TOKENS
+            || n < act
+                .repeat_checked
+                .saturating_add(REPEAT_CHECK_EVERY_TOKENS)
+        {
+            return Ok(());
+        }
+        act.repeat_checked = n;
+        let cov = repeat_coverage(
+            &act.out,
+            REPEAT_WINDOW_TOKENS,
+            REPEAT_SHINGLE_TOKENS,
+            REPEAT_MIN_OCCURRENCES,
+        );
+        if cov < REPEAT_COVERAGE_MIN {
+            return Ok(());
+        }
+        if act.repeat_boosts >= 2 {
+            if !act.repeat_stop {
+                act.repeat_stop = true;
+                owl_shared::log_warn!(
+                    "repeat-guard",
+                    "生成重复检测: out={n} coverage={cov:.3} 两次采样提升后仍重复 ⇒ 本 turn 按 Length 收尾"
+                );
+            }
+            return Ok(());
+        }
+        let old_temp = act.sampler.temp;
+        let old_pres = act.sampler.presence_penalty;
+        if act.repeat_boosts == 0 {
+            act.sampler.temp = act.sampler.temp.max(1.0);
+            act.sampler.presence_penalty = act.sampler.presence_penalty.max(1.5);
+        } else {
+            act.sampler.temp = act.sampler.temp.max(1.2);
+            act.sampler.presence_penalty = act.sampler.presence_penalty.max(2.0);
+        }
+        act.sampler_on = true;
+        act.repeat_boosts += 1;
+        owl_shared::log_warn!(
+            "repeat-guard",
+            "生成重复检测: out={n} coverage={cov:.3} ⇒ 采样提升 temp {:.2}->{:.2} presence {:.2}->{:.2} (#{})",
+            old_temp,
+            act.sampler.temp,
+            old_pres,
+            act.sampler.presence_penalty,
+            act.repeat_boosts
+        );
+        Ok(())
+    }
+
     /// **设备快照换键（两 rank 池 + store 账一次成功或回滚）**。
     ///
     /// 顺序律：先确认设备/peer 槽上真有旧键（纯查询），再改 store 账；
@@ -1231,6 +1293,9 @@ impl<D: DeviceClient> Engine<D> {
             ignore_eos,
             sampler: eff_sampler,
             sampler_on,
+            repeat_checked: 0,
+            repeat_boosts: 0,
+            repeat_stop: false,
             stop: opts.stop,
             emitted: 0,
             trim_text_to: None,
@@ -3234,6 +3299,11 @@ impl<D: DeviceClient> Engine<D> {
             return Ok(SchedulerOutput::Step { begin, action });
         }
 
+        // **生成重复保护**：每 256 个已生成 token 查一次最近 1024 token 的
+        // 8-gram 重复覆盖率；命中（>=0.25）就提升温度/presence_penalty，
+        // 让采样自己跳出复读吸引子（对齐 Strata 的 reasoning loop recovery
+        // 采样侧；无 prompt 重写，因此可在 turn 内原地生效）。
+        self.repetition_guard()?;
         // 生成相位:decode 单步 / 投机轮(host 派生量备齐 —— 物理槽/跨页增长)
         let (sid, token, pos) = {
             let act = self.ingress.active_turn()?;

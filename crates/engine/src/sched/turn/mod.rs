@@ -457,6 +457,12 @@ pub(crate) struct ActiveTurn {
     pub(crate) sampler: SamplerCfg,
     /// 本 turn 是否走采样路径(temp=0 或 flavor greedy 档 = 否)
     pub(crate) sampler_on: bool,
+    /// 重复检测上次检查时的 `out.len()`（每 256 token 查一次）。
+    pub(crate) repeat_checked: usize,
+    /// 已触发的重复采样提升次数（最多 2 次；0 = 尚未触发）。
+    pub(crate) repeat_boosts: u8,
+    /// 两次采样提升后仍判重复 ⇒ 下一次发射即按 Length 收尾（防无限复读）。
+    pub(crate) repeat_stop: bool,
     /// 停止串(AGT-06;空 = 不启用)
     pub(crate) stop: Vec<String>,
     /// 已发射文本字节数(`decoded` 为全量;stop 回吐 holdback 用)

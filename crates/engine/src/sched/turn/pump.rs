@@ -132,7 +132,9 @@ impl<D: DeviceClient> Engine<D> {
                             owl_shared::log_warn!("store", "空转排空失败(rank{rank}): {e}");
                         }
                     }
+                    let t_trim = std::time::Instant::now();
                     let freed = self.device.trim_pools().await;
+                    crate::utils::mrec("engine.idle.trim", t_trim.elapsed());
                     let total: u64 = freed.iter().filter_map(|(_, r)| r.as_ref().ok()).sum();
                     if total > 0 {
                         owl_shared::log_info!(
@@ -277,6 +279,12 @@ impl<D: DeviceClient> Engine<D> {
                         }
                         owl_shared::timer_end!("engine.phase.decode");
                         self.device.set_phase(saved);
+                        // **纯 decode 也要打自适应拍**：此前只给 SpecRound 打，
+                        // depth=0 档只在 turn 末学一次（4 turns 仅 2 次，hit 29.8%）。
+                        // 节奏闸仍在模型侧（adapt_every）；关档/样本不足返回 Ok(0)。
+                        if r.is_ok() {
+                            self.moe_adapt_round().await;
+                        }
                         r
                     }
                     StepAction::BatchDecode { rows } => {
@@ -289,6 +297,7 @@ impl<D: DeviceClient> Engine<D> {
                         self.device.set_phase(saved);
                         if let Ok(ev) = &r {
                             owl_shared::log_debug!("batch", "批步完成 n={n} first={ev:?}");
+                            self.moe_adapt_round().await;
                         }
                         r
                     }

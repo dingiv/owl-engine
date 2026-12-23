@@ -1483,6 +1483,14 @@ impl<D: DeviceClient> DeviceClient for DeviceHandle<D> {
         self.inner.htod_borrowed_batch(writes)
     }
 
+    fn htod_borrowed_batch_on(
+        &mut self,
+        stream: UpStream,
+        writes: &[(&Bytes, usize, &[u8])],
+    ) -> impl Future<Output = Result<(), ModelError>> + Send {
+        self.inner.htod_borrowed_batch_on(stream, writes)
+    }
+
     fn host_register(
         &mut self,
         ptr: usize,

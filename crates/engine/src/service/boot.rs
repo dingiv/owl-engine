@@ -51,16 +51,14 @@ pub struct BootSpec {
     pub ple_table: owl_shared::config::PleTableTier,
     /// `[store.moe] evict`：槽驱逐策略（lru / lfu）。
     pub moe_evict: owl_shared::config::MoeEvict,
-    /// `[store.moe] profile`：按热度放置的 STRP profile（空 = 关）。
-    pub moe_profile: String,
-    /// `[store.moe] heat_dump`：在线热度档落点（空 = 关）。
-    pub moe_heat_dump: String,
     /// `[store.moe] ring_slots`：第二刀 prefill ring 槽数（0 = 关）。
     pub moe_ring_slots: usize,
     /// `[store.moe] adaptive`：turn 边界 decayed-LFU 重平衡（P1）。
     pub moe_adaptive: owl_models::layers::qwen4::moe::paged::AdaptiveCfg,
     /// `[store.moe] pcie_frac`：有桥时 miss 的 PCIe 车道份额（0..1）。
     pub moe_pcie_frac: f32,
+    /// `[store.moe] variable_slots`：高卸载档每层容量 2K、总活跃预算不变。
+    pub moe_variable_slots: bool,
     /// `[store.moe] cpu_*`（P2；None = 纯 GPU）。
     pub moe_cpu: Option<crate::PagedCpuCfg>,
     pub quant: owl_shared::config::QuantScheme,
@@ -383,12 +381,11 @@ async fn load_shard(
                     spec.paged_experts_residency,
                     quant,
                     spec.moe_evict,
-                    &spec.moe_profile,
-                    &spec.moe_heat_dump,
                     spec.moe_ring_slots,
                     spec.moe_cpu,
                     spec.moe_adaptive,
                     spec.moe_pcie_frac,
+                    spec.moe_variable_slots,
                 )
                 .await
         } else if matches!(arm, LoadArm::Qwen4Fp8) {

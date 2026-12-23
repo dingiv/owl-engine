@@ -481,6 +481,7 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
         // 账源由 `mem/store_ops/turn_release.rs::ledger_written` 在调本钩子前写好
         // (中断路径已把"已写入"写回会话账)。
         // 盘索引/空转拍仍只给 TurnEnd:中断路径要便宜。
+        let t_publish = std::time::Instant::now();
         if release.publish && self.engine.device.paged() {
             let page = self.engine.device.dev.pool.geom.page.max(1);
             match self
@@ -509,7 +510,9 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                 Err(e) => return Err(e),
             }
         }
+        crate::utils::mrec("store.release.publish", t_publish.elapsed());
         // ── H3b：盘索引 / 空转拍（只给正常收尾）─────────────────
+        let t_disk = std::time::Instant::now();
         if release.kind == ReleaseKind::TurnEnd {
             // **S6.1：盘上链索引**（内容可能还没溢写 ⇒ boot 按内容截断）。
             // 会话账此刻仍在（turn 终局不再抹账）。
@@ -548,8 +551,10 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                 }
             }
         }
+        crate::utils::mrec("store.release.disk", t_disk.elapsed());
 
         // ── H6：表/引用归零（会话账留着；只还设备表） ----------------------
+        let t_table = std::time::Instant::now();
         {
             let r = self.engine.store.release_turn_table(release.session);
             match (release.kind, r) {
@@ -562,8 +567,10 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                 }
             }
         }
+        crate::utils::mrec("store.release.table", t_table.elapsed());
 
         // ── DFlash2 pending tap：正常终局补 encode，中断路径丢弃 ──────
+        let t_dflash = std::time::Instant::now();
         // 必须先于 N4：短轮（首 token 后立刻完成）的 concat 根块此时仍挂在
         // Turn(t) 名下；drain 会 encode 并释放根块。正常终局不能 discard：
         // 前缀缓存下一轮会命中这段 token，草稿 KV 缺写无法再补。
@@ -574,11 +581,13 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
         if let Err(e) = pending {
             owl_shared::log_warn!("dflash", "turn {turn} 收尾:pending tap 处理失败: {e}");
         }
+        crate::utils::mrec("store.release.dflash", t_dflash.elapsed());
 
         // ── 归属下行（会话恒活 ⇒ Session(s)） ----------------------------
         self.engine.device.set_ctx_after_turn(release.session);
 
         // ── N4：池清点 + 未归还清单 + 兜底释放 + trim ---------------------
+        let t_eager = std::time::Instant::now();
         // **先交还 eager 档的瞬态输出**(2026-10-28):那批块是 plan 自己持有的
         // 句柄(要到下一步开头才回收);若让 N4 兼底释放先跑(它会把借出登记
         // 删掉并真 free),下一 turn 头部就会对同一批 id 双 free —— 实测
@@ -595,7 +604,9 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                 );
             }
         }
+        crate::utils::mrec("store.release.eager", t_eager.elapsed());
         // **先抽干解释器块池**（2026-12-15 定谳）：池 `give_back` 入池的块在 store
+        let t_interp = std::time::Instant::now();
         // 块账上仍算 `Turn(t)` 在借，而下面的 N4 兜底按归属清扫会把它们**真 free**
         // ⇒ 池的空闲表留下已死 id（下一 turn/下一 chunk 取出来写 = `DeadBlock` 或
         // 静默脏数据）。池的生命周期只由池自己决定：先真 free，再清点/清扫。
@@ -607,6 +618,8 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                 owl_shared::log_warn!("store", "turn {turn} 收尾:抽干 peer 解释器块池失败: {e}");
             }
         }
+        crate::utils::mrec("store.release.interp", t_interp.elapsed());
+        let t_n4 = std::time::Instant::now();
         self.engine.store.report_unreturned(turn)?;
         let force = self.engine.n4_force_release(turn).await;
         match (release.kind, force) {
@@ -617,31 +630,13 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
                 return Ok(StoreOutcome::default());
             }
         }
-        // **池缓存回收**（2026-10-20 §23.9）：`RELEASE_THRESHOLD=∞` ⇒ turn 内
-        // 的峰值缓存**永不**还 OS（peer 侧实测 3.3 GiB 长期挂着，长 prefill
-        // 因此提前撞 `vram-hard-budget`）。turn 收尾清一次：块账不变，
-        // 只把"已 free 的缓存页"还给驱动。
-        let freed = self.engine.device.trim_pools().await;
-        // 让**紧随其后的 Idle 出口**再清一次：turn 收尾路径里还有一批
-        // 大额临时块是在 TurnEnd 之后才 free 的（实测 peer 3.0 GiB）。
+        crate::utils::mrec("store.release.n4", t_n4.elapsed());
+        // **池缓存回收延后到 Idle 出口**（2026-12-22 实测）：`cuMemPoolTrimTo(0)`
+        // 在 turn 收尾关键路径上要 ~5ms（`store.release.trim` p50 5.03ms）。
+        // 紧随其后的 Idle 分支本来就会再清一次（`expire_trim` 强制到点），
+        // 所以这里只作废节拍、让 Idle 一次收干净：终态事件先回客户端，
+        // 清池落在其后。块账不变，只是把"已 free 的缓存页"还给驱动。
         self.engine.telemetry.hk.expire_trim();
-        for (rank, r) in freed {
-            match r {
-                Ok(0) => {}
-                Ok(n) => owl_shared::log_info!(
-                    "store",
-                    "池缓存回收:turn {turn} rank{rank} 释放 {:.1} MiB(已 free 的池页还给驱动)",
-                    n as f64 / 1048576.0
-                ),
-                // 收尾路径的可失败调用：如实 WARN（不静默；也不升级为 turn 失败 ——
-                // 显存多占一点不影响正确性，下一 turn 的压力旁路还会再试）
-                Err(e) => {
-                    owl_shared::log_warn!("store", "池缓存回收失败(turn {turn} rank{rank}): {e}")
-                }
-            }
-        }
-        // **宿主快照块回补**：turn 已收尾，这里没有首 token 在等；每次只补
-        // 两块，避免把 1.2 GiB 的落页成本一次塞进尾延迟。
 
         Ok(StoreOutcome::default())
     }

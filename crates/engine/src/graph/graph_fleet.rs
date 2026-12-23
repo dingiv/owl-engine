@@ -1972,9 +1972,18 @@ impl<D: DeviceClient> GraphFleet<D> {
             });
         }
         if fold_on {
+            let ng = gdn_caches.len();
+            let group4 = boot.model.fold_group4();
             let per = if boot.model.gdn_fold_replay3() { 2 } else { 4 };
-            for i in 0..gdn_caches.len() * per {
-                let shape = if per == 2 {
+            let n_roots = if group4 { ng + ng.div_ceil(4) } else { ng * per };
+            for i in 0..n_roots {
+                let shape = if group4 {
+                    if i < ng {
+                        vec![rows, dims.nk * dims.hk]
+                    } else {
+                        vec![rows, dims.nv, dims.hv]
+                    }
+                } else if per == 2 {
                     if i % 2 == 0 {
                         vec![rows, dims.nk * dims.hk]
                     } else {
@@ -2672,7 +2681,9 @@ impl<D: DeviceClient> GraphFleet<D> {
         let knobs = boot.knobs;
         let mut fold_graphs = Vec::new();
         let roots_per_layer = if boot.model.gdn_fold_replay3() { 2 } else { 4 };
-        let n_roots = pool.gdn_count() * roots_per_layer;
+        let ng = pool.gdn_count();
+        let group4 = boot.model.fold_group4();
+        let n_roots = if group4 { ng + ng.div_ceil(4) } else { ng * roots_per_layer };
         // **单图覆盖全部 rows(2026-10-22)**:fold 的 m 只影响 record/输出视图形状
         // 与网格 tile 数(≤32 行恒 1 tile);conv/recurrence 核按设备侧 `cu=[0,rows]`
         // 截断 ⇒ 按**最大 rows + 1** 捕一张,回放时写 `cu` 即可。
@@ -2706,7 +2717,13 @@ impl<D: DeviceClient> GraphFleet<D> {
             let d = dims;
             let mut fouts = Vec::with_capacity(n_roots);
             for i in 0..n_roots {
-                let shape = if roots_per_layer == 2 {
+                let shape = if group4 {
+                    if i < ng {
+                        vec![m1, d.nk * d.hk]
+                    } else {
+                        vec![m1, d.nv, d.hv]
+                    }
+                } else if roots_per_layer == 2 {
                     if i % 2 == 0 {
                         vec![m1, d.nk * d.hk]
                     } else {

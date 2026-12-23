@@ -20,7 +20,7 @@
 //! 2. **行号上界**：核内不查边界（越界 = 读相邻 host 页）。本模块按
 //!    `table.rows()` **逐条校验**，越界 = `Err`。
 
-use owl_iface::contract::{DeviceClient, Dtype, ModelError, Shape};
+use owl_iface::contract::{Bytes, DeviceClient, Dtype, ModelError, Shape};
 use owl_kernels::client::ple::PleLookupCall;
 use owl_models::ple::config::PleCfg;
 use owl_models::ple::hash::NgramLayout;
@@ -38,6 +38,11 @@ pub(crate) struct PleRuntime {
     cfg: PleCfg,
     layout: NgramLayout,
     table: PleTable,
+    /// **常驻 `ple.ids` 设备块**（boot 期分配，256 KiB）：旧形每轮
+    /// `htod_async` 现分配 + `free`（各一条 host/server 命令）；
+    /// verify 每轮 `spec.prep.ple.write` p50 ~0.16ms，复用后只一条
+    /// `htod_batch` 写。`None` = 测试桩/未走 load 的实例（回退旧形）。
+    ids_pool: Option<Bytes>,
 }
 
 impl PleRuntime {
@@ -69,7 +74,12 @@ impl PleRuntime {
                 cfg.head_dim()
             )));
         }
-        Ok(Self { cfg, layout, table })
+        Ok(Self {
+            cfg,
+            layout,
+            table,
+            ids_pool: None,
+        })
     }
 
     /// **从检查点把 PLE 大表装进 pinned host 段**（2026-12-05）。
@@ -102,7 +112,15 @@ impl PleRuntime {
             report.total_s,
             table.kind()
         );
-        Self::new(cfg, layout, table)
+        let mut rt = Self::new(cfg, layout, table)?;
+        // 256 KiB 常驻 ids 池（65536 行 × u32；覆盖 decode/verify/常见 prefill
+        // 分块）；更大 n_ids（罕见巨型 chunk）走旧 htod_async 路径。
+        let pool = face
+            .alloc(Dtype::U32, 1usize << 16, "ple.ids.pool")
+            .await?
+            .view(Dtype::U32, 1);
+        rt.ids_pool = Some(pool);
+        Ok(rt)
     }
 
     pub(crate) fn cfg(&self) -> &PleCfg {
@@ -365,9 +383,21 @@ impl PleRuntime {
             return Ok(());
         }
         let ids_bytes: Vec<u8> = rows.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let ids = face
-            .htod_async(Dtype::U32, &Shape::from(vec![n_ids]), &ids_bytes, "ple.ids")
-            .await?;
+        // 常驻池有容量 ⇒ 视图块长度 = n_ids（`PleLookupCall::new` 的 len 校验
+        // 只认视图 len；底层 pool 余量不读）+ 单条 `htod_batch` 覆写。
+        let (ids, pooled) = match &self.ids_pool {
+            Some(pool) if n_ids <= pool.len => {
+                (Bytes::new(pool.id, n_ids, Dtype::U32, 1), true)
+            }
+            _ => (
+                face.htod_async(Dtype::U32, &Shape::from(vec![n_ids]), &ids_bytes, "ple.ids")
+                    .await?,
+                false,
+            ),
+        };
+        if pooled {
+            face.htod_batch(&[(&ids, 0, &ids_bytes)]).await?;
+        }
         let block = self
             .table
             .block()
@@ -397,12 +427,10 @@ impl PleRuntime {
             self.probe_emb(face, rows, &ids, &ids_bytes, out, host)
                 .await?;
         }
-        // **本 chunk 用毕即还 `ple.ids`**（2026-12-13 定谳，C 线移植）：`htod` 每次
-        // 调用都新分配一块行号，旧实现从不归还 —— N4 实测**每 turn 92 块**
-        //（`ple.ids ×92 / 82 KiB`，2048-token prefill 的查表调用数）。
-        // `free` 是**流序**的（消费 kernel 已入队、同流保序）⇒ 紧跟 launch 之后
-        // 归还不需要额外同步，也不会被后续 kernel 读到。
-        face.free(&[ids.id]).await?;
+        // 常驻池块不归还（boot 期模型生命周期）；回退的每轮块仍按流序 free。
+        if !pooled {
+            face.free(&[ids.id]).await?;
+        }
         Ok(())
     }
 

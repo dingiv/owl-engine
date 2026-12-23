@@ -312,8 +312,6 @@ fn gpu_qwen4_awq_tp1_fp8kv_canary() {
                                 _ => owl_models::layers::qwen4::moe::paged::PagedQuant::AwqG32,
                             },
                             owl_shared::config::MoeEvict::Lru,
-                            "",
-                            "",
                         )
                         .await
                         .expect("AWQ 装载(单卡)");
@@ -652,8 +650,6 @@ async fn body(dir: std::path::PathBuf, oa: usize, ob: usize) {
                                     None, // residency（P2：None = 不设驻留比）
                                     paged_quant,
                                     owl_shared::config::MoeEvict::Lru,
-                                    "",
-                                    "",
                                 )
                                 .await
                         }
@@ -688,8 +684,6 @@ async fn body(dir: std::path::PathBuf, oa: usize, ob: usize) {
                                     None, // residency（P2：None = 不设驻留比）
                                     paged_quant,
                                     owl_shared::config::MoeEvict::Lru,
-                                    "",
-                                    "",
                                 )
                                 .await
                         }
@@ -724,8 +718,6 @@ async fn body(dir: std::path::PathBuf, oa: usize, ob: usize) {
                     None, // residency
                     paged_quant,
                     owl_shared::config::MoeEvict::Lru,
-                    "",
-                    "",
                 )
                 .await
                 .expect("rank0 装载"),
@@ -750,8 +742,6 @@ async fn body(dir: std::path::PathBuf, oa: usize, ob: usize) {
                     None, // residency
                     paged_quant,
                     owl_shared::config::MoeEvict::Lru,
-                    "",
-                    "",
                 )
                 .await
                 .expect("rank1 装载"),
@@ -1011,8 +1001,6 @@ async fn body_vision(dir: std::path::PathBuf, oa: usize, ob: Option<usize>) {
                     None, // residency
                     quant,
                     owl_shared::config::MoeEvict::Lru,
-                    "",
-                    "",
                 )
                 .await
             }
@@ -1034,8 +1022,6 @@ async fn body_vision(dir: std::path::PathBuf, oa: usize, ob: Option<usize>) {
                         None, // residency
                         quant,
                         owl_shared::config::MoeEvict::Lru,
-                        "",
-                        "",
                     )
                     .await
                 }

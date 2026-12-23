@@ -495,41 +495,93 @@ impl GpuServer {
             Err(e) => return ack.send(Err(e)),
         };
         let t_enq = std::time::Instant::now();
+        // **同命令内按块去重 + CUDA 13 批量拷贝**（2026-12-23）：专家换槽一次
+        // 256 expert ×9 段 = 2304 条，指向 9×touched_layer 个块。旧循环逐条
+        // check_range/wait_zeroing/block_ptr，且每条一次 `cuMemcpyHtoDAsync`
+        // ——主机侧 ~10µs/发 = 23ms，全落在轮间自适应。这里每块只查一次，
+        // 然后用 `cuMemcpyBatchAsync_v2` 一个 API 提交整批（同流 FIFO 不变）。
+        let mut cache: std::collections::HashMap<u64, (u64, usize)> =
+            std::collections::HashMap::new();
+        let mut h2d_blocks: Vec<u64> = Vec::new();
+        let mut dsts: Vec<u64> = Vec::with_capacity(writes.len());
+        let mut srcs: Vec<u64> = Vec::with_capacity(writes.len());
+        let mut sizes: Vec<usize> = Vec::with_capacity(writes.len());
         for (done, (block, offset_bytes, host_ptr, len_bytes)) in writes.iter().enumerate() {
             if *host_ptr == 0 || *len_bytes == 0 {
                 return ack.send(Err(ModelError::Msg(format!(
                     "htod_raw_chunks: 第 {done} 条 host_ptr/len 非法（空指针或零长）"
                 ))));
             }
-            if let Err(e) =
-                self.ctx()
-                    .check_range(*block, *offset_bytes, *len_bytes, "htod-raw-chunks")
-            {
-                return ack.send(Err(e));
-            }
-            // 清零序（与 htod_raw 同律：写前等该块 memset）
-            if let Err(e) = self.ctx_mut().wait_zeroing(*block, stream_id as u64) {
-                return ack.send(Err(e));
-            }
-            let dptr = match self.ctx().block_ptr(*block, &stream) {
-                Ok((p, _)) => p,
-                Err(e) => return ack.send(Err(e)),
+            let (dptr, block_bytes) = match cache.get(block).copied() {
+                Some(hit) => hit,
+                None => {
+                    let blen = match self.ctx().block_len(*block) {
+                        Ok(n) => n,
+                        Err(e) => {
+                            return ack.send(Err(ModelError::Msg(format!(
+                                "[htod-raw-chunks-arg] id={block} :: {e}"
+                            ))))
+                        }
+                    };
+                    // 清零序（与 htod_raw 同律：写前等该块 memset；同块一次够）。
+                    if let Err(e) = self.ctx_mut().wait_zeroing(*block, stream_id as u64) {
+                        return ack.send(Err(e));
+                    }
+                    let p = match self.ctx().block_ptr(*block, &stream) {
+                        Ok((p, _)) => p,
+                        Err(e) => return ack.send(Err(e)),
+                    };
+                    cache.insert(*block, (p, blen));
+                    if stream_id as u64 == crate::state::STREAM_H2D {
+                        h2d_blocks.push(*block);
+                    }
+                    (p, blen)
+                }
             };
-            // SAFETY：借用契约见 Command::HtodRawChunks 注（调用方 sync 前保活）。
-            let src = unsafe { std::slice::from_raw_parts(*host_ptr as *const u8, *len_bytes) };
-            // SAFETY：同上；dptr 只读块的已校验区间。
-            if let Err(e) =
-                unsafe { memcpy_htod_async(dptr + *offset_bytes as u64, src, stream.cu_stream()) }
+            if *offset_bytes > block_bytes
+                || *len_bytes > block_bytes.saturating_sub(*offset_bytes)
             {
                 return ack.send(Err(ModelError::Msg(format!(
-                    "htod raw chunks async（第 {done}/{}) : {e:?}",
-                    writes.len()
+                    "[htod-raw-chunks-arg] id={block} 越界:offset={} + len={} > block_len={block_bytes}",
+                    *offset_bytes, *len_bytes
                 ))));
             }
-            if stream_id as u64 == crate::state::STREAM_H2D {
-                if let Err(e) = self.ctx().note_h2d_write(*block) {
-                    return ack.send(Err(e));
-                }
+            dsts.push(dptr + *offset_bytes as u64);
+            srcs.push(*host_ptr as u64);
+            sizes.push(*len_bytes);
+        }
+        let count = dsts.len();
+        if count > 0 {
+            use cudarc::driver::sys::{
+                cuMemcpyBatchAsync_v2, CUmemcpyAttributes, CUmemcpySrcAccessOrder,
+                CUresult,
+            };
+            let mut attr: CUmemcpyAttributes = unsafe { std::mem::zeroed() };
+            attr.srcAccessOrder = CUmemcpySrcAccessOrder::CU_MEMCPY_SRC_ACCESS_ORDER_STREAM;
+            let mut attrs = [attr];
+            let mut attrs_idxs = [0usize];
+            let r = unsafe {
+                cuMemcpyBatchAsync_v2(
+                    dsts.as_mut_ptr(),
+                    srcs.as_mut_ptr(),
+                    sizes.as_mut_ptr(),
+                    count,
+                    attrs.as_mut_ptr(),
+                    attrs_idxs.as_mut_ptr(),
+                    1,
+                    stream.cu_stream(),
+                )
+            };
+            if r != CUresult::CUDA_SUCCESS {
+                return ack.send(Err(ModelError::Msg(format!(
+                    "htod raw chunks batch async（count={count}）: {r:?}"
+                ))));
+            }
+        }
+        // 同流 FIFO 下，一个块的所有写都排在命令尾部事件之前 ⇒ 每块只记一次。
+        if stream_id as u64 == crate::state::STREAM_H2D {
+            if let Err(e) = self.ctx().note_h2d_write_batch(&h2d_blocks) {
+                return ack.send(Err(e));
             }
         }
         self.sink.timer("srv.htod.raw_chunks_enq", t_enq.elapsed());

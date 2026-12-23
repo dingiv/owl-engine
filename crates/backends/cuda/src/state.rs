@@ -1876,25 +1876,38 @@ impl GpuCtx {
     ///
     /// 捕获期**响亮拒**：图内不能有跨流 wait，装载期的上传也就不该进捕获窗。
     pub(super) fn note_h2d_write(&self, id: u64) -> Result<(), ModelError> {
+        self.note_h2d_write_batch(&[id])
+    }
+
+    /// **批量登记 H2d 写入**：同一命令里写的所有块共享**一个流尾事件**
+    /// （同流 FIFO 下事件记录在全部拷贝之后即覆盖全部块）。旧逐块建事件
+    /// 在 256 expert×9 块换槽时是 360 次 `cuEventCreate/Record`，主机侧
+    /// ~2ms；现在 1 次（2026-12-23）。
+    pub(super) fn note_h2d_write_batch(&self, ids: &[u64]) -> Result<(), ModelError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
         if self.capture.is_some() {
             return Err(ModelError::Msg(format!(
-                "H2d 上传写块 {id} 发生在**捕获窗内** —— 装载期上传必须落在捕获之前 \
-                 （图内无法表达跨流事件序）"
+                "H2d 上传写块 {:?} 发生在**捕获窗内** —— 装载期上传必须落在捕获之前 \
+                 （图内无法表达跨流事件序）",
+                ids
             )));
         }
         let st = self.stream(STREAM_H2D)?.clone();
         let ev = crate::ffi::event_create(crate::ffi::sys::CUevent_flags::CU_EVENT_DISABLE_TIMING)
-            .map_err(|e| ModelError::Msg(format!("note_h2d_write({id}): 建事件 {e:?}")))?;
+            .map_err(|e| ModelError::Msg(format!("note_h2d_write_batch: 建事件 {e:?}")))?;
         unsafe { crate::ffi::event_record(ev, st.cu_stream()) }
-            .map_err(|e| ModelError::Msg(format!("note_h2d_write({id}): 记入 {e:?}")))?;
+            .map_err(|e| ModelError::Msg(format!("note_h2d_write_batch: 记入 {e:?}")))?;
         let mut led = self.h2d_ev.borrow_mut();
-        if let Some(old) = led.insert(id, TailEvent(ev)) {
-            // 同块再次 H2d 写：旧事件可能仍挂在某个等待上 ⇒ **不许销毁**
-            // （销毁在飞事件是 UB）；留着等 `clear_h2d_ev`/`free` 统一收。
-            let _ = old;
+        for id in ids {
+            if let Some(old) = led.insert(*id, TailEvent(ev)) {
+                // 同块再次 H2d 写：旧事件可能仍挂在等待上 ⇒ 不销毁（契约同旧）。
+                let _ = old;
+            }
         }
         self.h2d_marks
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            .fetch_add(ids.len() as u64, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 
@@ -1929,20 +1942,36 @@ impl GpuCtx {
     /// **H2d 账清空**（`sync`/`fence_streams(H2d)` 之后：设备已排干，账不再需要）。
     pub(super) fn clear_h2d_ev(&mut self) {
         let mut led = self.h2d_ev.borrow_mut();
+        let mut uniq: Vec<crate::ffi::sys::CUevent> = Vec::new();
         for (_, ev) in led.drain() {
+            if !uniq.contains(&ev.0) {
+                uniq.push(ev.0);
+            }
+        }
+        for ev in uniq {
             unsafe {
-                let _ = crate::ffi::event_destroy(ev.0);
+                let _ = crate::ffi::event_destroy(ev);
             }
         }
     }
 
-    /// 块回收时清 H2d 账（防 id 复用后误等陈旧事件）。
+    /// 块回收时清 H2d 账（防 id 复用后误等陈旧事件）。共享事件仅在最后
+    /// 一个引用移除时销毁。
     pub(super) fn drop_h2d_ev(&mut self, ids: &[u64]) {
         let mut led = self.h2d_ev.borrow_mut();
+        let mut removed: Vec<crate::ffi::sys::CUevent> = Vec::new();
         for id in ids {
             if let Some(ev) = led.remove(id) {
+                if !removed.contains(&ev.0) {
+                    removed.push(ev.0);
+                }
+            }
+        }
+        for ev in removed {
+            let still = led.values().any(|x| x.0 == ev);
+            if !still {
                 unsafe {
-                    let _ = crate::ffi::event_destroy(ev.0);
+                    let _ = crate::ffi::event_destroy(ev);
                 }
             }
         }

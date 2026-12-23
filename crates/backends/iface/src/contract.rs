@@ -1112,6 +1112,37 @@ pub trait DeviceClient: Send {
         }
     }
 
+    /// **批量零拷贝 H2D（可选落点流）**：`Compute` = 与图同流 FIFO；`H2d` =
+    /// 异步搬运流，调用方在切换槽表/消费前必须 [`Self::fence_streams`]`(UpStream::H2d)`。
+    ///
+    /// 缺省实现按 [`Self::htod_borrowed_batch`] 的同步流语义执行（跨流后补 fence），
+    /// 只有具备独立 H2d 流的后端覆写为真异步入队。
+    fn htod_borrowed_batch_on(
+        &mut self,
+        stream: UpStream,
+        writes: &[(&Bytes, usize, &[u8])],
+    ) -> impl Future<Output = Result<(), ModelError>> + Send
+    where
+        Self: Sized,
+    {
+        let raw: Vec<(Bytes, usize, usize, usize)> = writes
+            .iter()
+            .map(|(b, off, data)| ((*b).clone(), *off, data.as_ptr() as usize, data.len()))
+            .collect();
+        let h2d = stream == UpStream::H2d;
+        async move {
+            for (b, off, ptr, len) in raw {
+                // SAFETY：借用契约同 `htod_borrowed_batch`（调用方保活到 sync/fence）。
+                let src = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };
+                self.htod_borrowed_async(&b, off, src).await?;
+            }
+            if h2d {
+                self.fence_streams(UpStream::H2d).await?;
+            }
+            Ok(())
+        }
+    }
+
     /// **swap = 一条原子命令**(设计卷 §15;2026-10-16):N 片一次提交、一次 ack。
     ///
     /// 语义:

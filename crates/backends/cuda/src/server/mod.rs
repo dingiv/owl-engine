@@ -2672,14 +2672,16 @@ impl owl_kernels::device::DeviceRes for GpuRes<'_> {
         Ok(self.ctx.ctx.clone())
     }
     fn stream(&self) -> Result<Arc<CudaStream>, OpError> {
-        self.ctx
-            .stream(crate::state::STREAM_COMPUTE)
-            .map_err(|e| OpError::Launch {
-                op: OP_RES.into(),
-                stage: owl_kernels::contract::Stage::Load,
-                detail: format!("stream: {e:?}"),
-            })
-            .cloned()
+        // **家族核也必须跟随捕获/发射路由**（2026-12-23）：旧实现硬编码
+        // STREAM_COMPUTE ⇒ 图内 fork 到 AUX 后，family 核（Marlin 等）仍落在
+        // COMPUTE，与同支流 native 核（silu/down）失去同流 FIFO 序（实测
+        // shared-AUX 重叠：gate_up 在 COMPUTE、silu/down 在 AUX 并发 ⇒ 错值）。
+        // 图外无路由时 launch_stream() 恒 = COMPUTE，语义不变。
+        self.ctx.launch_stream().map_err(|e| OpError::Launch {
+            op: OP_RES.into(),
+            stage: owl_kernels::contract::Stage::Load,
+            detail: format!("stream: {e}"),
+        })
     }
     fn resolve(&self, id: u64) -> Result<u64, OpError> {
         Ok(self.resolve_span(id)?.0)

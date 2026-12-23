@@ -98,6 +98,8 @@ pub struct StepProbes {
     pub step_profile: bool,
     /// `[probes] moe_audit`：turn 末 MoE 换页审计行（只读）
     pub moe_audit: bool,
+    /// `[probes] expert_cache_diag`：turn 末专家缓存命中/覆盖诊断（纯诊断）
+    pub expert_cache_diag: bool,
     /// OWL_GDN_DUMP(GDN 行画像)
     pub gdn_dump: bool,
     /// OWL_DEBUG(通用诊断:kv-dump/logits-dump/sample-dump)
@@ -143,6 +145,7 @@ impl StepProbes {
         Self {
             step_profile: p.step_profile,
             moe_audit: p.moe_audit,
+            expert_cache_diag: p.expert_cache_diag,
             gdn_dump: p.gdn_dump,
             // 配置单源（F-03）：`[probes] debug`；不再读 `OWL_DEBUG`。
             debug: p.debug,

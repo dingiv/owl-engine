@@ -20,6 +20,10 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         depth: usize,
         batch_width: usize,
     ) -> Result<SpecPrepared> {
+        // **轮计时起点**（2026-12-22 锚点修正）：从 prepare 入口起算，覆盖
+        // plan_round_window / write_bt / snapshot / acquire_drafts / verify 输入账。
+        // 旧起点在 write_bt 之后 ⇒ `spec.round` 漏掉轮前的 plan/write_bt 时间。
+        let t_round = std::time::Instant::now();
         // **长窗口**（2026-12-14 并入）：后缀够长时本轮 verify 走顶档
         // （`spec.depth_max`；中间档不捕）。提案在 acquire_drafts 复用。
         let (depth, _win_prop) = self.plan_round_window(depth)?;
@@ -39,7 +43,6 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         }
         let prof = self.boot.probes.step_profile;
         let t0 = prof.then(std::time::Instant::now);
-        let t_round = std::time::Instant::now();
 
         // **VLM m-RoPE delta**(V5):图像提示经塔后,文本主干的 rope 位置
         // 相对真实 token 位置有常量偏移;verify 行必须与 decode 同式
@@ -331,9 +334,13 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         let prof = self.boot.probes.step_profile;
         let mut t_rollback = std::time::Duration::ZERO;
         let mut t_propose = t_drafts;
+        let mut t_prop_launch = std::time::Duration::ZERO;
+        let mut t_prop_harvest = std::time::Duration::ZERO;
+        let mut t_prop_other = std::time::Duration::ZERO;
         // ★ **快照天然按槽位（2026-11-27）**：`DraftBank.spec_snap` 以 `gdn_slot`
         // 索引 ⇒ 本 turn 的 prep 拍的那份就是自己的那份，finish 前**不需要**任何
         // "批槽 ↔ 槽 ring" 往返搬运（旧 M2 的 store/load 两级 D2D 已删）。
+        let t_verify_start = std::time::Instant::now();
         let (ids, hidden, records, hidden_owned, row_logits, cand_rows, accept, t_v) =
             if let Some(v) = verify {
                 (
@@ -352,7 +359,13 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                 )
                 .await?
             };
-        let t_verify = t_v;
+        let t_after_verify = std::time::Instant::now();
+        // **verify 锚点修正（2026-12-22）**：`t_verify_wall` 从 verify_round 调用
+        // 前到这里，包含 `verify_view_tables` / FI 表 / QSA/PLE 槽构建 / replay /
+        // 输出回读；旧 `t_verify` 只取 verify_round 内部的 `t_v`（从图输入装配起），
+        // 漏掉外层 prep。`spec.verify.core` 仍保留旧口径。
+        let t_verify_wall = t_after_verify.duration_since(t_verify_start);
+        let t_verify = t_verify_wall;
         // `t0` 只在 `prof` 档存在（`prof.then(Instant::now)`）—— 两者同源，
         // 这里用 `if let` 而不是 `unwrap`（判据显式，不给 panic 留口）。
         if let Some(t0) = t0 {
@@ -363,8 +376,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         // **相位归因**（2026-11-27 P2）：accept（采样/AL/降档账）与 finish 总耗
         // 进 metrics（纯宿主时钟；/debug/metrics 读均值）。`batch` 分档，避免
         // 单流与合批混在一起。
-        let t_finish0 = std::time::Instant::now();
-        let t_acc0 = std::time::Instant::now();
+        let t_finish0 = t_after_verify;
         // **M2 的单流路径不需要任何镜像**：slot 0 的 fold 绑的就是 `verify`
         // 本体（见 `verify_slot(_, 0)`）。此前那套 `copy_verify_slot_to_ring` 权宜已删。
 
@@ -708,17 +720,19 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                 t.adaptive_full_rounds = 0;
             }
         }
-        mrec("spec.acc.acc", t_acc0.elapsed());
+        let t_after_accept = std::time::Instant::now();
+        let t_accept = t_after_accept.duration_since(t_after_verify);
+        mrec("spec.acc.acc", t_accept);
         mrec(
             if batch {
                 "spec.accept.batch"
             } else {
                 "spec.accept"
             },
-            t_acc0.elapsed(),
+            t_accept,
         );
         // **相位细分**：accept 之后到 emit 之前（含 fold/快照决策与事件合并）
-        let t_em0 = std::time::Instant::now();
+        let t_em0 = t_after_accept;
         // P0 修(2026-10-12):降级态在 emit 循环前定格 —— 预算/EOS 会在
         // 循环内 complete()(active 被取走),循环后触 tspec() = panic
         // mcnt("spec.pos.last", ...) 在 metrics 段(pos+m+1 gauge)
@@ -801,7 +815,9 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                     let ts = std::time::Instant::now();
                     // 族返回 None = 本族不走两段式（MTP 两族）：⑦ 里一段式 propose
                     let p = Drafter::launch(d, &mut *self, &spec, &plan).await?;
-                    t_propose += ts.elapsed();
+                    let d_prop = ts.elapsed();
+                    t_propose += d_prop;
+                    t_prop_launch += d_prop;
                     p.map(|p| (plan, p))
                 }
             }
@@ -814,6 +830,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         // 纯等待（实测 propose.harvest 1.84ms/轮）。
         let mut early_drafts: Option<Vec<u32>> = None;
         let mut early_pending = early_propose;
+        let t_fold_start = std::time::Instant::now();
         // **Qwen4 MTP 的 ⑦-a 试过并撤回**（2026-12-13 W20）：草稿图与 fold 同在
         // COMPUTE 流 ⇒ fold 之后收割等的是 **fold 的 GPU 时长**（实测 read 1.05→1.21 ms，
         // 反而更贵）。真要藏这段得用 side stream + event，`DeviceClient` 没有该接口。
@@ -1030,6 +1047,8 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             }
             t_rollback = ts.elapsed();
         }
+        let t_fold_end = std::time::Instant::now();
+        let t_fold_wall = t_fold_end.duration_since(t_fold_start);
         self.ingress.tspec()?.spec_snap_valid = false;
 
         // ⑥ 提交:fed = bonus 位(F');发射 = 接受 drafts + bonus(m+1)
@@ -1063,7 +1082,9 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             let spec = RoundSpec::round(toks[m], pos, draft_pos, depth, &toks).with_batch(batch);
             let ts = std::time::Instant::now();
             let out = Drafter::harvest(d, &mut *self, p, &spec, &plan).await?;
-            t_propose += ts.elapsed();
+            let d_prop = ts.elapsed();
+            t_propose += d_prop;
+            t_prop_harvest += d_prop;
             self.ingress.tspec()?.spec_drafts_host = Some(out.tokens.clone());
             early_drafts = Some(out.tokens);
         }
@@ -1088,7 +1109,9 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                         .with_batch(batch);
                     let plan = d.plan(&spec)?;
                     let out = Drafter::propose(d, &mut *self, &spec, &plan).await?;
-                    t_propose += ts.elapsed();
+                    let d_prop = ts.elapsed();
+                    t_propose += d_prop;
+                    t_prop_other += d_prop;
                     self.ingress.tspec()?.spec_drafts_host = Some(out.tokens);
                 }
             }
@@ -1112,7 +1135,6 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             );
         }
         // ⑧ 逐 token 发射(eos/预算;事件入队,pump 逐个出)
-        let t_emit0 = std::time::Instant::now();
         self.device.spec_dev_mut().spec_rt.record_round(m, depth);
         // E4:m 直方图进 metrics(tag 有界 0..=7;/debug/metrics 直读,
         // 免日志 grep;AL 均值 = spec.accepted/spec.rounds 同源可算)
@@ -1125,6 +1147,10 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             ts.spec_accepted += m as u64;
             ts.spec_emitted += (m + 1) as u64;
         }
+        // **emit 锚点修正（2026-12-22）**：pre_emit 在进入 emit 循环前收口
+        //（旧实现放在循环后 ⇒ 把 emit 时间也算进 pre_emit）；emit 只包循环本身。
+        let t_pre_emit = t_em0.elapsed();
+        mrec("spec.fin.pre_emit", t_pre_emit);
         let ts = std::time::Instant::now();
         let mut evq = std::collections::VecDeque::new();
         for (j, &t) in toks.iter().enumerate() {
@@ -1157,8 +1183,9 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                 break; // eos/预算:余段作废
             }
         }
-        mrec("spec.fin.pre_emit", t_em0.elapsed());
-        mrec("spec.emit", ts.elapsed());
+        let t_emit = ts.elapsed();
+        mrec("spec.emit", t_emit);
+        let t_tail0 = std::time::Instant::now();
         // ⚠️ **不许覆盖**:预算尽时 `sample_and_emit` 已把终态 Completed 压入
         // 本队列(它同时返回 Token),直接赋值 = 丢掉 Completed → actor 永不
         // 派发终态 → handler 卡在 recv → 客户端一帧不收且不 EOF(2026-10-13
@@ -1169,23 +1196,39 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         merged.append(&mut pending);
         self.ingress.restore_events(merged);
         // E5-M5:spec 分相落账(/debug/metrics;与 spec_stats 同源双面)
-        let t_all = t_round.elapsed();
-        // **口径修正（M5-c）**：`fin.tail` 此前又叫了一遍 `t_em0.elapsed()`（与
-        // `fin.pre_emit` 恒等）⇒ 本来想看的"发射之后那一段"根本没量到。这里改成
-        // 真正的尾部：emit 循环 + 事件合并（`t_emit0` 起）。
-        mrec("spec.fin.tail", t_emit0.elapsed());
+        let t_end = std::time::Instant::now();
+        let t_all = t_end.duration_since(t_round);
+        let t_pre_verify = t_verify_start.duration_since(t_round);
+        let t_pre_fold = t_fold_start.duration_since(t_after_accept);
+        let t_post_fold = t_end.duration_since(t_fold_end);
+        // **口径修正（M5-c）**：`fin.tail` 改为只包 emit 循环之后到事件合并结束
+        //（旧实现从 record_round 前起算，和 emit 重叠）。
+        let t_tail = t_tail0.elapsed();
+        mrec("spec.fin.tail", t_tail);
         mrec("spec.round", t_all);
         mrec("spec.verify", t_verify);
+        mrec("spec.verify.core", t_v);
+        mrec("spec.pre_verify", t_pre_verify);
+        mrec("spec.pre_fold", t_pre_fold);
+        mrec("spec.post_fold", t_post_fold);
+        mrec("spec.fold.wall", t_fold_wall);
         // **每 token 的轮成本**（M5-c）：投机轮的价值单位是"每 token 多少 ms"，
         // 而 `spec.round` 随 m 抖动（m=0 的轮也整轮付 verify）⇒ 两个口径都留：
         // `spec.round.pertok` = 本轮 wall / (m+1)，中位数就是 decode 的真实单 token 成本。
         if m + 1 > 0 {
             mrec("spec.round.pertok", t_all / (m as u32 + 1));
         }
-        // **未归因余量**（M5-c）：round 减去已分相（verify/fold/propose/finish）。
-        // 恒正才有意义；若贴近 0 说明分相齐了，剩下要优化的都在分相里。
+        // **未归因余量（2026-12-22 锚点修正）**：六个互不重叠的墙钟区间：
+        // pre_verify + verify + accept + pre_fold + fold.wall + post_fold = round。
+        // 旧实现把 `spec.finish`（verify 之后到轮末，已含 fold/propose/emit）
+        // 和 rollback/propose 重复相减 ⇒ 恒为 0。
         {
-            let acc = t_verify + t_rollback + t_propose + t_finish0.elapsed();
+            let acc = t_pre_verify
+                + t_verify_wall
+                + t_accept
+                + t_pre_fold
+                + t_fold_wall
+                + t_post_fold;
             mrec("spec.round.rest", t_all.saturating_sub(acc));
         }
         if t_snap > std::time::Duration::ZERO {
@@ -1216,10 +1259,35 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             } else {
                 "spec.finish"
             },
-            t_finish0.elapsed(),
+            t_end.duration_since(t_finish0),
         );
         if prof {
             owl_shared::log_info!("spec-prof", "pos={pos} total={t_all:?} verify={t_verify:?} rollback={t_rollback:?} propose={t_propose:?} snap={t_snap:?} m={m}");
+        }
+        {
+            let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
+            owl_shared::log_debug!(
+                "spec-prof",
+                "round pos={pos} m={m} tokens={} depth={depth} total={:.3}ms pre_verify={:.3} prop_pre={:.3} verify={:.3} verify_core={:.3} accept={:.3} pre_fold={:.3} fold_wall={:.3} fold_core={:.3} post_fold={:.3} propose={:.3} prop_launch={:.3} prop_harvest={:.3} prop_other={:.3} pre_emit={:.3} emit={:.3} tail={:.3}",
+                m + 1,
+                ms(t_all),
+                ms(t_pre_verify),
+                ms(t_drafts),
+                ms(t_verify_wall),
+                ms(t_v),
+                ms(t_accept),
+                ms(t_pre_fold),
+                ms(t_fold_wall),
+                ms(t_rollback),
+                ms(t_post_fold),
+                ms(t_propose),
+                ms(t_prop_launch),
+                ms(t_prop_harvest),
+                ms(t_prop_other),
+                ms(t_pre_emit),
+                ms(t_emit),
+                ms(t_tail),
+            );
         }
         // **长上下文 decode 分相**（2026-11-29）：130K 后 decode 速度有台阶，
         // 每 64 轮打一行，分开看 verify / propose / rollback，避免只凭

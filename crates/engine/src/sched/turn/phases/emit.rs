@@ -29,9 +29,12 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             .map(|a| a.ignore_eos)
             .unwrap_or(false);
         if self.boot.tok.is_eos(nt) && !ignore_eos {
-            return self.complete(crate::sched::turn::FinishReason::Stop).await;
+            let t_done = std::time::Instant::now();
+            let ev = self.complete(crate::sched::turn::FinishReason::Stop).await?;
+            crate::utils::mrec("spec.emit.complete", t_done.elapsed());
+            return Ok(ev);
         }
-        let budget_done = {
+        let (budget_done, repeat_stop) = {
             let act = self.ingress.active_turn_mut()?;
             if act.first_token_ms.is_none() {
                 act.first_token_ms = Some(crate::utils::now_ms());
@@ -44,7 +47,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             // `decoded` 由全量重解差分维护(delta 本步统一从 `emitted` 切片取,
             // 以便 stop 尾缓冲能回吐);返回值丢弃是有意的
             let _appended = decode_delta(&self.boot.tok, &act.out, &mut act.decoded);
-            act.out.len() >= act.max_new
+            (act.out.len() >= act.max_new, act.repeat_stop)
         };
         // ── stop 串(AGT-06;OpenAI `stop`)──
         // ① 命中:输出截断于停止串起点(prompt 里也不能多一个字节),
@@ -88,12 +91,14 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                 delta,
             });
         }
-        if budget_done {
+        if budget_done || repeat_stop {
             // 末 token 也要作为 Token 事件发出 —— 否则 (a) usage.completion
             // 少 1(服务端按 Token 事件计数),(b) 流式丢末段文本(2026-10-13
             // 修:实测 max_tokens=64 时 usage 报 63)。事件序 = Token →
             // Completed(pending 队列先出,见 running::pump)
+            let t_done = std::time::Instant::now();
             let done_ev = self.complete(crate::sched::turn::FinishReason::Length).await?;
+            crate::utils::mrec("spec.emit.complete", t_done.elapsed());
             self.ingress.push_event(done_ev);
             return Ok(TurnEvent::Token {
                 turn: turn_id,

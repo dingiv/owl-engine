@@ -1137,6 +1137,19 @@ impl DeviceClient for GpuClient {
         &mut self,
         writes: &[(&Bytes, usize, &[u8])],
     ) -> Result<(), ModelError> {
+        self.htod_borrowed_batch_on(
+            owl_iface::contract::UpStream::Compute,
+            writes,
+        )
+        .await
+    }
+
+    /// **批量零拷贝 H2D（可选流）**：H2d 档只入队，调用方负责 `fence_streams`。
+    async fn htod_borrowed_batch_on(
+        &mut self,
+        stream: owl_iface::contract::UpStream,
+        writes: &[(&Bytes, usize, &[u8])],
+    ) -> Result<(), ModelError> {
         if writes.is_empty() {
             return Ok(());
         }
@@ -1144,9 +1157,10 @@ impl DeviceClient for GpuClient {
             .iter()
             .map(|(b, off, data)| (b.id, *off, data.as_ptr() as usize, data.len()))
             .collect();
+        let sid = sid_of(stream);
         self.submit(move |ack| Command::HtodRawChunks {
             writes: rows,
-            stream: STREAM_COMPUTE as u8,
+            stream: sid,
             ack,
         })?
         .await
