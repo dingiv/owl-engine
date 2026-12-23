@@ -128,10 +128,6 @@ host = "pinned"
 disk_dir = ""
 # 槽驱逐策略：lru | lfu | static（static = 热集不搬页，miss 交 CPU/PCIe）
 evict = "lru"
-# 按热度放置的 STRP 档（空 = 关；非空 = 装载期按该档排名填 K 个槽）
-profile = ""
-# 在线热度档落点（空 = 关；非空 = 前填步末写 STRP v1，供下次按热度放置）
-heat_dump = ""
 # 第二刀：prefill ring 槽数（0 = 关；>0 时 prefill 走 staging ring，不污染主槽）
 ring_slots = 0
 # 热点缓存重平衡（static + cpu_bridge 可开；按轮节奏做 decayed-LFU 换槽）
@@ -162,6 +158,8 @@ cpu_math = "i8"
 prefill_cpu_share = 0.0
 # prefill CPU share 的 chunk 上限（token 数；17..4096）
 prefill_max_t = 2048
+# 可变槽预算（高卸载档全局层间分配；K≤E/4 时 capacity=2K）
+variable_slots = false
 
 [store.ple]
 # pinned（47.7 GiB pinned 段）| mmap（检查点 shard 只读映射 + host gather）
@@ -400,6 +398,8 @@ m2_diag_rows = false
 step_profile = false
 # MoE 换页审计（turn 末一行：每层 miss + 路由热度 + store 专家账；只读、零 D2H）
 moe_audit = false
+# turn 末专家缓存命中/覆盖/放置缺口诊断（纯诊断；默认关，开档每 turn ~1ms）
+expert_cache_diag = false
 perf_level = "host"
 gdn_dump = false
 debug = false

@@ -89,7 +89,6 @@ enabled = true
 device_slots = 256
 host = "pinned"
 evict = "lru"
-profile = ""
 
 [store.ple]
 # **pinned**（2026-12-11 实测）：mmap 档每步 PLE gather 缺页 ≈1.6–2.2 ms

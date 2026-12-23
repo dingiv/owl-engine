@@ -242,6 +242,10 @@ pub struct AgentCfg {
     pub template_path: Option<String>,
     /// 单请求生成上限（未带 `max_tokens` 时默认用它；给了则 min）
     pub max_generation_length: usize,
+    /// **非思考模式的采样预设**（`[sampling.non_thinking]`；None = 与
+    /// 思考/引擎缺省共用）。服务面在 `enable_thinking=false` 且请求未
+    /// 显式给采样字段时使用它。
+    pub sampling_instruct: Option<owl_shared::config::SamplingPreset>,
     /// **chat 模板变量**（`chat_template.toml`；2026-11-16 用户裁决：模板
     /// 变量不属于引擎配置）。扁平表，一个键 = 一个 jinja 变量；请求
     /// `chat_template_kwargs` 覆盖这里。
@@ -284,6 +288,7 @@ impl AgentCfg {
                 Err(e) => return Err(e),
             },
             max_generation_length: cfg.runtime.max_generation_length,
+            sampling_instruct: cfg.sampling.non_thinking,
             vars,
             vars_source: source,
         })
@@ -402,16 +407,14 @@ pub struct ServerConfig {
     pub ple_table: owl_shared::config::PleTableTier,
     /// `[store.moe]` 槽驱逐策略（lru / lfu）
     pub moe_evict: owl_shared::config::MoeEvict,
-    /// `[store.moe] profile`：按热度放置（STRP v1；空 = 关）。
-    pub moe_profile: String,
-    /// `[store.moe] heat_dump`：在线热度档落点（空 = 关）。
-    pub moe_heat_dump: String,
     /// `[store.moe] ring_slots`：第二刀 prefill ring 槽数（0 = 关）。
     pub moe_ring_slots: usize,
     /// `[store.moe] adaptive`：turn 边界 decayed-LFU 重平衡（P1）。
     pub moe_adaptive: owl_models::layers::qwen4::moe::paged::AdaptiveCfg,
     /// `[store.moe] pcie_frac`：有 CPU 桥时 miss 的 PCIe 车道份额（0..1）。
     pub moe_pcie_frac: f32,
+    /// `[store.moe] variable_slots`：高卸载档 bank 容量 2K + 全局活跃预算。
+    pub moe_variable_slots: bool,
     /// `[store.moe] cpu_*`（P2；None = 纯 GPU）。
     pub moe_cpu: Option<owl_engine::PagedCpuCfg>,
     /// 对外模型名(`[model] name`;构造期已回退服务端缺省)
@@ -559,8 +562,6 @@ impl ServerConfig {
             moe_allow_partial_numeric_risk: cfg.store.moe.allow_partial_numeric_risk,
             ple_table: cfg.store.ple.table,
             moe_evict: cfg.store.moe.evict,
-            moe_profile: cfg.store.moe.profile.clone(),
-            moe_heat_dump: cfg.store.moe.heat_dump.clone(),
             moe_ring_slots: cfg.store.moe.ring_slots,
             moe_adaptive: owl_models::layers::qwen4::moe::paged::AdaptiveCfg {
                 enabled: cfg.store.moe.adaptive,
@@ -571,6 +572,7 @@ impl ServerConfig {
                 swaps_total: cfg.store.moe.adapt_swaps_total,
             },
             moe_pcie_frac: cfg.store.moe.pcie_frac,
+            moe_variable_slots: cfg.store.moe.variable_slots,
             moe_cpu: (cfg.store.moe.cpu_share || cfg.store.moe.cpu_bridge).then_some(
                 owl_engine::PagedCpuCfg {
                     gpu_experts: cfg.store.moe.cpu_gpu_experts,

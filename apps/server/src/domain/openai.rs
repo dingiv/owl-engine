@@ -403,6 +403,49 @@ impl ChatRequest {
         }
     }
 
+    /// **按思考模式取采样覆写**：非思考模式且配置了
+    /// `[sampling.non_thinking]` 时，以该预设为底，再叠加请求显式字段；
+    /// 思考模式保持旧语义（请求未表达 = 继承引擎档位）。
+    pub fn sampler_override_for(
+        &self,
+        thinking: bool,
+        instruct: Option<&owl_shared::config::SamplingPreset>,
+    ) -> Option<TurnSampler> {
+        let req = self.sampler_override();
+        let Some(p) = instruct.filter(|_| !thinking) else {
+            return req;
+        };
+        let mut s = TurnSampler {
+            temp: Some(p.temp),
+            topk: Some(p.topk),
+            topp: Some(p.topp),
+            rep: Some(p.rep_penalty),
+            frequency: Some(p.frequency_penalty),
+            presence: Some(p.presence_penalty),
+        };
+        if let Some(r) = req {
+            if let Some(v) = r.temp {
+                s.temp = Some(v);
+            }
+            if let Some(v) = r.topk {
+                s.topk = Some(v);
+            }
+            if let Some(v) = r.topp {
+                s.topp = Some(v);
+            }
+            if let Some(v) = r.rep {
+                s.rep = Some(v);
+            }
+            if let Some(v) = r.frequency {
+                s.frequency = Some(v);
+            }
+            if let Some(v) = r.presence {
+                s.presence = Some(v);
+            }
+        }
+        Some(s)
+    }
+
     /// **请求是否带图像块**(服务面早拒用;不改请求语义)。
     ///
     /// 只看 `content` 数组里的 `image` / `image_url` 形状,与 [`Self::images`]

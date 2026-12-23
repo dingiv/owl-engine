@@ -1219,20 +1219,6 @@ pub struct StoreMoeCfg {
     pub disk_dir: String,
     /// 槽驱逐策略：`lru`（纯近期）| `lfu`（频率 + 近期；在线计数，带老化）。
     pub evict: MoeEvict,
-    /// **按热度放置的 profile 文件**（空 = 关）：STRP v1 格式（Strata 兼容），
-    /// 每行一个 (layer, expert) 按路由频率降序。boot 时用它决定哪些 expert
-    /// 先占满 K 个槽（替代"按 id 顺序填前缀"）。
-    ///
-    /// 为什么：单卡 K<E 时，按 id 填 160 槽 ⇒ 每 chunk 每层缺 96 个 expert 全被
-    /// 路由到（≈6.7 GB/chunk 搬页）；按热度填 ⇒ 只缺冷专家（同卡对照
-    /// Strata 只搬 ~9 个/层/chunk）。2026-12-05 单卡实测差 4.7×。
-    pub profile: String,
-    /// **在线热度档落点**（空 = 关）：给路径 ⇒ 前填步末按本机真实路由统计
-    /// 写 STRP v1 文件（与 `[store.moe] profile` 同格式、同一族读写）。
-    /// 工作流：先全驻留跑一段真实流量 → 得到热度档 → 下次用 `profile = 该档`
-    /// 配 `residency < 1` 装载（热度放置）。
-    #[serde(default)]
-    pub heat_dump: String,
     /// **第二刀：prefill ring 槽数**（每层 R 个 host expert 的复制中转；
     /// 0 = 关，生产默认 0）。R=2..4 时额外 ~139..278 MiB @40 层。
     #[serde(default)]
@@ -1306,6 +1292,11 @@ pub struct StoreMoeCfg {
     /// prefill CPU share 的 chunk 上限（token 数；超过走纯 ring 流式）。
     #[serde(default = "default_prefill_max_t")]
     pub prefill_max_t: usize,
+    /// **可变槽预算**（2026-12-22）：每层设备 bank 过度分配容量（K≤E/4 时
+    /// capacity=2K），总活跃槽保持 layers×K 由全局 top-B 自适应在层间分配；
+    /// 用于高卸载档（K64）把固定每层 K 的 oracle 上限往上抬。
+    #[serde(default)]
+    pub variable_slots: bool,
 }
 
 /// `[store.moe] evict` 的取值。
@@ -1379,8 +1370,6 @@ impl Default for StoreMoeCfg {
             host: "pinned".into(),
             disk_dir: String::new(),
             evict: MoeEvict::Lru,
-            profile: String::new(),
-            heat_dump: String::new(),
             cpu_share: false,
             cpu_bridge: false,
             allow_partial_numeric_risk: false,
@@ -1400,6 +1389,7 @@ impl Default for StoreMoeCfg {
             cpu_math: MoeCpuMath::F32,
             prefill_cpu_share: 0.0,
             prefill_max_t: default_prefill_max_t(),
+            variable_slots: false,
         }
     }
 }
@@ -2098,6 +2088,31 @@ pub struct SpecCfg {
     pub tp_draft: bool,
 }
 
+/// 采样参数预设（`[sampling.non_thinking]` 用；与 [`SamplingCfg`] 的数值字段同义）。
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SamplingPreset {
+    pub temp: f32,
+    pub topk: usize,
+    pub topp: f32,
+    pub rep_penalty: f32,
+    pub frequency_penalty: f32,
+    pub presence_penalty: f32,
+}
+
+impl Default for SamplingPreset {
+    fn default() -> Self {
+        Self {
+            temp: 1.0,
+            topk: 20,
+            topp: 0.95,
+            rep_penalty: 1.0,
+            frequency_penalty: 0.0,
+            presence_penalty: 0.0,
+        }
+    }
+}
+
 /// 采样参数
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -2112,6 +2127,11 @@ pub struct SamplingCfg {
     pub frequency_penalty: f32,
     /// vLLM `presence_penalty`（output 出现过即扣一次；0.0=关）
     pub presence_penalty: f32,
+    /// **非思考模式采样覆盖**（`[sampling.non_thinking]`）：请求
+    /// `enable_thinking=false` 且未显式给采样字段时由服务面使用；`None` =
+    /// 与上列参数共用（旧档逐字节不变）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub non_thinking: Option<SamplingPreset>,
 }
 
 /// 装载域(校验/观测)
@@ -2527,6 +2547,11 @@ pub struct ProbesCfg {
     /// 只读、零副作用；关掉 = 不打这几行。**不是**决策路径。
     /// 需同时编 `moe-audit` feature（编辑期红旗，不编则整段代码不存在）。
     pub moe_audit: bool,
+    /// **turn 末专家缓存诊断**（`[probes] expert_cache_diag`；2026-12-22）：
+    /// turn 收口时扫描各层 host-mapped 路由直方图并打印命中/覆盖/放置缺口。
+    /// 纯诊断，生产默认关（实测每 turn ~1.04ms）；需要看命中诊断时显式开。
+    #[serde(default)]
+    pub expert_cache_diag: bool,
     /// 性能分级(off/counters/host/gpu;缺省 host = 历史行为)
     pub perf_level: PerfLevel,
     pub gdn_dump: bool,
@@ -2992,6 +3017,7 @@ impl Default for SamplingCfg {
             rep_penalty: 1.0,
             frequency_penalty: 0.0,
             presence_penalty: 0.0,
+            non_thinking: None,
         }
     }
 }
@@ -3111,6 +3137,7 @@ const OPTIONAL_SCHEMA_KEYS: &[&str] = &[
     "model.name",
     "model.path",
     "server.template_path",
+    "sampling.non_thinking",
     "spec.draft_path",
     "vision.path",
     // `Option<usize>` + skip_serializing_if = None ⇒ 不在 schema 里，
@@ -3818,6 +3845,37 @@ impl OwlConfig {
     /// 规则①`runtime.max_concurrency ≥ 1`：它是"同时推进"的唯一用户旋钮；
     /// `store.gdn.gdn_slots` 是它的内部派生量。
     pub fn validate(&self) -> Result<(), String> {
+        // **非思考采样预设的数值域**（与 OpenAI/vLLM 同口径；非法即拒启）。
+        if let Some(p) = self.sampling.non_thinking {
+            if !p.temp.is_finite() || p.temp < 0.0 {
+                return Err(format!(
+                    "[sampling.non_thinking] temp = {} 必须是 >= 0 的有限数",
+                    p.temp
+                ));
+            }
+            if !p.topp.is_finite() || p.topp <= 0.0 || p.topp > 1.0 {
+                return Err(format!(
+                    "[sampling.non_thinking] topp = {} 必须在 (0, 1]",
+                    p.topp
+                ));
+            }
+            if !p.rep_penalty.is_finite() || p.rep_penalty <= 0.0 {
+                return Err(format!(
+                    "[sampling.non_thinking] rep_penalty = {} 必须是大于 0 的有限数",
+                    p.rep_penalty
+                ));
+            }
+            for (name, v) in [
+                ("frequency_penalty", p.frequency_penalty),
+                ("presence_penalty", p.presence_penalty),
+            ] {
+                if !v.is_finite() || !(-2.0..=2.0).contains(&v) {
+                    return Err(format!(
+                        "[sampling.non_thinking] {name} = {v} 必须在 [-2, 2]"
+                    ));
+                }
+            }
+        }
         // **[model.rope] 只对 GGUF 单文件档生效**(2026-11-05 响亮拒):
         // HF/AWQ 档的 rope 事实由装载器硬编码(family 参数),YaRN 无接线。
         // 配置写了却静默不生效 = 配置说谎(用户以为 1M,实际仍是 262k 表)。
@@ -4230,22 +4288,6 @@ impl OwlConfig {
                     .to_string(),
             );
         }
-        // **热度档会被 prefill 的搬页冲掉**（2026-12-19 实测）：`static + cpu_bridge`
-        // 下 prefill（entries > 桥容量）走多波搬页路径，它 `res_expert[slot]=新专家`
-        // 但不保证清旧专家的 `res_slot` ⇒ 装载期按 `profile` 放的 K 个槽被顶掉一半，
-        // 实测命中率 51%（放下 ring 后 75~92%）。
-        // `ring_slots ≥ 8` 让 prefill 走环形中转、完全不碰主槽。
-        if self.store.moe.evict == MoeEvict::Static
-            && self.store.moe.cpu_bridge
-            && !self.store.moe.profile.is_empty()
-            && self.store.moe.ring_slots == 0
-        {
-            return Err(
-                "[store.moe] static + cpu_bridge + profile 必须给 ring_slots ≥ 8：\
-                 prefill 的搬页会冲掉装载期按档放的驻留槽（实测命中率 51% → 75~92%）"
-                    .to_string(),
-            );
-        }
         if self.store.moe.adaptive {
             // **2026-12-19 放宽**：`cpu_share`（host-op 提交点）仍然要求 GPU 子 bank
             // 固定为前 N 个 expert（它的 masked ids 用 id 前缀）。但 **`cpu_bridge`
@@ -4314,12 +4356,6 @@ impl OwlConfig {
                     self.store.moe.cpu_threads
                 ));
             }
-            if !self.store.moe.profile.is_empty() {
-                return Err(
-                    "[store.moe] cpu_share 第一版不支持 profile（GPU 子 bank 必须按 id 前 N 放置）"
-                        .to_string(),
-                );
-            }
         } else if self.store.moe.cpu_bridge {
             if !self.cuda.graph {
                 return Err(
@@ -4347,12 +4383,6 @@ impl OwlConfig {
                     "[store.moe] cpu_threads = {} 超过 256",
                     self.store.moe.cpu_threads
                 ));
-            }
-            if !self.store.moe.profile.is_empty() && self.store.moe.evict != MoeEvict::Static {
-                return Err(
-                    "[store.moe] cpu_bridge 阈值 mask 只支持 id 前缀；配 profile 请用 evict=static"
-                        .to_string(),
-                );
             }
             let ps = self.store.moe.prefill_cpu_share;
             if !ps.is_finite() || !(0.0..1.0).contains(&ps) {

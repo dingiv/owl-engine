@@ -96,7 +96,6 @@ capture_slab_mb = 96
 enabled = true
 device_slots = 256
 # K = E 全驻留 ⇒ 不搬页
-profile = ""
 host = "pinned"
 disk_dir = ""
 

@@ -90,8 +90,7 @@ capture_slab_mb = 96
 [store.moe]
 enabled = true
 device_slots = 256
-# K = E 全驻留 ⇒ 不搬页，热度 profile 无意义（schema 要求本键显式在档）
-profile = ""
+# K = E 全驻留 ⇒ 不搬页
 host = "pinned"
 disk_dir = ""
 

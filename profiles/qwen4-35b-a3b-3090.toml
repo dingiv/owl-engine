@@ -2,10 +2,10 @@
 #
 # 生产档（8136 / 42:00）：
 #   · prefill：staging ring 流式读一次（不污染 decode 主槽）+ 稀疏专家 CPU share；
-#   · decode/verify：K=220 驻留 GPU 固定热集（profile/adaptive 维护，static 不搬页）
+#   · decode/verify：K=220 驻留 GPU 热集（纯运行期在线自学习维护，static 不搬页）
 #     + 36 冷专家交 pinned host：CPU 池算 miss（可选 PCIe 车道分担）；
 #   · 参数：residency=0.859375 (K=220/256)、max_context_length=262144、
-#     prefill_chunk=512、DFlash2 depth=5 + lookup、GDN selective(qkv/b/a F16,z/out FP8)、
+#     prefill_chunk=512、DFlash2 depth=4 + lookup、GDN selective(qkv/b/a F16,z/out FP8)、
 #     KV int8、capture_slab=80、prefix_cache=true、ram_pool=8192。
 extends = ["full.toml"]
 
@@ -29,7 +29,7 @@ qwen4_ple = true        # PLE 表固定 pinned（见 [store.ple]）
 
 [runtime]
 max_context_length = 262144
-max_generation_length = 8192
+max_generation_length = 32768
 prefill_chunk = 1024
 max_concurrency = 1
 admission_on_full = "reject"
@@ -46,7 +46,7 @@ verify_arm = "owlv2"
 
 [cuda]
 graph = true
-# 图捕获 arena 上限（MiB）；本档 depth=5 图族 80 够用，改 depth 需同步调。
+# 图捕获 arena 上限（MiB）；本档 depth=4 图族 80 够用，改 depth 需同步调。
 capture_slab_mb = 80
 
 
@@ -84,11 +84,21 @@ rep_penalty = 1.0
 frequency_penalty = 0.0
 presence_penalty = 0.0
 
+# 非思考模式（enable_thinking=false）：Qwen4 模型卡 / Strata 模型卡同款
+# （temp=0.7, top_p=0.80, top_k=20, presence_penalty=1.5）。
+[sampling.non_thinking]
+temp = 0.7
+topk = 20
+topp = 0.80
+rep_penalty = 1.0
+frequency_penalty = 0.0
+presence_penalty = 1.5
+
 [spec]
-# DFlash2 草稿（d5）+ host suffix lookup；lookup_skip_propose 让强匹配轮跳过 propose。
+# DFlash2 草稿（d4）+ host suffix lookup；lookup_skip_propose 让强匹配轮跳过 propose。
 # 64K/100K marker 与随机池验收以此档为准（见 roadmap.local 2026-12-20 实况）。
 draft = "dflash2"
-depth = 5
+depth = 4
 draft_path = "../../models/RadixArk/Qwen4-35B-A3B-Dflash2-W4A16-fc16"
 lookup = true
 lookup_skip_propose = true
@@ -103,11 +113,14 @@ residency = 0.859375
 host = "pinned"
 # 静态热集：miss 不驱逐/不搬页；换槽只由 adaptive 在轮边界做。
 evict = "static"
-# 自适应换槽（profile 可在校准后填；空档由 adaptive 在线学）。
+# 自适应换槽：纯运行期在线学习（无外部文件）。
 adaptive = true
-profile = "/home/div/Documents/codes/models/qwen4-35b-a3b.heat-cal.bin"
+adapt_every = 2
+adapt_decay = 0.98
+adapt_min_gain = 1.5
+adapt_swaps = 8
+adapt_swaps_total = 256
 disk_dir = ""
-heat_dump = ""
 # prefill staging ring：32 槽（全局共用一份；每层 prefill 只流式读 host expert，
 # 不碰 decode 主槽 —— 对标 Strata ring/borrow）。
 ring_slots = 32
@@ -120,10 +133,17 @@ cpu_max_deferred = 0
 cpu_bridge_max = 0
 pcie_frac = 0.0
 allow_partial_numeric_risk = false
-# cpu_threads=0 → 自动 23 workers（EPYC 24 物理核留 1 给 dispatcher）；
-# 47（SMT 全开）实测更慢（0.20 vs 0.14ms/层，p99 抖）。
-cpu_threads = 20
+# 44 逻辑核 / 24 物理核（EPYC 74F3，8×L3 CCD；dispatcher 钉 core0）。
+# 2026-12-23 复测（冷 DRAM e=200 台子交错 3 轮）：th20 7.37~8.53ms /
+# th22 7.03~7.07ms / th23 6.95~7.02ms ⇒ 20 workers 只覆盖 7/8 个 CCD 且
+# CCD0 只 2 核；22 workers 钉 1..22 覆盖全部 8 CCD、留 core23 + core0 给
+# host（23 会占满除 core0 外物理核，host/引擎线程只能上 SMT 兄弟）。线上
+# K64 同口径 perf p50 round 15.091→14.893、verify.step 12.485→12.292。
+cpu_threads = 22
 cpu_math = "i8"
-# prefill CPU share 先关（纯 ring 流式）；之后按 Strata auto 规则加。
-prefill_cpu_share = 0.5556
+# prefill CPU share：36 个冷专家里 32 个交 CPU 池（G=4 留 GPU ring 动态流式）。
+# 2026-12-22 扫值（512/1024 prefill avg）：0.5556→3.02k / 0.75→3.37k / 0.90→3.51k。
+prefill_cpu_share = 0.90
 prefill_max_t = 1024
+# 高卸载档（K≤E/4）允许每层 capacity=2K、总活跃槽仍 layers×K，全局 top-B 重排
+variable_slots = true

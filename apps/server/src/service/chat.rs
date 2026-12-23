@@ -326,7 +326,7 @@ pub(crate) async fn chat(
     led.set_prompt(&prompt);
     let chat_opts = TurnOpts {
         ignore_eos: req.ignore_eos,
-        sampler: req.sampler_override(),
+        sampler: req.sampler_override_for(thinking, agent.sampling_instruct.as_ref()),
         stop,
         seed: req.seed.map(|s| s as u64),
         // 直接显存地板(**per-turn**,设计卷 §2.4/§23.5):OpenAI 面暂无
@@ -1360,6 +1360,34 @@ mod tests {
         assert_eq!(o.temp, Some(0.0));
         assert_eq!(o.topk, None);
         assert_eq!(o.topp, None);
+    }
+
+    #[test]
+    fn non_thinking_sampler_preset_and_request_override() {
+        use owl_shared::config::SamplingPreset;
+        let preset = SamplingPreset {
+            temp: 0.7,
+            topk: 20,
+            topp: 0.8,
+            rep_penalty: 1.0,
+            frequency_penalty: 0.0,
+            presence_penalty: 1.5,
+        };
+        let r: ChatRequest = serde_json::from_value(json!({
+            "messages":[{"role":"user","content":"hi"}]}))
+        .expect("parse");
+        assert!(r.sampler_override_for(true, Some(&preset)).is_none(), "思考模式保持引擎缺省");
+        let o = r.sampler_override_for(false, Some(&preset)).expect("非思考模式应用预设");
+        assert_eq!((o.temp, o.topk, o.topp), (Some(0.7), Some(20), Some(0.8)));
+        assert_eq!((o.rep, o.frequency, o.presence), (Some(1.0), Some(0.0), Some(1.5)));
+
+        // 请求显式字段覆盖预设，其余仍继承预设
+        let r: ChatRequest = serde_json::from_value(json!({
+            "messages":[{"role":"user","content":"hi"}], "temperature": 0.0}))
+        .expect("parse");
+        let o = r.sampler_override_for(false, Some(&preset)).expect("预设 + 请求覆盖");
+        assert_eq!(o.temp, Some(0.0));
+        assert_eq!(o.presence, Some(1.5));
     }
 
     /// AGT-06:stop 两形态(string / array)+ 非法形态结构化拒

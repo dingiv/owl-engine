@@ -114,6 +114,7 @@ def main() -> int:
         model = AutoModelForImageTextToText.from_pretrained(
             source,
             device_map="auto_offload",
+            dtype=torch.bfloat16,
             max_memory={"cpu": args.cpu_memory},
             offload_folder=str(output / ".offload"),
             trust_remote_code=False,
@@ -138,7 +139,7 @@ def main() -> int:
         tokenizer=tokenizer,
         dataset=dataset,
         recipe=recipe,
-        max_context_length_length=args.seq_len,
+        max_seq_length=args.seq_len,
         num_calibration_samples=args.samples,
         pipeline=args.pipeline,
         sequential_offload_device=args.seq_offload,
@@ -161,6 +162,22 @@ def main() -> int:
     model.save_pretrained(output, save_compressed=True)
     tokenizer.save_pretrained(output)
     copy_assets(source, output)
+
+    # save_pretrained keeps the source config's top-level dtype and may not
+    # propagate the nested MTP override; normalize both in the emitted config.
+    config_path = output / "config.json"
+    config_data = json.loads(config_path.read_text(encoding="utf-8"))
+    config_data["dtype"] = "bfloat16"
+    if "text_config" in config_data:
+        config_data["text_config"]["dtype"] = "bfloat16"
+        if not args.keep_mtp:
+            config_data["text_config"]["mtp_num_hidden_layers"] = 0
+    if not args.keep_mtp and "mtp_num_hidden_layers" in config_data:
+        config_data["mtp_num_hidden_layers"] = 0
+    config_path.write_text(
+        json.dumps(config_data, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
     saved = time.perf_counter()
 
     report = {
