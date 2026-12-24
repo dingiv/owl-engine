@@ -1304,6 +1304,30 @@ impl Store {
             .admit_snap(session, key, durability, policy, protect)
     }
 
+    /// **capture 路径准入**：带单会话上限死锁的 Durable 推进兜底
+    /// （见 `admit_snap_for_capture`）。其他路径仍用纯账 `admit_snap`。
+    pub fn admit_snap_for_capture(
+        &self,
+        session: u64,
+        key: crate::SnapKey,
+        durability: crate::SnapDurability,
+        protect: &[crate::SnapKey],
+    ) -> crate::SnapAdmit {
+        let cfg = self.core.snap_plan;
+        let policy = crate::gdn::SnapAdmitPolicy {
+            session_cap: cfg.session_cap,
+            session_device_cap: cfg.session_device_cap,
+        };
+        crate::gdn::admit_snap_for_capture(
+            &self.core.snapshot.state,
+            session,
+            key,
+            durability,
+            policy,
+            protect,
+        )
+    }
+
     /// 选择层索引几何（未注册 = None）。
     pub fn index_geometry(&self) -> Option<(usize, usize, usize)> {
         self.core.index.as_ref().map(|i| i.geometry())

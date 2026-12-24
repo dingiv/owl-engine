@@ -35,10 +35,13 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                 protect_admit.push(k);
             }
         }
-        match self
+        // 单会话 GPU 快照上限/总上限打满且唯一候选正好是受保护的当前尾快照时，
+        // store 的 admit_snap_for_capture 会对 Durable 新边界重试无保护准入
+        // （旧尾下沉/替换，Tail 必须能推进）；Transient 仍不顶掉 Durable。
+        let admit = self
             .store
-            .admit_snap(sid, key, durability, &protect_admit)
-        {
+            .admit_snap_for_capture(sid, key, durability, &protect_admit);
+        match admit {
             owl_store::SnapAdmit::Add => {
                 owl_shared::metrics::with_metrics_store(|m| {
                     m.counter_add("snap.admit.add", 1, file!(), line!());

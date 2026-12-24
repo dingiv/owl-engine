@@ -441,13 +441,18 @@ impl Store {
     /// 只在会话无活跃 turn 时出票：先尝试配对下沉（保留内容）；失败/无进展
     /// 才丢快照 + 重置会话账 + 整会话剪枝（保留会话 id 供本轮 fresh 重建）。
     pub fn plan_force_rebuild_step(&self, session: u64) -> Option<ColdSessionReclaimPlan> {
-        if session == 0 || self.turn_gate.active.iter().any(|f| f.session == session) {
+        // **会话 0 是合法 id**（SessionTable 的自动分配从 0 起步；见 utils/report.rs）。
+        // 旧实现把 0 当“无会话”挡住 ⇒ 单会话/首个自动会话永远走不到最后兜底重建，
+        // 高上下文 Host 复用准入失败直接变成 hardware_capacity。
+        if self.turn_gate.active.iter().any(|f| f.session == session) {
             return None;
         }
-        let try_offload = self.kv_host_enabled() || self.snap_host_budget_bytes() > 0;
+        // 强制重建是准入最后兜底：必须真正释放旧链/旧快照，不能只“配对下沉”
+        // 后提前返回（否则前缀还在 Host，下一拍按全量 prompt+max_new 仍放不下，
+        // 直接 RejectHardware）。这里直接 drop snaps + reset session + prune all。
         Some(ColdSessionReclaimPlan {
             session,
-            try_offload,
+            try_offload: false,
             fallback: vec![
                 ColdReclaimOp::DropSnaps { after_tokens: None },
                 ColdReclaimOp::ResetForRebuild,

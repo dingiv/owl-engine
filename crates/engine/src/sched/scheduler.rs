@@ -2744,18 +2744,17 @@ impl<D: DeviceClient> Engine<D> {
                 owl_store::AdmissionRecoveryStage::ForceRebuild => {
                     rebuild_done = true;
                     let sid = facts.session;
-                    if sid != 0 {
-                        owl_shared::log_warn!(
-                            "admit",
-                            "turn {turn} 单请求准入不足 ⇒ 强制过期当前会话 {sid:#x} 后重 plan（不拒）"
-                        );
-                        self.force_rebuild_session(sid).await?;
-                        self.sync_pool_account()?;
-                        if let Some(ci) = (0..self.ingress.queue_len())
-                            .find(|&i| self.ingress.queued_at(i).is_some_and(|t| t.id == turn))
-                        {
-                            self.refresh_queued_cached_hit(ci)?;
-                        }
+                    // 会话 0 是合法首会话 id，不是“无会话”；不能跳过最后兜底。
+                    owl_shared::log_warn!(
+                        "admit",
+                        "turn {turn} 单请求准入不足 ⇒ 强制过期当前会话 {sid:#x} 后重 plan（不拒）"
+                    );
+                    self.force_rebuild_session(sid).await?;
+                    self.sync_pool_account()?;
+                    if let Some(ci) = (0..self.ingress.queue_len())
+                        .find(|&i| self.ingress.queued_at(i).is_some_and(|t| t.id == turn))
+                    {
+                        self.refresh_queued_cached_hit(ci)?;
                     }
                 }
                 owl_store::AdmissionRecoveryStage::RejectHardware(reason) => {

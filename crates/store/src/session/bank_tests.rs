@@ -1482,3 +1482,17 @@ fn turn_gate_owns_queued_and_active_snapshot_layout() {
     assert_eq!(bank.active_turn_snap_points(9), None);
     assert_eq!(bank.active_turn_last_snap(9), None);
 }
+
+/// **会话 0 是合法首会话 id**：强制重建最后兜底不能因 `session == 0` 跳过；
+/// 且该兜底必须真执行 reset+prune（不能只下沉 Host 后提前返回）。
+#[test]
+fn force_rebuild_accepts_session_zero_and_resets() {
+    let mut bank = bank_of(plan(64, 8, true, false));
+    let (id, _) = bank.sessions.get_or_create(None).expect("建会话");
+    assert_eq!(id, 0, "自动分配首会话 = 0");
+    let p = bank.plan_force_rebuild_step(0).expect("session 0 必须可强制重建");
+    assert!(!p.try_offload, "最后兜底必须直接重建，不能只下沉后提前返回");
+    use crate::ColdReclaimOp;
+    assert!(p.fallback.iter().any(|op| matches!(op, ColdReclaimOp::ResetForRebuild)));
+    assert!(p.fallback.iter().any(|op| matches!(op, ColdReclaimOp::PruneAll)));
+}

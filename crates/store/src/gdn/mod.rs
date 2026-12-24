@@ -203,6 +203,35 @@ pub struct StateStore {
 }
 
 #[allow(dead_code)] // low-level test/internal API
+/// **capture 路径的快照准入**（store 唯一决策）：常规优先保留受保护锚点；
+/// 但 Durable 新边界在单会话 GPU 上限/总上限已满且唯一候选正好是受保护旧尾时，
+/// 不能永久 Skip（旧 bug：100K 续写快照停在第一张，TTFT 31s）—— 不带保护面重试
+/// 一次让旧尾走 Replace（engine 的 displace 优先下沉 Host，失败才丢），保证新 Tail 推进。
+pub fn admit_snap_for_capture(
+    state: &StateStore,
+    session: u64,
+    key: SnapKey,
+    durability: SnapDurability,
+    policy: SnapAdmitPolicy,
+    protect: &[SnapKey],
+) -> SnapAdmit {
+    let mut admit = state.admit_snap(session, key, durability, policy, protect);
+    if matches!(admit, SnapAdmit::Skip(_))
+        && durability == SnapDurability::Durable
+        && !protect.is_empty()
+    {
+        let retry = state.admit_snap(session, key, durability, policy, &[]);
+        if matches!(retry, SnapAdmit::Replace(_)) {
+            owl_shared::log_info!(
+                "snap",
+                "快照准入：受保护尾快照让位以推进新边界 key={key:?}（旧快照按策略下沉/替换）"
+            );
+            admit = retry;
+        }
+    }
+    admit
+}
+
 impl StateStore {
     /// 构造。`rows_total` = `gdn_slots`;`row_bytes` = 每会话全 48 层的行合计
     /// (27B 实测 ≈162MB)。
@@ -1787,6 +1816,25 @@ mod tests {
     }
 
     #[test]
+    fn admit_capture_durable_breaks_single_slot_cap_deadlock() {
+        let mut s = StateStore::new(1, 1024);
+        let old = put(&mut s, 23, 100, SnapRole::Tail);
+        let p = policy_device(10, 1);
+        let new = SnapKey::at_boundary(ChainHash::new(900));
+        assert_eq!(
+            admit_snap_for_capture(&s, 23, new, SnapDurability::Durable, p, &[old]),
+            SnapAdmit::Replace(old),
+            "cap=1 且旧尾受保护时 Durable 新边界必须让位推进（旧实现永久 Skip）"
+        );
+        // Transient 走旧语义（Add；engine 侧 Replace 分支仍拒绝顶掉 Durable）
+        let tr = SnapKey::at_boundary(ChainHash::new(901));
+        assert_eq!(
+            admit_snap_for_capture(&s, 23, tr, SnapDurability::Transient, p, &[old]),
+            SnapAdmit::Add
+        );
+    }
+
+    #[test]
     fn admit_never_picks_protected_victim() {
         let mut s = StateStore::new(1, 1024);
         let a = put(&mut s, 17, 100, SnapRole::History);
@@ -1835,4 +1883,5 @@ pub struct SnapKvPair {
     pub snap_tier: crate::Tier,
     /// 对应 KV 边界块的载体（设备槽/宿主/盘）。
     pub kv: crate::Carrier,
+
 }

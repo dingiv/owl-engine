@@ -66,9 +66,12 @@ kv_dtype = "int8"
 table = "pinned"
 
 [store.gdn]
-snap_device_slots = 1
+# 至少 2 个设备快照槽 + 不设单会话 GPU 子上限：
+# 1 槽会把新尾快照卡死在旧锚点（100K 续写只剩 system 边界快照，TTFT 31s）。
+# 内部策略应自动推导/保证推进，这里只给安全默认。
+snap_device_slots = 2
 snap_tail_keep = 1
-snap_session_device_cap = 1
+snap_session_device_cap = 0
 snap_density_pages = 128
 
 

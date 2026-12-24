@@ -171,8 +171,18 @@ impl Store {
                             chains.extend(s.block_hashes[..n].iter().copied());
                         }
                     } else {
-                        let (hit, _) = self.core.lookup_prefix_tagged(&q.prompt_ids, &q.tags)?;
-                        let n = hit.matched_blocks.min(hit.hashes.len());
+                        let (hit, recall) = self.core.lookup_prefix_tagged(&q.prompt_ids, &q.tags)?;
+                        // 只保护**真正可复用的前缀面**（reuse_face 已按快照/载体裁剪）。
+                        // 旧实现用 hit.matched_blocks：快照缺失/复用面被裁到 0 时仍把整条
+                        // 命中链钉住，准入又按全量 prompt+max_new 预留 ⇒ 池被死锁成
+                        // no_memory/hardware_capacity（195K Pi agent 现场）。
+                        let (m, _) = self.core.reuse_face(
+                            &hit,
+                            &recall,
+                            q.prompt_ids.len(),
+                            page.max(1),
+                        );
+                        let n = m.min(hit.hashes.len());
                         chains.extend(hit.hashes[..n].iter().copied());
                     }
                 }
