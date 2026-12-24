@@ -94,8 +94,9 @@ impl<D: DeviceClient> Engine<D> {
         let image_token = vlm.cfg().image_token;
         let mrope = &vlm.cfg().mrope;
         if let Some(sid) = session {
-            if let Ok(view) = self.store.session_view(sid) {
-                let (s_tokens, s_positions) = (view.tokens, view.positions);
+            let s_positions = self.session_runtime.positions(sid);
+            let s_tokens = self.session_runtime.tokens(sid);
+            if self.store.session_view(sid).is_ok() {
                 if !s_positions.is_empty() && s_positions.len() == s_tokens.len() {
                     // **只有与新 prompt 有传承关系时才沿用旧位置账**：
                     // 纯换分支（公共前缀为 0）若仍从旧 `max_pos+1` 起算，
@@ -153,7 +154,7 @@ impl<D: DeviceClient> Engine<D> {
                             prompt_ids.len(),
                             deletion.is_some(),
                             gap,
-                            self.store.session_view(sid).map(|s| s.max_pos).unwrap_or(0)
+                            self.session_runtime.max_pos(sid)
                         );
                         return Ok((pos, gap));
                     }
@@ -347,8 +348,11 @@ impl<D: DeviceClient> Engine<D> {
         if page > 0 {
             if let Some(sid) = session {
                 if let Ok(view) = self.store.session_view(sid) {
-                    let (s_tokens, s_img_spans, s_pads) =
-                        (view.tokens, view.img_spans, view.pads);
+                    let (s_tokens, s_img_spans, s_pads) = (
+                        self.session_runtime.tokens(sid),
+                        view.img_spans,
+                        view.pads,
+                    );
                     if !s_tokens.is_empty() && !s_img_spans.is_empty() {
                         let old_text =
                             crate::vision::unpad(&s_tokens, &s_pads).map_err(ModelError::Msg)?;

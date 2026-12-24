@@ -18,6 +18,7 @@ mod disk_io;
 mod disk_runtime;
 mod eviction;
 mod expert_pool;
+mod moe;
 mod msg_boundary;
 mod pending_out;
 mod pool_runtime;
@@ -30,6 +31,7 @@ mod transfer;
 
 pub(crate) use disk_io::*;
 pub(crate) use disk_runtime::*;
+pub(crate) use moe::*;
 pub(crate) use msg_boundary::*;
 pub(crate) use pending_out::*;
 pub(crate) use pool_runtime::*;

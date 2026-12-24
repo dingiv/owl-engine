@@ -5,30 +5,49 @@
 
 mod admission;
 pub(crate) mod budget;
+mod checkpoint;
+mod cold_reclaim;
+mod disk_evict;
+mod disk_lifecycle;
 mod gate;
 mod housekeeping;
+mod offload;
+mod onload;
 mod ops;
-mod prefix_reuse;
 mod pressure;
 mod protect;
+mod read_blocks;
+mod snapshot_lifecycle;
+mod snapshot_slot;
+mod swap_cursor;
 pub(crate) mod reservations;
-mod start_chain;
-mod spec_budget;
-mod turn_admission;
 
-pub use admission::{AdmissionApplied, AdmissionPlan, Protected, TurnRelease};
-pub(crate) use prefix_reuse::{lazy_pending_keep, prefix_hit_needs_cap};
-pub use prefix_reuse::reclaim_margin;
-pub use spec_budget::{GenerationKind, generation_target_for};
-pub use start_chain::{
-    MtpChainFacts, MtpChainFeedback, MtpChainStep, StartChainFacts, StartChainFeedback,
-    StartChainStep,
+pub use admission::{AdmissionApplied, Protected, TurnRelease};
+pub use checkpoint::{ShutdownFlushFeedback, ShutdownFlushItem, ShutdownFlushStep};
+pub use cold_reclaim::ColdReclaimFeedback;
+pub use disk_evict::{
+    KvDiskEvictFeedback, KvDiskEvictStep, SnapDiskEvictFeedback, SnapDiskEvictStep,
 };
-pub(crate) use turn_admission::AdmissionGeometry;
-pub use turn_admission::{AdmissionTurnFacts, StoreCapacity};
-pub use budget::{AdmissionVerdict, BudgetInputs, TurnFloor};
-pub use gate::AdmissionGateVerdict;
-pub use housekeeping::HousekeepingStep;
+pub use disk_lifecycle::{
+    KvDiskFillFeedback, KvDiskFillStep, KvDiskSpillFeedback, KvDiskSpillStep,
+    SnapDiskFillFeedback, SnapDiskFillStep, SnapDiskSpillFeedback, SnapDiskSpillStep,
+};
+pub(crate) use disk_lifecycle::{KvDiskSpillState, SnapDiskSpillState};
+pub use housekeeping::{HousekeepingFeedback, HousekeepingStep};
+pub use snapshot_lifecycle::{
+    SnapOffloadFeedback, SnapOffloadStep, SnapOnloadFeedback, SnapOnloadStep,
+};
+pub use snapshot_slot::{SnapDurableReserveFeedback, SnapDurableReserveStep};
+pub(crate) use cold_reclaim::ColdReclaimState;
+pub(crate) use checkpoint::ShutdownFlushState;
+pub use offload::{OffloadFeedback, OffloadStep};
+pub use read_blocks::{ReadBlocksFeedback, ReadBlocksStep};
+pub use onload::{OnloadFeedback, OnloadStep};
+pub(crate) use onload::OnloadState;
+pub(crate) use snapshot_slot::SnapSlotState;
+pub(crate) use swap_cursor::SwapState;
+pub(crate) use housekeeping::HousekeepingState;
+pub use budget::{AdmissionVerdict, StorageCapacity, TurnFloor};
 pub(crate) use gate::AdmissionStore;
 pub(crate) use pressure::{PressurePolicy, PressureSignals};
 pub(crate) use reservations::Grant;
@@ -36,18 +55,6 @@ pub(crate) use reservations::Grant;
 use crate::utils::error::{StoreError, StoreResult};
 use crate::utils::id::{ChainHash, SnapKey};
 use crate::tier::Tier;
-
-/// 准入满员时的姿态。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum QueuePolicy {
-    /// **响亮拒**(不给近似、不给排队;客户端可自行降级或改地板)。
-    Reject,
-    /// 排队等待释放(上限 = `max_wait_ms`,超时按拒处理)。
-    Queue {
-        /// 最长等待(毫秒)。
-        max_wait_ms: u64,
-    },
-}
 
 /// 软保护权重：只影响排序，不在候选生成处硬过滤。
 pub const PROTECT_WEIGHT: u16 = 800;
@@ -272,22 +279,6 @@ impl EvictPolicy for LrfuPolicy {
 
     fn note_recall(&self, selected: &[ChainHash]) -> StoreResult<()> {
         self.on_recall(selected)
-    }
-}
-
-/// 准入策略(boot 装配一次;`gdn_slots` 是硬天花板)。
-#[derive(Debug)]
-pub struct AdmissionPolicy {
-    /// 最多几个 turn 同时在飞(boot 旋钮;正名自 `gdn_slots`)。
-    pub gdn_slots: usize,
-    /// 满员姿态。
-    pub on_full: QueuePolicy,
-}
-
-impl AdmissionPolicy {
-    /// 构造(上限为 0 = 装配错,响亮拒 —— 由 `VramBudget::decompose` 兜底)。
-    pub fn new(gdn_slots: usize, on_full: QueuePolicy) -> Self {
-        Self { gdn_slots, on_full }
     }
 }
 

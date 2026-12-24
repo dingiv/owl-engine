@@ -26,7 +26,7 @@
 #![cfg_attr(not(test), allow(dead_code))]
 
 use owl_iface::contract::{Bytes, DeviceClient, ModelError, UpStream};
-use owl_store::HostBlock;
+use owl_store::protocol::HostBlock;
 
 type Result<T> = std::result::Result<T, ModelError>;
 
@@ -118,7 +118,7 @@ mod tests {
     use super::*;
     use owl_cpu::CpuFace;
     use owl_iface::contract::{DeviceClient, Dtype};
-    use owl_store::HostBlock;
+    use owl_store::protocol::HostBlock;
 
     /// 造一个设备块并写入可辨识图样（全程走契约面：alloc → pinned 租约 → upload_pinned）。
     /// ⚠️ CPU 面值块恒 f32 ⇒ `elems` 按 f32 记账（块字节 = elems × 4）。

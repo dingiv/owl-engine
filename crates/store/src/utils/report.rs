@@ -3,7 +3,6 @@
 //! DTO 与 `StoreCore` 报告实现同文件。
 
 use crate::kv::{KvDiag, KvStats};
-use crate::pool::plan::MemoryPlan;
 use crate::gdn::StateStats;
 use crate::tier::{AssetKind, TierReport};
 
@@ -53,8 +52,6 @@ pub struct StoreReport {
     pub disk_sessions: Vec<DiskSessionUsage>,
     /// **事件账**(DeviceHandle 钩子的出借登记;与账房自报互为校验 —— 两独立来源)。
     pub events: EventBook,
-    /// **boot 显存计划**(V0;`None` = 旧装配/测试未注入)。
-    pub plan: Option<MemoryPlan>,
 }
 
 /// **磁盘层的会话归属**(调度/淘汰的会话感知面；`NO_SESSION` = 无主/孤儿)。
@@ -276,7 +273,6 @@ impl StoreCore {
             disk_kv: self.disk.kv.as_ref().map(|d| d.stats()),
             disk_snap: self.disk.snap.as_ref().map(|d| d.stats()),
             disk_sessions: self.disk_session_usage(),
-            plan: self.plan.clone(),
             events: {
                 // 事件账(出借登记;与账房自报互为校验 —— 两个独立来源)
                 let b = crate::tier::book_lock(&self.ledger)?;

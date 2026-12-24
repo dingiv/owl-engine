@@ -3,6 +3,7 @@
 //! `StoreFacts` 是 store 账本投影给调度器的唯一内存事实源；engine 不再
 //! 拆 `kv_blocks` / `snapshot` / `disk` / `gate` 自行拼账。
 
+use crate::pool::Store;
 use crate::utils::error::{StoreError, StoreResult};
 use crate::tier::Tier;
 
@@ -66,6 +67,20 @@ pub struct StoreFacts {
     pub host_free_slots: usize,
     /// KV 宿主层总槽。
     pub host_total_slots: usize,
+    /// 活跃 turn 数（准入占用账）。
+    pub active_turns: usize,
+    /// 活跃 turn 实占地板字节（`Admission::reserved_bytes`）。
+    pub admission_reserved_bytes: usize,
+    /// 非 turn 归属的不可动面字节。
+    pub session_held_bytes: usize,
+    /// 弹性面字节。
+    pub elastic_bytes: usize,
+    /// 缓存面字节。
+    pub cache_bytes: usize,
+    /// 可直接 Drop 的设备叶字节（诊断/拒绝原因用）。
+    pub evictable_leaf_bytes: usize,
+    /// 整枝塌缩可执行上界字节（诊断/拒绝原因用）。
+    pub executable_bytes: usize,
 }
 
 impl StoreFacts {
@@ -141,6 +156,13 @@ impl crate::Store {
             snap_host_free_slots: self.snap_host_free_slots()?,
             host_free_slots: self.host_free_slots()?,
             host_total_slots: self.core.kv_blocks.host_total_slots(),
+            active_turns: self.core.gate.admission.active_turns(),
+            admission_reserved_bytes: self.core.gate.admission.reserved_bytes(),
+            session_held_bytes: self.core.gate.admission.session_held_bytes(),
+            elastic_bytes: self.core.gate.admission.elastic_bytes(),
+            cache_bytes: self.core.gate.admission.cache_bytes(),
+            evictable_leaf_bytes: self.core.kv_blocks.evictable_leaf_bytes(),
+            executable_bytes: self.core.kv_blocks.executable_bytes(),
         })
     }
 
@@ -151,12 +173,10 @@ impl crate::Store {
         page: usize,
         session: u64,
         prompt_ids: &[u32],
-        img_spans: &[crate::ImgSpan],
-        positions: &[crate::Pos3],
+        tags: &[crate::BlockTag],
     ) -> StoreResult<crate::Need> {
         let page = page.max(1);
-        let tags = crate::ImgSpan::block_tags_pos(prompt_ids.len(), page, img_spans, positions);
-        let (hit, recall) = self.match_prefix_tagged(prompt_ids, &tags)?;
+        let (hit, recall) = self.match_prefix_tagged(prompt_ids, tags)?;
         let dev = self.reuse_face(&hit, &recall, prompt_ids.len(), page).1;
         let have = self
             .session_opt(session)
@@ -470,5 +490,373 @@ impl crate::Store {
             detail.join(" ｜ ")
         );
         Ok(())
+    }
+}
+
+impl Store {
+    /// KV 盘层是否启用。
+    pub(crate) fn disk_enabled(&self) -> bool {
+        self.core.disk.disk_enabled()
+    }
+
+    /// 快照盘层是否启用。
+    pub(crate) fn snap_disk_enabled(&self) -> bool {
+        self.core.snap_disk_enabled()
+    }
+
+    /// KV 盘账实占字节。
+    pub(crate) fn disk_used_bytes(&self) -> usize {
+        self.core.disk.disk_used_bytes()
+    }
+
+    /// 快照盘账实占字节。
+    pub(crate) fn snap_disk_used_bytes(&self) -> usize {
+        self.core.disk.snap_disk_used_bytes()
+    }
+
+    /// 快照盘单条字节（未接线 = None）。
+    pub(crate) fn snap_disk_block_bytes(&self) -> Option<usize> {
+        self.core.snap_disk_block_bytes()
+    }
+
+    /// KV 盘单块字节（未接线 = None）。
+    pub(crate) fn kv_disk_block_bytes(&self) -> Option<usize> {
+        self.core.disk.kv_disk_block_bytes()
+    }
+
+    /// 树条目数。
+    pub fn tree_len(&self) -> usize {
+        self.core.kv_blocks.tree_len()
+    }
+
+    /// 树容量。
+    pub fn tree_cap(&self) -> usize {
+        self.core.kv_blocks.tree_cap()
+    }
+
+    /// 设备槽总数。
+    pub(crate) fn slots_total(&self) -> usize {
+        self.core.kv_blocks.slots_total()
+    }
+
+    /// 设备槽空闲数。
+    pub(crate) fn slots_free(&self) -> usize {
+        self.core.kv_blocks.slots_free()
+    }
+
+    /// KV 宿主层是否启用。
+    pub(crate) fn kv_host_enabled(&self) -> bool {
+        self.core.kv_blocks.host_enabled()
+    }
+
+    /// 容量计划（store 唯一产地；engine 只执行返回的票）。
+    pub fn plan_need(
+        &self,
+        need: crate::Need,
+        protect: &crate::Protected,
+    ) -> crate::StoreResult<crate::Verdict> {
+        self.core.plan_need(need, protect)
+    }
+
+    /// 某会话名下全部快照键（只读事实）。
+    pub fn session_snap_keys(&self, session: u64) -> Vec<crate::SnapKey> {
+        self.core.snapshot.state.session_snap_keys(session)
+    }
+
+    /// 某会话的持久快照锚点（状态账口径）。
+    pub fn session_persistent_snap_at(&self, session: u64) -> Option<(usize, crate::SnapKey)> {
+        self.core.session_persistent_snap_at(session)
+    }
+
+    /// 准入落账（Grant + admission + GDN 行一次发放）。
+    pub fn commit_admission(
+        &mut self,
+        turn: u64,
+        floor_bytes: usize,
+        reserved_slots: usize,
+        alloc_slots: usize,
+    ) -> crate::StoreResult<crate::AdmissionApplied> {
+        self.core
+            .commit_admission(turn, floor_bytes, reserved_slots, alloc_slots)
+    }
+
+    /// turn 终局归还（Grant + 准入账 + GDN 行）。
+    pub fn finish_turn(&mut self, turn: u64) -> crate::StoreResult<crate::TurnRelease> {
+        self.core.finish_turn(turn)
+    }
+
+    /// 状态快照域是否无状态（纯 attention 模型）。
+    pub fn state_free(&self) -> bool {
+        self.core.state_free()
+    }
+
+    /// 前缀复用面裁剪（末块对齐 + 快照在场 + 载体校验）。
+    pub fn reuse_face(
+        &self,
+        hit: &crate::ChainHit,
+        recall: &crate::RecallHit,
+        prompt_len: usize,
+        page: usize,
+    ) -> (usize, usize) {
+        self.core.reuse_face(hit, recall, prompt_len, page)
+    }
+
+    /// 某 KV 边界对应的快照层账（None = 无快照）。
+    pub fn snap_boundary_tier(&self, hash: crate::ChainHash) -> Option<crate::Tier> {
+        self.core
+            .snapshot
+            .state
+            .locate(crate::SnapKey::at_boundary(hash))
+    }
+
+    /// KV 块内容是否在宿主层。
+    pub fn kv_host_contains(&self, hash: crate::ChainHash) -> bool {
+        self.core.kv_blocks.host_contains(hash)
+    }
+
+    /// KV 块内容是否在盘层。
+    pub fn kv_disk_contains(&self, hash: crate::ChainHash) -> bool {
+        self.core.disk.kv_disk_contains(hash)
+    }
+
+    /// 快照内容是否在盘层。
+    pub(crate) fn snap_disk_contains(&self, key: crate::SnapKey) -> bool {
+        self.core.disk.snap_disk_contains(key)
+    }
+
+    /// KV 块载体查询（Device(slot)/Host/Disk）。
+    pub fn carrier_of(&self, hash: crate::ChainHash) -> crate::StoreResult<crate::Carrier> {
+        self.core.carrier_of(hash)
+    }
+
+    /// 重分类快照并登记会话 holder（不在账/Transient = false）。
+    pub fn reclassify_snap_for_session(
+        &mut self,
+        session: u64,
+        key: crate::SnapKey,
+        role: crate::SnapRole,
+    ) -> bool {
+        self.core
+            .snapshot
+            .state
+            .reclassify_snap_for_session(session, key, role)
+    }
+
+    /// GDN 行当前归属（None = 未借出）。
+    pub fn gdn_row_owner(&self, row: usize) -> Option<crate::tier::Owner> {
+        self.core.snapshot.state.row_owner(row)
+    }
+
+    /// 放掉空闲会话草稿链（返回释放页数）。
+    pub fn mtp_release_idle(
+        &mut self,
+        need_free: usize,
+        busy: &std::collections::HashSet<u64>,
+    ) -> std::result::Result<(usize, Vec<u64>), owl_iface::contract::ModelError> {
+        self.sessions.mtp_release_idle(need_free, busy)
+    }
+
+    /// 保证会话草稿链覆盖 `cover` token（返回当前表）。
+    pub fn ensure_mtp_for_len(
+        &mut self,
+        sid: u64,
+        cover: usize,
+    ) -> std::result::Result<Vec<u32>, owl_iface::contract::ModelError> {
+        self.sessions.ensure_mtp_for_len(sid, cover)
+    }
+}
+
+impl Store {
+    /// 快照换键（Device/Host 布局层账）。
+    pub fn rekey_snap(&mut self, old: crate::SnapKey, new: crate::SnapKey) -> bool {
+        self.core.snapshot.rekey_snap(old, new)
+    }
+
+    /// 快照换键可行性纯查询（不改账；含 Device/Host/Disk 源层与目标键占用检查）。
+    ///
+    /// `dev_slot_present` = engine 侧设备池槽是否确实有 `old`（设备句柄事实）。
+    pub fn can_rekey_snap(
+        &self,
+        old: crate::SnapKey,
+        new: crate::SnapKey,
+        dev_slot_present: bool,
+    ) -> bool {
+        if self.snap_locate(new).is_some() || self.core.snapshot.state.snap_is_shared(old) {
+            return false;
+        }
+        match self.snap_locate(old) {
+            Some(crate::Tier::Gpu) => dev_slot_present,
+            Some(crate::Tier::Host) => self.core.snapshot.host.contains(old),
+            Some(crate::Tier::Disk) => self.snap_disk_contains(old),
+            None => false,
+        }
+    }
+
+    /// 纯前缀命中查询（不 touch LRU、不记计数器；plan 路径用）。
+    pub fn lookup_prefix_tagged(
+        &self,
+        tokens: &[u32],
+        tags: &[crate::BlockTag],
+    ) -> crate::StoreResult<(crate::ChainHit, crate::RecallHit)> {
+        self.core.lookup_prefix_tagged(tokens, tags)
+    }
+
+    /// 按 token 命中查询（带逐块图像/位置指纹）。
+    pub fn match_prefix_tagged(
+        &mut self,
+        tokens: &[u32],
+        tags: &[crate::BlockTag],
+    ) -> crate::StoreResult<(crate::ChainHit, crate::RecallHit)> {
+        self.core.match_prefix_tagged(tokens, tags)
+    }
+
+    /// 全量报告面。
+    pub fn store_report(&self) -> crate::StoreResult<crate::StoreReport> {
+        self.core.report()
+    }
+
+    /// 快照淘汰序预览（诊断面）。
+    pub fn snap_evict_preview(
+        &self,
+        limit: usize,
+    ) -> crate::StoreResult<Vec<crate::SnapEvictPreview>> {
+        self.core.snap_evict_preview(limit)
+    }
+
+    /// 会话资产投影（诊断面）。
+    pub fn session_assets(&self) -> Vec<crate::SessionAssets> {
+        self.sessions.assets()
+    }
+
+    /// KV 块账房统计报告。
+    pub fn kv_block_stats(&self) -> crate::KvBlockStats {
+        self.core.kv_block_stats()
+    }
+
+    /// 账本单元（事件账/诊断面）。
+    pub fn ledger_cell(&self) -> crate::tier::SharedLedger {
+        self.core.ledger_cell()
+    }
+
+    /// 收口孤儿 turn（准入账有、活跃集无）。
+    pub fn finish_orphan_turns(
+        &mut self,
+        live: &[u64],
+    ) -> crate::StoreResult<Vec<(u64, crate::TurnRelease)>> {
+        self.core.finish_orphan_turns(live)
+    }
+
+    /// 把已有快照提升为 Durable/Tail 角色。
+    pub fn promote_snap_durable(&mut self, key: crate::SnapKey, role: crate::SnapRole) -> bool {
+        self.core.snapshot.state.promote_snap_durable(key, role)
+    }
+
+    /// 快照准入（纯账规则；策略参数由 store 自己的 `SnapPlanCfg` 持有）。
+    pub fn admit_snap(
+        &self,
+        session: u64,
+        key: crate::SnapKey,
+        durability: crate::SnapDurability,
+        protect: &[crate::SnapKey],
+    ) -> crate::SnapAdmit {
+        let cfg = self.core.snap_plan;
+        let policy = crate::gdn::SnapAdmitPolicy {
+            session_cap: cfg.session_cap,
+            session_device_cap: cfg.session_device_cap,
+        };
+        self.core
+            .snapshot
+            .state
+            .admit_snap(session, key, durability, policy, protect)
+    }
+
+    /// **capture 路径准入**：带单会话上限死锁的 Durable 推进兜底
+    /// （见 `admit_snap_for_capture`）。其他路径仍用纯账 `admit_snap`。
+    pub fn admit_snap_for_capture(
+        &self,
+        session: u64,
+        key: crate::SnapKey,
+        durability: crate::SnapDurability,
+        protect: &[crate::SnapKey],
+    ) -> crate::SnapAdmit {
+        let cfg = self.core.snap_plan;
+        let policy = crate::gdn::SnapAdmitPolicy {
+            session_cap: cfg.session_cap,
+            session_device_cap: cfg.session_device_cap,
+        };
+        crate::gdn::admit_snap_for_capture(
+            &self.core.snapshot.state,
+            session,
+            key,
+            durability,
+            policy,
+            protect,
+        )
+    }
+
+    /// 测试旧路径：登记一个活跃 turn。
+    pub fn register_active_turn(
+        &mut self,
+        turn: u64,
+        floor_bytes: usize,
+        elastic_bytes: usize,
+    ) -> crate::StoreResult<()> {
+        self.core
+            .gate
+            .register_active_turn(turn, floor_bytes, elastic_bytes)
+    }
+
+    /// 借 GDN 行给 turn（返回行号）。
+    pub fn borrow_gdn_row(&mut self, turn: u64) -> crate::StoreResult<usize> {
+        self.core
+            .snapshot
+            .state
+            .borrow_row(crate::tier::Owner::Turn(turn))
+    }
+
+    /// 为 turn 预留 GDN 行票。
+    pub fn reserve_row(&mut self, turn: u64) -> crate::StoreResult<crate::Grant> {
+        self.core.reserve_row(turn)
+    }
+
+    /// 从缓存树丢弃一条链（返回是否真的丢了）。
+    pub fn drop_chain(&mut self, chain: crate::ChainHash) -> crate::StoreResult<bool> {
+        self.core.kv_blocks.drop_chain(chain)
+    }
+
+    /// 设备槽引用计数。
+    pub fn slot_refs(&self, slot: u32) -> u32 {
+        self.core.kv_blocks.slot_refs(slot)
+    }
+
+    /// 设备槽引用计数 -1。
+    pub fn decref_slot(&mut self, slot: u32) -> crate::StoreResult<()> {
+        self.core.kv_blocks.decref(slot)
+    }
+
+    /// 登记带增量的链（覆盖/诊断面）。
+    pub(crate) fn register_chain_inc_tagged(
+        &mut self,
+        parent0: crate::ChainHash,
+        blocks: &[(&[u32], u32)],
+        tags: &[crate::kv::BlockTag],
+    ) -> crate::StoreResult<crate::CacheUpdate> {
+        self.core
+            .kv_blocks
+            .register_chain_inc_tagged(parent0, blocks, tags)
+    }
+
+    /// 设置链所属会话（盘恢复/诊断面）。
+    pub fn set_owner(&mut self, session: u64, chains: &[crate::ChainHash]) {
+        self.core.kv_blocks.set_owner(session, chains);
+    }
+
+    /// 提交会话草稿链表。
+    pub fn commit_mtp_table(
+        &mut self,
+        sid: u64,
+        table: Vec<u32>,
+    ) -> std::result::Result<(), owl_iface::contract::ModelError> {
+        self.sessions.commit_mtp_table(sid, table)
     }
 }

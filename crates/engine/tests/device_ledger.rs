@@ -57,7 +57,7 @@ async fn ledger_captures_load_pool_and_graph_phases() {
         let rows = b.open_rows();
         let weight: usize = rows
             .iter()
-            .filter(|r| r.kind == owl_store::AssetKind::Weight)
+            .filter(|r| r.kind == owl_store::protocol::AssetKind::Weight)
             .map(|r| r.bytes)
             .sum();
         eprintln!(
@@ -75,12 +75,12 @@ async fn ledger_captures_load_pool_and_graph_phases() {
         let rows = b.open_rows();
         let pool: usize = rows
             .iter()
-            .filter(|r| r.kind == owl_store::AssetKind::Pool)
+            .filter(|r| r.kind == owl_store::protocol::AssetKind::Pool)
             .map(|r| r.bytes)
             .sum();
         let graph: usize = rows
             .iter()
-            .filter(|r| r.kind == owl_store::AssetKind::Graph)
+            .filter(|r| r.kind == owl_store::protocol::AssetKind::Graph)
             .map(|r| r.bytes)
             .sum();
         eprintln!(

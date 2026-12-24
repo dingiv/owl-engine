@@ -32,7 +32,7 @@ fn dense_int8_bt_values(bt_chain: &[u32]) -> Result<Vec<f32>> {
     if let Some((i, _)) = bt_chain
         .iter()
         .enumerate()
-        .find(|(_, b)| owl_store::is_host_placeholder(**b))
+        .find(|(_, b)| owl_store::protocol::is_host_placeholder(**b))
     {
         return Err(ModelError::EngineInvariant {
             what: format!(
@@ -498,6 +498,8 @@ pub(crate) struct ChunkHost<'a> {
     pub(crate) knobs: &'a EngineKnobs,
     /// 本会话 id(草稿臂的 MTP 表落户用)
     pub(crate) sid: u64,
+    /// 本会话草稿链借来的前缀页数（engine SessionRuntime 的事实快照）。
+    pub(crate) mtp_inherited_pages: usize,
     /// 本会话块链(logical → 物理页)
     pub(crate) bt_chain: &'a [u32],
     /// 本 turn 的完整 prompt token（PLE 的 n-gram 跨块上下文取自它；
@@ -1675,8 +1677,9 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 {
                     let ts = std::time::Instant::now();
                     let sid2 = host.sid;
+                    let inherited2 = host.mtp_inherited_pages;
                     let bank2 = host.bank_mut()?;
-                    self.qwen4_mtp_extend_chunk(bank2, sid2, &qd, mh, t, ids, base)
+                    self.qwen4_mtp_extend_chunk(bank2, sid2, inherited2, &qd, mh, t, ids, base)
                         .await?;
                     mrec("prefill.mtp.extend", ts.elapsed());
                 }
@@ -2128,8 +2131,9 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                     {
                         let ts = std::time::Instant::now();
                         let sid2 = host.sid;
+                        let inherited2 = host.mtp_inherited_pages;
                         let bank2 = host.bank_mut()?;
-                        self.qwen4_mtp_extend_chunk(bank2, sid2, &qd, mh, t, ids, base)
+                        self.qwen4_mtp_extend_chunk(bank2, sid2, inherited2, &qd, mh, t, ids, base)
                             .await?;
                         t_ext += ts.elapsed();
                     }

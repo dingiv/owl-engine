@@ -78,13 +78,11 @@ pub type Pos3 = [i32; 3];
 pub struct AgentSession {
     /// 会话 id(引擎分配;submit 按 session_id 归队)
     pub(crate) id: u64,
+    /// 会话历史长度投影（token 数；engine 运行时 token 账的容量/排序投影）。
+    pub(crate) history_len: usize,
     /// KV 槽基址(M0.5 遗留;E2b 真块表后由 `block_table` 取代)
     #[allow(dead_code)] // M0.5 遗留字段，仅保留构造兼容；无生产读取点。
     pub(crate) slot_base: usize,
-    /// 会话 token 账(S1 前缀守卫的比对基准):已入 KV 的 token 原文,
-    /// 顺序 = prompt 段 + 生成段;`guard()` 逐 id 比对。
-    /// **这是历史长度的唯一真源**，不再另设 `cached_len`。
-    pub(crate) tokens: Vec<u32>,
     /// 物理块链(E2b 真块表):逻辑块序 → 物理块 id;块池共享。
     /// 只在 turn 内由本表持有；turn 末 `release_turn_table` 归还，
     /// 下一轮按内容/位置重新取链或全量重建，不跨 turn 钉住块。
@@ -96,11 +94,6 @@ pub struct AgentSession {
     /// 安全发布到共享树；这里仍保留 session-local 快路：同一 turn 内表还在手
     /// 时直接用 `block_hashes`，少一次树查询。
     pub(crate) block_hashes: Vec<crate::ChainHash>,
-    /// **本会话是否持有一条 gapped 链**（leave-gap 后；2026-11-13）。
-    ///
-    /// 只表示**当前 turn 内**持有 leave-gap 链；turn 末表一律释放，下一轮按
-    /// 内容+位置签名重新 reuse，不保留跨 turn 表引用。
-    pub(crate) local_chain: bool,
     /// **图像段账**(前缀无感删除;2026-10-23):上轮 prompt 里各图像占位段
     /// (含页对齐 pad)的会话坐标 + 网格 + 客户端可删标记。
     /// 生命周期跟随 `tokens`:turn 收口由 `set_img_spans` 写回,`reopen_chain`/`rebase` 清空。
@@ -108,15 +101,6 @@ pub struct AgentSession {
     /// **pad 区间账**(padded 坐标,升序):`unpad(tokens, pads)` = 客户端可见
     /// 序列。与 `img_spans` 同一次写回(两处各写一份 = 下一轮 diff 拿错坐标)。
     pub(crate) pads: Vec<(usize, usize)>,
-    /// **逐 token 的 m-RoPE 绝对位置**(leave-gap;2026-10-25)。
-    /// 与 `tokens` 等长;文本 `[p,p,p]`,图像 `[t,h,w]`。
-    /// 删除图标段后幸存 token 的位置**不移动**,新尾巴从 `max_pos+1` 追加。
-    /// 非 leave-gap 时写紧凑位置，作为统一账。
-    pub(crate) positions: Vec<[i32; 3]>,
-    /// 当前最大绝对位置(三轴取 max;空账 = 0)。
-    pub(crate) max_pos: i32,
-    /// 位置账代数(consolidation/rebase 时递增;缓存/诊断面用)。
-    pub(crate) position_epoch: u32,
     /// E5:LRU 逐出账(SessionTable.tick 触达时间;越小越老)
     /// MTP 草稿链块链(E5-M2b):独立页池的第二链;mtp 模式由
     /// propose 路径 ensure_for_len,与 target 链同步跨 turn 存续。
@@ -127,15 +111,6 @@ pub struct AgentSession {
     /// 把池吃干（实测 3 个 ~2k turn 后 `mtp 链:KV 块池纯分配不足`，之后
     /// 每个请求都失败）。见 `StatePool::mtp_block_bytes` 与 §41.7。
     pub(crate) mtp_block_table: Vec<u32>,
-    /// **临时会话**（客户端 `submit(session=None)` 自动开的）：本 turn 收尾
-    /// 即还草稿链（target 链仍交缓存面，供内容身份跨请求命中）。
-    pub(crate) ephemeral: bool,
-    /// 本会话的草稿链里有**多少页是从别处借来的**（内容寻址复用；0 = 自建）。
-    ///
-    /// 消费点：`exec` 的 MTP extend 用它在"继承前缀"时**只清 per-session 的
-    /// carry、不清压缩行**（压缩行按物理页寻址，属于捐赠者，清了就把借来的
-    /// 组键抹掉 ⇒ 草稿索引器瞎选）。
-    pub(crate) mtp_inherited_pages: usize,
     // (S2b:GDN 行不再是会话资源 —— 行随 **turn** 借还,见 `ActiveTurn.gdn_slot`
     //  与 `StateStore::{borrow_row, return_row}`;会话只剩身份 + token 历史)
     /// E5:LRU 触达时间(SessionTable.tick;越小越老,逐出候选)
@@ -161,13 +136,6 @@ pub struct AgentSession {
     ///
     /// 布局重算只改角色，不搬内容；`None` = 该边界没拍/已被逐出。
     pub(crate) msg_snap_keys: Vec<Option<crate::SnapKey>>,
-    /// **上一轮 prompt 段的 padded 长度**（生成段接在其后）。
-    ///
-    /// 内容身份只要求覆盖到这里：生成段是**模型产物**，客户端回填时按文本
-    /// 重新渲染再分词，末段本来就对不上（2026-11-16 真机定谳：要求覆盖整账
-    /// 会让每一轮都认不出会话 ⇒ 会话表每轮 +1）。`0` = 还没收过口 ⇒ 不可
-    /// 用于身份匹配。
-    pub(crate) prompt_boundary: usize,
     /// **链哈希游标**(快照键真源):已哈希整块数 + 链尾内容身份。
     /// 懒惰推进(只喂新增整块)⇒ 全 turn O(n);键必须是**内容身份**
     /// (物理块号会被回收复用 —— `crate::ChainCursor` 头注)。
@@ -180,14 +148,11 @@ impl AgentSession {
     pub fn new(id: u64, slot_base: usize) -> Self {
         Self {
             id,
+            history_len: 0,
             slot_base,
-            tokens: Vec::new(),
             block_table: Vec::new(),
             block_hashes: Vec::new(),
-            local_chain: false,
             mtp_block_table: Vec::new(),
-            mtp_inherited_pages: 0,
-            ephemeral: false,
             last_use: 0,
             tail_snap: None,
             tail_at: None,
@@ -195,61 +160,30 @@ impl AgentSession {
             msg_snap_roles: Vec::new(),
             msg_snap_keys: Vec::new(),
             chain: ChainCursor::new(),
-            prompt_boundary: 0,
             img_spans: Vec::new(),
             pads: Vec::new(),
-            positions: Vec::new(),
-            max_pos: 0,
-            position_epoch: 0,
         }
-    }
-
-    /// 前缀守卫(S1):客户端全量重发的 prompt,其**上一轮 prompt 段**是否与
-    /// `tokens` 逐 id 一致。true = 历史可作内容寻址的提示;false = 失配。
-    ///
-    /// **生成段不参与比对（2026-12-17 长任务 TTFT 定谳）**：客户端下一轮按
-    /// 文本模板重渲染 assistant/tool 消息，本服务存的是模型生成的原始 token；
-    /// 两者在生成尾段本来就允许不同。旧实现比较整条 `tokens`（含生成段），
-    /// 于是 pi/agent 工具回路每几轮就触发 `内容身份候选…历史失配` ⇒ 新建会话
-    /// ⇒ 丢掉会话尾快照 ⇒ 长上下文每轮按旧 History 边界（约 58k）重算 100k+
-    /// token，TTFT 30–45s。身份只需覆盖上一轮 **prompt 边界**（`prompt_boundary`）。
-    pub fn guard(&self, prompt: &[u32]) -> bool {
-        let boundary = self.prompt_boundary.min(self.tokens.len());
-        if boundary == 0 {
-            return true; // 空账/已重置：全量 prefill
-        }
-        if prompt.len() < boundary {
-            return false;
-        }
-        // 接缝处允许 `MATCH_TAIL_TOLERANCE`（模板尾部/末尾 BPE 合并容差；
-        // 与 `SessionTable::match_prefix` 同一口径，避免同一对话因模板 3~4
-        // 枚 token 的差异被新会话化）。
-        let n = self.tokens[..boundary]
-            .iter()
-            .zip(prompt[..boundary].iter())
-            .take_while(|(a, b)| a == b)
-            .count();
-        n + super::MATCH_TAIL_TOLERANCE >= boundary
     }
 
     /// **上一轮 prompt 段的可见长度**（unpadded；内容身份的参考长度）。
     ///
     /// `None` = 还没收过口（`prompt_boundary = 0`）或 pad 账坏（越界/乱序/
     /// 跨出 prompt 段）—— 调用方据此把该会话排除在身份匹配之外。
-    pub fn prompt_visible_len(&self) -> Option<usize> {
-        if self.prompt_boundary == 0 || self.prompt_boundary > self.tokens.len() {
+    #[cfg(test)]
+    pub fn prompt_visible_len(&self, tokens: &[u32], prompt_boundary: usize) -> Option<usize> {
+        if prompt_boundary == 0 || prompt_boundary > tokens.len() {
             return None;
         }
         let mut cursor = 0usize;
         let mut skip = 0usize;
         for &(lo, hi) in &self.pads {
-            if lo < cursor || hi <= lo || hi > self.prompt_boundary {
+            if lo < cursor || hi <= lo || hi > prompt_boundary {
                 return None;
             }
             skip += hi - lo;
             cursor = hi;
         }
-        Some(self.prompt_boundary - skip)
+        Some(prompt_boundary - skip)
     }
 
     /// **去掉图像段后的可见 prompt**（会话身份用；2026-12-01）。
@@ -260,26 +194,31 @@ impl AgentSession {
     /// 正确性另由块身份里的 `img_tag` 守住。
     ///
     /// 返回 `None` = 账未收口 / pad 或图像段越界乱序（宁可不认，不猜）。
-    pub(super) fn visible_prompt_without_images(&self) -> Option<Vec<u32>> {
-        if self.prompt_boundary == 0 || self.prompt_boundary > self.tokens.len() {
+    #[cfg(test)]
+    pub(super) fn visible_prompt_without_images(
+        &self,
+        tokens: &[u32],
+        prompt_boundary: usize,
+    ) -> Option<Vec<u32>> {
+        if prompt_boundary == 0 || prompt_boundary > tokens.len() {
             return None;
         }
-        let mut visible = Vec::with_capacity(self.prompt_boundary);
+        let mut visible = Vec::with_capacity(prompt_boundary);
         let mut i = 0usize;
         let mut pad = 0usize;
-        while i < self.prompt_boundary {
+        while i < prompt_boundary {
             while pad < self.pads.len() && self.pads[pad].0 <= i {
                 let (lo, hi) = self.pads[pad];
-                if lo != i || hi <= lo || hi > self.prompt_boundary {
+                if lo != i || hi <= lo || hi > prompt_boundary {
                     return None;
                 }
                 i = hi;
                 pad += 1;
             }
-            if i >= self.prompt_boundary {
+            if i >= prompt_boundary {
                 break;
             }
-            visible.push(self.tokens[i]);
+            visible.push(tokens[i]);
             i += 1;
         }
         let mut out = Vec::with_capacity(visible.len());
@@ -307,36 +246,27 @@ impl AgentSession {
     ///
     /// 返回 = 从头逐 id 相同的可见 token 数。`pads` 账非法(越界/乱序/
     /// 空区间)⇒ 按"到此为止"处理:宁可判成不是同一条链,也不按坏账拼接。
-    pub fn common_prefix_text(&self, prompt: &[u32]) -> usize {
+    #[cfg(test)]
+    pub fn common_prefix_text(&self, tokens: &[u32], prompt: &[u32]) -> usize {
         let mut i = 0usize;
         let mut pad = 0usize;
         let mut n = 0usize;
-        while i < self.tokens.len() && n < prompt.len() {
+        while i < tokens.len() && n < prompt.len() {
             while pad < self.pads.len() && self.pads[pad].0 <= i {
                 let (lo, hi) = self.pads[pad];
-                if lo != i || hi <= lo || hi > self.tokens.len() {
+                if lo != i || hi <= lo || hi > tokens.len() {
                     return n;
                 }
                 i = hi;
                 pad += 1;
             }
-            if i >= self.tokens.len() || self.tokens[i] != prompt[n] {
+            if i >= tokens.len() || tokens[i] != prompt[n] {
                 break;
             }
             i += 1;
             n += 1;
         }
         n
-    }
-
-    /// **首个分叉位置**(诊断;`None` = 前缀全同)。
-    ///
-    /// 用途:`[dbg prefix]` 取证 —— 守卫失配时告诉人"第几个 token 开始不同、
-    /// 两侧各是什么",而不是只报一个 `cached_tokens=0`(那要人肉二分)。
-    /// 上界 = `min(tokens.len(), prompt.len())`。
-    pub fn first_divergence(&self, prompt: &[u32]) -> Option<usize> {
-        let n = self.tokens.len().min(prompt.len());
-        (0..n).find(|&i| self.tokens[i] != prompt[i])
     }
 
     /// 账本重置(链面):只清 `tokens/positions/chain` 等账面；块表由
@@ -349,15 +279,12 @@ impl AgentSession {
     /// 把旧 tail 的 Tail 归属丢掉(旧 key 永久留在 Tail 角色,见 2026-11-13
     /// 前置评审)。
     pub(super) fn reset(&mut self) {
-        // 内容身份的参考边界随账清零（历史长度唯一真源 = `tokens.len()`）
-        self.prompt_boundary = 0;
-        self.tokens.clear();
+        // 内容身份的参考边界随账清零（token 本体归 engine runtime）。
+        self.history_len = 0;
         self.block_hashes.clear();
         self.chain.reset();
         self.img_spans.clear();
         self.pads.clear();
-        self.positions.clear();
-        self.max_pos = 0;
     }
 
     /// **重开链**（前缀命中续写）：消费旧会话，清空 token/位置/链游标，
@@ -386,36 +313,7 @@ impl AgentSession {
         self.msg_snaps.clear();
         self.msg_snap_roles.clear();
         self.msg_snap_keys.clear();
-        self.local_chain = false;
-        self.position_epoch = self.position_epoch.wrapping_add(1);
         self
-    }
-
-    /// **写入当前前缀的位置账**(删除/前缀命中后、turn 收口前使用)。
-    ///
-    /// `positions` 必须与 `tokens` 同长;越界 = 结构错(显式拒,不静默截断)。
-    pub(crate) fn set_positions(&mut self, positions: &[[i32; 3]]) -> Result<()> {
-        // FIXME: 不推荐可变范式。
-        if positions.len() != self.tokens.len() {
-            return Err(owl_iface::contract::ModelError::EngineInvariant {
-                what: format!(
-                    "位置账长度 {} ≠ token 账 {}（会话 {}）",
-                    positions.len(),
-                    self.tokens.len(),
-                    self.id
-                ),
-            });
-        }
-        self.positions.clear();
-        self.positions.extend_from_slice(positions);
-        self.max_pos = self
-            .positions
-            .iter()
-            .flat_map(|p| p.iter())
-            .copied()
-            .max()
-            .unwrap_or(0);
-        Ok(())
     }
 
     /// **图像段账写回**(turn 收口;坐标 = `tokens` 的 prompt 段坐标)。
@@ -431,15 +329,15 @@ impl AgentSession {
     /// 会话 KV 预算校验:全量 prompt + 本 turn 生成长度 ≤ 槽区容量
     #[cfg(test)]
     pub fn fits(&self, prompt_len: usize, max_new: usize, capacity: usize) -> bool {
-        prompt_len.max(self.tokens.len()) + max_new <= capacity
+        prompt_len.max(self.history_len) + max_new <= capacity
     }
 
     /// 提交一个 turn 的历史增量:全量 prompt 长度 → 历史前缀之后的新增段。
     /// 返回 None = prompt 没有超出历史（纯生成续段）。
     #[cfg(test)]
     pub fn delta_range(&self, prompt_len: usize) -> Option<(usize, usize)> {
-        if prompt_len > self.tokens.len() {
-            Some((self.tokens.len(), prompt_len))
+        if prompt_len > self.history_len {
+            Some((self.history_len, prompt_len))
         } else {
             None
         }
@@ -448,39 +346,16 @@ impl AgentSession {
     /// 回填账(turn 收口):KV 此刻已含「prompt 全量 + 生成段」,GDN
     /// 状态跨 turn 连续。账本 = prompt ++ generated；历史长度唯一真源
     /// 就是 `tokens.len()`。
-    pub(crate) fn commit_turn(
-        &mut self,
-        prompt: &[u32],
-        generated: &[u32],
-        positions: &[[i32; 3]],
-    ) -> Result<()> {
-        // FIXME: 不推荐可变范式。要改东西，就创建一个新的。
-        let total = prompt.len() + generated.len();
-        if positions.len() != total {
+    pub(crate) fn commit_turn(&mut self, total_tokens: usize, positions_len: usize) -> Result<()> {
+        if positions_len != total_tokens {
             return Err(owl_iface::contract::ModelError::EngineInvariant {
                 what: format!(
                     "turn 收口位置账 {} ≠ prompt+generated {}（会话 {}）",
-                    positions.len(),
-                    total,
-                    self.id
+                    positions_len, total_tokens, self.id
                 ),
             });
         }
-        self.tokens.clear();
-        self.tokens.extend_from_slice(prompt);
-        self.tokens.extend_from_slice(generated);
-        // 内容身份只要求覆盖**上一轮 prompt 段**（生成段由客户端按文本重渲染，
-        // 尾部必然不同 —— 2026-11-16 真机定谳）
-        self.prompt_boundary = prompt.len();
-        self.positions.clear();
-        self.positions.extend_from_slice(positions);
-        self.max_pos = self
-            .positions
-            .iter()
-            .flat_map(|p| p.iter())
-            .copied()
-            .max()
-            .unwrap_or(0);
+        self.history_len = total_tokens;
         Ok(())
     }
 
@@ -502,12 +377,11 @@ impl AgentSession {
                 ),
             });
         }
-        if keep_tokens > self.tokens.len() || keep_tokens > self.positions.len() {
+        if keep_tokens > self.history_len {
             return Err(ModelError::EngineInvariant {
                 what: format!(
-                    "truncate_prefix: keep_tokens {keep_tokens} 超出账 len(tokens)={} len(pos)={}（session={}）",
-                    self.tokens.len(),
-                    self.positions.len(),
+                    "truncate_prefix: keep_tokens {keep_tokens} 超出账 history_len={}（session={}）",
+                    self.history_len,
                     self.id
                 ),
             });
@@ -524,14 +398,12 @@ impl AgentSession {
         } else {
             self.block_hashes.get(keep_blocks - 1).copied()
         };
-        self.tokens.truncate(keep_tokens);
-        self.positions.truncate(keep_tokens);
+        self.history_len = keep_tokens;
         self.block_hashes.truncate(keep_blocks);
         match tail {
             Some(h) => self.chain.seed(keep_blocks, h),
             None => self.chain.reset(),
         }
-        self.prompt_boundary = self.prompt_boundary.min(keep_tokens);
         self.img_spans.retain(|sp| sp.end <= keep_tokens);
         self.pads.retain(|(_, hi)| *hi <= keep_tokens);
         // 被砍掉的尾部边界不再可信；快照归属由 store 的 GDN 策略另行回收。
@@ -540,15 +412,6 @@ impl AgentSession {
         self.msg_snaps.clear();
         self.msg_snap_roles.clear();
         self.msg_snap_keys.clear();
-        self.local_chain = false;
-        self.position_epoch = self.position_epoch.wrapping_add(1);
-        self.max_pos = self
-            .positions
-            .iter()
-            .flat_map(|p| p.iter())
-            .copied()
-            .max()
-            .unwrap_or(0);
         Ok(())
     }
 }

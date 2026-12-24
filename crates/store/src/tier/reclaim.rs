@@ -75,72 +75,7 @@ pub struct SessionTailCleanup {
     pub close: bool,
 }
 
-/// store 对一次准入失败给出的下一步恢复动作（顺序政策唯一产地）。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AdmissionRecoveryStage {
-    /// 无需再恢复：按当前 AdmissionPlan 走 commit/queue/reject。
-    Done,
-    /// 先执行 store 判出的容量回收计划（Need 已按 store 槽宽换算）。
-    EvictThen(crate::Need),
-    /// 执行 idle 尾段/冷会话回收循环（engine 调 `plan_admission_reclaim_step`）。
-    ColdReclaim,
-    /// 单请求最后兜底：重建当前会话旧链。
-    ForceRebuild,
-    /// 单请求且无可恢复路径 ⇒ 当场硬件容量拒。
-    RejectHardware(String),
-}
-
 impl Store {
-    /// **准入恢复下一步**（唯一顺序产地）：`EvictThen` → 冷回收 →
-    /// 单请求 ForceRebuild → 硬件容量拒；engine 只执行返回的阶段并回报事实。
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn plan_admission_recovery_stage(
-        &self,
-        plan: &crate::AdmissionPlan,
-        evict_done: bool,
-        cold_done: bool,
-        rebuild_done: bool,
-        active_empty: bool,
-    ) -> AdmissionRecoveryStage {
-        if plan.is_admit() {
-            return AdmissionRecoveryStage::Done;
-        }
-        if !evict_done {
-            if let crate::policy::budget::AdmissionVerdict::EvictThen { need_bytes, .. } = plan.verdict {
-                let slot_bytes = self.core.kv_blocks.slot_bytes().max(1);
-                let want = need_bytes
-                    .div_ceil(slot_bytes)
-                    .saturating_add(self.slots_free());
-                return AdmissionRecoveryStage::EvictThen(crate::Need::kv(
-                    want,
-                    crate::tier::hooks::NeedWhy::Admit,
-                ));
-            }
-        }
-        if !cold_done {
-            return AdmissionRecoveryStage::ColdReclaim;
-        }
-        if active_empty && !rebuild_done {
-            return AdmissionRecoveryStage::ForceRebuild;
-        }
-        if active_empty {
-            match &plan.verdict {
-                crate::policy::budget::AdmissionVerdict::Queue { reason } => {
-                    return AdmissionRecoveryStage::RejectHardware(format!(
-                        "硬件容量不足：单请求、已强制过期当前会话，仍装不下（{reason}）"
-                    ));
-                }
-                crate::policy::budget::AdmissionVerdict::EvictThen { need_bytes, .. } => {
-                    return AdmissionRecoveryStage::RejectHardware(format!(
-                        "硬件容量不足：单请求、已强制过期当前会话，仍装不下（回收后仍差 {need_bytes} 字节（执行计划已无候选））"
-                    ));
-                }
-                _ => {}
-            }
-        }
-        AdmissionRecoveryStage::Done
-    }
-
     /// **容量回收下一步**（store 唯一决策口）。
     ///
     /// 顺序：有宿主层时先把空闲会话的 KV 尾段下沉（有界、不丢内容）；
@@ -155,6 +90,8 @@ impl Store {
         page: usize,
         offload_tried: &[u64],
         reclaim_tried: &[u64],
+        active_sessions: &[u64],
+        queued_sessions: &[u64],
     ) -> Option<ColdReclaimStep> {
         self.plan_cold_reclaim_step_with_target(
             want_free,
@@ -162,6 +99,8 @@ impl Store {
             page,
             offload_tried,
             reclaim_tried,
+            active_sessions,
+            queued_sessions,
         )
     }
 
@@ -173,16 +112,16 @@ impl Store {
         protect_session: u64,
         page: usize,
         offload_tried: &[u64],
+        active_sessions: &[u64],
+        queued_sessions: &[u64],
     ) -> Option<ColdReclaimStep> {
         if page == 0 || self.slots_free() >= want_free || !self.kv_host_enabled() {
             return None;
         }
-        let mut busy: std::collections::HashSet<u64> = self
-            .turn_gate
-            .active
+        let mut busy: std::collections::HashSet<u64> = active_sessions
             .iter()
-            .map(|f| f.session)
-            .chain(self.turn_gate.queued.iter().map(|f| f.session))
+            .chain(queued_sessions.iter())
+            .copied()
             .collect();
         if protect_session != 0 {
             busy.insert(protect_session);
@@ -224,6 +163,8 @@ impl Store {
         page: usize,
         offload_tried: &[u64],
         reclaim_tried: &[u64],
+        active_sessions: &[u64],
+        queued_sessions: &[u64],
     ) -> Option<ColdReclaimStep> {
         let page = page.max(1);
         let floor_pages = floor.floor_pages(ctx_tokens, page);
@@ -234,9 +175,12 @@ impl Store {
             page,
             offload_tried,
             reclaim_tried,
+            active_sessions,
+            queued_sessions,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     fn plan_cold_reclaim_step_with_target(
         &self,
@@ -245,24 +189,29 @@ impl Store {
         page: usize,
         offload_tried: &[u64],
         reclaim_tried: &[u64],
+        active_sessions: &[u64],
+        queued_sessions: &[u64],
     ) -> Option<ColdReclaimStep> {
         if page == 0 || self.slots_free() >= want_free {
             return None;
         }
         // ① 有界尾段下沉（仅宿主 KV 层启用时；快照/磁盘不在此格）。
-        if let Some(step) =
-            self.plan_idle_tail_offload_step(want_free, protect_session, page, offload_tried)
-        {
+        if let Some(step) = self.plan_idle_tail_offload_step(
+            want_free,
+            protect_session,
+            page,
+            offload_tried,
+            active_sessions,
+            queued_sessions,
+        ) {
             return Some(step);
         }
 
         // ② 会话级回收计划（按 store 冷序找第一个确实有动作的 victim）。
-        let mut busy: std::collections::HashSet<u64> = self
-            .turn_gate
-            .active
+        let mut busy: std::collections::HashSet<u64> = active_sessions
             .iter()
-            .map(|f| f.session)
-            .chain(self.turn_gate.queued.iter().map(|f| f.session))
+            .chain(queued_sessions.iter())
+            .copied()
             .collect();
         if protect_session != 0 {
             busy.insert(protect_session);
@@ -400,17 +349,17 @@ impl Store {
         protect: &crate::Protected,
         page: usize,
         tried: &[u64],
+        active_sessions: &[u64],
+        queued_sessions: &[u64],
     ) -> Option<ColdSessionReclaimPlan> {
         let protect_snaps = protect.snaps();
         if page == 0 {
             return None;
         }
-        let mut busy: std::collections::HashSet<u64> = self
-            .turn_gate
-            .active
+        let mut busy: std::collections::HashSet<u64> = active_sessions
             .iter()
-            .map(|f| f.session)
-            .chain(self.turn_gate.queued.iter().map(|f| f.session))
+            .chain(queued_sessions.iter())
+            .copied()
             .collect();
         busy.extend(tried.iter().copied());
         for rank in self.rank_cold_sessions(&busy, None, page) {
@@ -440,11 +389,15 @@ impl Store {
     ///
     /// 只在会话无活跃 turn 时出票：先尝试配对下沉（保留内容）；失败/无进展
     /// 才丢快照 + 重置会话账 + 整会话剪枝（保留会话 id 供本轮 fresh 重建）。
-    pub fn plan_force_rebuild_step(&self, session: u64) -> Option<ColdSessionReclaimPlan> {
-        // **会话 0 是合法 id**（SessionTable 的自动分配从 0 起步；见 utils/report.rs）。
+    pub fn plan_force_rebuild_step(
+        &self,
+        session: u64,
+        active_sessions: &[u64],
+    ) -> Option<ColdSessionReclaimPlan> {
+        // **会话 0 是合法首会话 id**（SessionTable 的自动分配从 0 起步）：
         // 旧实现把 0 当“无会话”挡住 ⇒ 单会话/首个自动会话永远走不到最后兜底重建，
         // 高上下文 Host 复用准入失败直接变成 hardware_capacity。
-        if self.turn_gate.active.iter().any(|f| f.session == session) {
+        if active_sessions.contains(&session) {
             return None;
         }
         // 强制重建是准入最后兜底：必须真正释放旧链/旧快照，不能只“配对下沉”
@@ -472,26 +425,26 @@ impl Store {
         &self,
         page: usize,
         tried: &[u64],
+        active_sessions: &[u64],
+        queued_sessions: &[u64],
     ) -> Option<ColdSessionReclaimPlan> {
         if page == 0 {
             return None;
         }
-        let mut busy: std::collections::HashSet<u64> = self
-            .turn_gate
-            .active
+        let mut busy: std::collections::HashSet<u64> = active_sessions
             .iter()
-            .map(|f| f.session)
-            .chain(self.turn_gate.queued.iter().map(|f| f.session))
+            .chain(queued_sessions.iter())
+            .copied()
             .collect();
         busy.extend(tried.iter().copied());
-        let live_turn = !self.turn_gate.active.is_empty() || !self.turn_gate.queued.is_empty();
+        let live_turn = !active_sessions.is_empty() || !queued_sessions.is_empty();
         let try_offload = self.kv_host_enabled() || self.snap_host_budget_bytes() > 0;
         for rank in self.rank_cold_sessions(&busy, None, page) {
             let keys = self.session_snap_keys(rank.session);
             let has_tokens = self
                 .sessions
                 .get(rank.session)
-                .is_some_and(|s| !s.tokens.is_empty());
+                .is_some_and(|s| s.history_len > 0);
             let kv_tokens = rank
                 .tail
                 .map(|t| self.chain_blocks(t).len())
@@ -546,8 +499,10 @@ impl Store {
         &self,
         session: u64,
         after_tokens: Option<usize>,
+        active: &[crate::session::ActiveTurnAssetFacts<'_>],
+        queued: &[crate::session::QueuedTurnAssetFacts<'_>],
     ) -> Vec<SnapKey> {
-        let protect = self.protected_snaps_for_drop(session);
+        let protect = self.protected_snaps_for_drop(session, active, queued);
         let mut keys: Vec<SnapKey> = Vec::new();
         match after_tokens {
             None => {
@@ -582,14 +537,19 @@ impl Store {
     }
 
     /// **尾删收尾票**：按当前会话账算超界快照释放清单与是否关会话。
-    pub fn plan_session_tail_cleanup(&self, session: u64) -> SessionTailCleanup {
+    pub fn plan_session_tail_cleanup(
+        &self,
+        session: u64,
+        active: &[crate::session::ActiveTurnAssetFacts<'_>],
+        queued: &[crate::session::QueuedTurnAssetFacts<'_>],
+    ) -> SessionTailCleanup {
         let Some(s) = self.sessions.get(session) else {
             return SessionTailCleanup::default();
         };
-        let close = s.tokens.is_empty();
-        let after = (!close).then_some(s.tokens.len());
+        let close = s.history_len == 0;
+        let after = (!close).then_some(s.history_len);
         SessionTailCleanup {
-            drop_snaps: self.plan_session_snap_drop_keys(session, after),
+            drop_snaps: self.plan_session_snap_drop_keys(session, after, active, queued),
             close,
         }
     }

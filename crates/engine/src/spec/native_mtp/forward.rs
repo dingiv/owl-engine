@@ -345,6 +345,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         &mut self,
         bank: &mut owl_store::Store,
         sid: u64,
+        mtp_inherited_pages: usize,
         d: &Qwen4MtpDrafter,
         h: &Bytes,
         rows: usize,
@@ -378,9 +379,9 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             .session_mtp_block_table(sid)
             .map(<[u32]>::is_empty)
             .unwrap_or(true);
-        // **借来的前缀页数**（内容寻址复用；0 = 自建链）。判据必须在
-        // `table_for_session` 之前取 —— 那一步会增长表长度。
-        let inherited = bank.session_mtp_inherited_pages(sid).unwrap_or(0);
+        // **借来的前缀页数**（engine 运行态事实；0 = 自建链）。判据已在
+        // `ChunkHost` 构造时（`table_for_session` 之前）取好。
+        let inherited = mtp_inherited_pages;
         // 页链：覆盖到 base+rows-1（含）⇒ token 数 = base+rows
         let t_bt = std::time::Instant::now();
         io.bt = crate::spec::table_for_session(

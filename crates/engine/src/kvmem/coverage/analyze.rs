@@ -159,7 +159,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             )));
         }
         let t_qface = std::time::Instant::now();
-        let mut face = owl_store::QueryFace::new(hd, layers, hq);
+        let mut face = crate::kvmem::QueryFace::new(hd, layers, hq);
         let mut mass = vec![0.0f32; n_blocks];
         let mut q_post_last: Vec<Vec<f32>> = Vec::new();
         for qi in first..pid.t {
@@ -183,7 +183,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                 row.copy_from_slice(&pid.q[l][q_off..q_off + hq * hd]);
                 for h in 0..hq {
                     qh.copy_from_slice(&row[h * hd..(h + 1) * hd]);
-                    owl_store::QueryFace::derope_halves_inplace(&mut qh, &cos, &sin)?;
+                    crate::kvmem::QueryFace::derope_halves_inplace(&mut qh, &cos, &sin)?;
                     flat[(l * hq + h) * hd..(l * hq + h + 1) * hd].copy_from_slice(&qh);
                 }
                 // post-RoPE 面**只为真实质量算**(诊断面)⇒ 不在采样档不克隆
@@ -229,7 +229,14 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         let toks = self.ingress.tokens_upto(0, n_blocks * page)?;
         // 身份必须带**逐块图像指纹**(与登记/命中同源);否则含图链的候选身份
         // 永远查不到索引条目(诊断面静默给 0 覆盖)。
-        let tags = crate::vision::turn_block_tags(&self.ingress, &self.store, sid, page);
+        let tags = crate::vision::turn_block_tags(
+            &self.ingress,
+            &self.store,
+            sid,
+            self.session_runtime.tokens(sid).len(),
+            page,
+            self.session_runtime.positions(sid),
+        );
         let mut parent = owl_store::ChainHash::new(0);
         let mut cands = Vec::with_capacity(n_blocks);
         for b in 0..n_blocks {
@@ -240,7 +247,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             );
             cands.push(parent);
         }
-        let Some(index) = self.store.index_ref() else {
+        let Some(index) = self.kvmem_index.as_ref() else {
             return Err(ModelError::Msg(
                 "覆盖率探针:索引账不在场(index_probe 未开?两枚旋钮需同开)".into(),
             ));
@@ -354,7 +361,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                     owl_shared::counter_inc!("select.prefill_select.topk");
                 }
             }
-            let s = owl_store::MeanKIndex::select_config(
+            let s = crate::kvmem::MeanKIndex::select_config(
                 &scores,
                 &cands,
                 budget_blocks.min(n_blocks),
@@ -369,7 +376,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             s
         } else {
             // **廉价档:冻结上次完整召回的选择 + sink + 新尾部**(不打分)
-            owl_store::MeanKIndex::frozen_selection(
+            crate::kvmem::MeanKIndex::frozen_selection(
                 &cands,
                 self.telemetry.sel.keep(),
                 self.boot.cfg.knobs.select_sink,
@@ -478,7 +485,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             .collect();
         if view_pages
             .iter()
-            .any(|p| owl_store::is_host_placeholder(*p))
+            .any(|p| owl_store::protocol::is_host_placeholder(*p))
         {
             return Err(ModelError::Msg(
                 "视图装配:选中块仍是宿主占位符(回灌没成功?)⇒ 拒绝写视图页表".into(),
@@ -628,9 +635,9 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             .copied()
             .filter(|k| *k <= n_blocks)
             .collect();
-        let curve = owl_store::MeanKIndex::coverage_curve(&mass, &scores, &ks);
+        let curve = crate::kvmem::MeanKIndex::coverage_curve(&mass, &scores, &ks);
         // 上界(按真实质量自排 = 完美选择器)+ top-8 重合(排序质量的直接读数)
-        let oracle = owl_store::MeanKIndex::coverage_curve(&mass, &mass, &ks);
+        let oracle = crate::kvmem::MeanKIndex::coverage_curve(&mass, &mass, &ks);
         let overlap8 = {
             let a = top_k_idx(&scores, 8);
             let b = top_k_idx(&mass, 8);

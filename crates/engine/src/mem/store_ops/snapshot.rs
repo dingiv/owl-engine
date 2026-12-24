@@ -27,7 +27,21 @@ impl<D: DeviceClient> Engine<D> {
         let paths: Vec<std::path::PathBuf> = evp.victims.iter().map(|(_, p)| p.clone()).collect();
         let keys: Vec<owl_store::SnapKey> = evp.victims.iter().map(|(k, _)| *k).collect();
         let n = crate::mem::remove_files(paths).await;
-        let freed = self.store.snap_disk_commit_evict(&keys)?;
+        let freed = match self.store.snap_disk_evict_step(
+            0,
+            &[],
+            &[],
+            owl_store::protocol::SnapDiskEvictFeedback::DeleteDone {
+                keys: keys.clone(),
+            },
+        )? {
+            owl_store::protocol::SnapDiskEvictStep::Done { freed } => freed,
+            _ => {
+                return Err(ModelError::EngineInvariant {
+                    what: "snap_disk_evict_step(DeleteDone) 未返回 Done".into(),
+                });
+            }
+        };
         owl_shared::log_warn!(
             "store",
             "盘账超预算 {:.1} MiB ⇒ LRU 回收 {} 条 / {} 文件 / 出账 {:.1} MiB",
@@ -130,7 +144,7 @@ impl<D: DeviceClient> Engine<D> {
     fn finish_snap_drop(
         &mut self,
         key: owl_store::SnapKey,
-        drop: owl_store::SnapAssetDrop,
+        drop: owl_store::protocol::SnapAssetDrop,
     ) -> Result<()> {
         if let Some(path) = drop.disk_path {
             // store 已出账；文件删除归磁盘 I/O 面，下个安全点统一 unlink。
@@ -238,7 +252,15 @@ impl<D: DeviceClient> Engine<D> {
 
     /// **A5：store 三层账 + 设备槽对账**（返回不一致项；空 = 干净）。
     pub(crate) fn check_snapshot_invariants(&self) -> Vec<String> {
-        let mut out = self.store.check_snapshot_invariants();
+        let active = self.ingress.active_asset_facts();
+        self.check_snapshot_invariants_with(&active)
+    }
+
+    fn check_snapshot_invariants_with(
+        &self,
+        active: &[owl_store::protocol::ActiveTurnAssetFacts<'_>],
+    ) -> Vec<String> {
+        let mut out = self.store.check_snapshot_invariants(active);
         for (key, tier) in self.store.snapshot_tiers() {
             if tier != owl_store::Tier::Gpu {
                 continue;
@@ -292,13 +314,50 @@ impl<D: DeviceClient> Engine<D> {
     /// 定级看结果：收干净打 INFO（已完成的收口），收不干净才 WARN。
     pub(crate) fn audit_snapshot_invariants(
         &mut self,
+        force_held: bool,
+    ) {
+        let owned: Vec<(
+            u64,
+            u64,
+            Vec<Option<owl_store::SnapKey>>,
+            Option<owl_store::SnapKey>,
+            Option<owl_store::SnapKey>,
+        )> = self
+            .ingress
+            .actives()
+            .map(|a| {
+                (
+                    a.id,
+                    a.session_id,
+                    a.msg_snap_keys.clone(),
+                    a.last_snap,
+                    a.reuse_snap,
+                )
+            })
+            .collect();
+        let active: Vec<owl_store::protocol::ActiveTurnAssetFacts<'_>> = owned
+            .iter()
+            .map(|(turn, session, keys, last, reuse)| owl_store::protocol::ActiveTurnAssetFacts {
+                turn: *turn,
+                session: *session,
+                msg_snap_keys: keys,
+                last_snap: *last,
+                reuse_snap: *reuse,
+            })
+            .collect();
+        self.audit_snapshot_invariants_with_facts(force_held, &active);
+    }
+
+    pub(crate) fn audit_snapshot_invariants_with_facts(
+        &mut self,
         // **只在该 turn 的 KV 链已发布之后才允许强制作废带 holder 的孤儿**
         // （设计 §3.4：capture 早于树发布，不能在 capture 时要求树里已有边界）。
         // turn 收尾/中断之后为 true；idle 维护（Maintain）期间为 false
         // —— 那时带 Turn pin 的快照可能只是“边界还没发布”。
         force_held: bool,
+        active: &[owl_store::protocol::ActiveTurnAssetFacts<'_>],
     ) {
-        let issues = self.check_snapshot_invariants();
+        let issues = self.check_snapshot_invariants_with(active);
         if issues.is_empty() {
             return;
         }
@@ -313,7 +372,7 @@ impl<D: DeviceClient> Engine<D> {
         // ── 收口 ──
         // ① Host/Disk 层：store 自己会卸载内容并出账（`drop_unpaired=true`）。
         let mut collected = 0usize;
-        match self.store.reconcile_snapshot_layers(true) {
+        match self.store.reconcile_snapshot_layers(true, active) {
             Ok((_repaired, fixed)) => collected += fixed,
             Err(e) => owl_shared::log_warn!("store", "孤儿快照对账（宿主/盘）失败: {e}"),
         }
@@ -329,7 +388,7 @@ impl<D: DeviceClient> Engine<D> {
         //    `commit_drop_snap` 连 holder 一起失效 ⇒ 槽/账/内容一步收干净，
         //    不会留下「state=Gpu 但无槽」半态（那正是 2026-12-20 版只报警不清的
         //    代价）。槽必须先清再出账：出账后 `snap_slot_of` 就查不到槽了。
-        for (key, _tier) in self.store.snap_orphans() {
+        for (key, _tier) in self.store.snap_orphans(active) {
             if !force_held && self.store.snapshot_view(key).holder_count > 0 {
                 owl_shared::log_debug!(
                     "store",
@@ -421,7 +480,7 @@ impl<D: DeviceClient> Engine<D> {
             .store
             .drop_snap_asset_for_admit(key, force, dev_slot_present)?
         {
-            owl_store::SnapDropOutcome::Missing => {
+            owl_store::protocol::SnapDropOutcome::Missing => {
                 if let Some(slot) = self.device.dev.pool.snap_slot_of(key) {
                     self.device.clear_snap_slot(key, slot);
                 }
@@ -431,7 +490,7 @@ impl<D: DeviceClient> Engine<D> {
                 owl_shared::log_warn!("snap", "drop-snap 幂等: {key:?} 已不在账，跳过");
                 Ok(())
             }
-            owl_store::SnapDropOutcome::Dropped { drop, slot_lost } => {
+            owl_store::protocol::SnapDropOutcome::Dropped { drop, slot_lost } => {
                 if slot_lost {
                     // 账说设备层、槽却已不在 ⇒ 内容结构性不可达；强制出账后
                     // 只安排盘文件 unlink，不能再走清槽路径（槽本来就不在）。
@@ -489,7 +548,18 @@ impl<D: DeviceClient> Engine<D> {
             }
         }
         let ev0 = self.store.snap_host_evicted_bytes();
-        let begin = self.store.begin_snap_offload(key, slot)?;
+        let begin = match self.store.snap_offload_step(
+            key,
+            slot,
+            owl_store::protocol::SnapOffloadFeedback::Start,
+        )? {
+            owl_store::protocol::SnapOffloadStep::Copy { begin } => begin,
+            owl_store::protocol::SnapOffloadStep::Done => {
+                return Err(ModelError::EngineInvariant {
+                    what: "snap_offload_step(Start) 返回 Done".into(),
+                });
+            }
+        };
         let (pieces, table) = (begin.pieces, begin.table);
         let table = match self
             .device
@@ -503,13 +573,23 @@ impl<D: DeviceClient> Engine<D> {
         {
             Ok(t) => t,
             Err(e) => {
-                if let Err(ae) = self.store.finish_snap_offload(key, None) {
+                if let Err(ae) = self.store.snap_offload_step(
+                    key,
+                    slot,
+                    owl_store::protocol::SnapOffloadFeedback::Done { outcome: None },
+                ) {
                     owl_shared::log_error!("store-rollback", "回滚再失败(原错误仍上抛):{ae}");
                 }
                 return Err(e);
             }
         };
-        self.store.finish_snap_offload(key, Some(table))?;
+        self.store.snap_offload_step(
+            key,
+            slot,
+            owl_store::protocol::SnapOffloadFeedback::Done {
+                outcome: Some(table),
+            },
+        )?;
         let ev = self.store.snap_host_evicted_bytes().saturating_sub(ev0);
         if ev > 0 {
             owl_shared::metrics::with_metrics_store(|m| {
@@ -546,7 +626,18 @@ impl<D: DeviceClient> Engine<D> {
 
     /// **快照回灌**(宿主 → 设备槽;一条 swap 搬 N 片)。
     pub(crate) async fn snap_onload(&mut self, key: owl_store::SnapKey, slot: u32) -> Result<()> {
-        let begin = self.store.begin_snap_onload(key, slot)?;
+        let begin = match self.store.snap_onload_step(
+            key,
+            slot,
+            owl_store::protocol::SnapOnloadFeedback::Start,
+        )? {
+            owl_store::protocol::SnapOnloadStep::Copy { begin } => begin,
+            owl_store::protocol::SnapOnloadStep::Done => {
+                return Err(ModelError::EngineInvariant {
+                    what: "snap_onload_step(Start) 返回 Done".into(),
+                });
+            }
+        };
         let (pieces, table) = (begin.pieces, begin.table);
         let table = match self
             .device
@@ -561,13 +652,23 @@ impl<D: DeviceClient> Engine<D> {
             Ok(t) => t,
             Err(e) => {
                 // 台子随失败的 connector 消失 ⇒ 内容已丢 ⇒ 条目一并删
-                if let Err(ae) = self.store.finish_snap_onload(key, None) {
+                if let Err(ae) = self.store.snap_onload_step(
+                    key,
+                    slot,
+                    owl_store::protocol::SnapOnloadFeedback::Done { outcome: None },
+                ) {
                     owl_shared::log_error!("store-rollback", "回滚再失败(原错误仍上抛):{ae}");
                 }
                 return Err(e);
             }
         };
-        self.store.finish_snap_onload(key, Some(table))?;
+        self.store.snap_onload_step(
+            key,
+            slot,
+            owl_store::protocol::SnapOnloadFeedback::Done {
+                outcome: Some(table),
+            },
+        )?;
         self.device.dev.pool.snap_place(slot, key);
         // **TP:peer 的池槽索引同刻对齐**(物理槽由 swap 两 rank 同步写入;
         // 索引不镜像 ⇒ 后续逐出/复用判据在两侧漂移)
@@ -603,20 +704,55 @@ impl<D: DeviceClient> Engine<D> {
             )
         };
         let old_tail_key = self
-            .store
-            .active_turn_last_snap(turn_id)
+            .ingress
+            .active_last_snap(turn_id)
             .map(|(_, key)| key);
-        // **唯一产地**：store 从自持 active 布局读执行副本，算布局、复用锚点
+        // **唯一产地**：store 根据 engine 传入的活跃布局事实算布局、复用锚点
         // 必留、carry/补键、保护面/reclassify、布局外旧键出票。engine 只执行
-        // 设备释放，并把结果写回 store。
+        // 设备释放，并把结果写回 engine 活跃账。
+        let (old_points, old_keys, old_tail, reuse_anchor) = {
+            let act = self.ingress.active_by_id(turn_id).ok_or_else(|| {
+                ModelError::EngineInvariant {
+                    what: format!("快照布局: 活跃 turn {turn_id} 不在账"),
+                }
+            })?;
+            (
+                act.msg_snaps.clone(),
+                act.msg_snap_keys.clone(),
+                act.last_snap_at.zip(act.last_snap),
+                act.reuse_snap_at
+                    .zip(act.reuse_snap)
+                    .filter(|(at, _)| *at > 0)
+                    .map(|(at, key)| (at, key)),
+            )
+        };
+        let tail_at = old_tail
+            .map(|(at, _)| at)
+            .filter(|at| *at > prompt_end)
+            .unwrap_or(prompt_end);
+        let active_facts = self.ingress.active_asset_facts();
+        let queued_facts = self.ingress.queued_asset_facts();
+        let protected: Vec<owl_store::SnapKey> = self
+            .store
+            .protected_snaps_for_drop(session_id, &active_facts, &queued_facts)
+            .into_iter()
+            .collect();
         let layout = self
             .store
-            .reconcile_active_turn_snap_layout(
-                turn_id,
+            .apply_turn_snap_layout(
                 session_id,
-                page,
-                prompt_end,
-                cached_start,
+                &owl_store::protocol::TurnSnapLayoutInput {
+                    page,
+                    tail_at,
+                    matched: cached_start,
+                    candidates: &old_points,
+                    working: Some((&old_points, &old_keys)),
+                    old_tail,
+                    reuse_anchor,
+                    offset_carry: true,
+                    carry_until: 0,
+                    protected_snaps: &protected,
+                },
             )
             .map_err(|e| ModelError::Msg(format!("快照布局: {e}")))?;
         if layout.degraded {
@@ -667,14 +803,18 @@ impl<D: DeviceClient> Engine<D> {
             old_tail_key,
             last_actual.map(|(_, key)| key),
         )?;
-        self.store.commit_active_turn_snap_layout(
+        if !self.ingress.commit_active_snap_layout(
             turn_id,
             &layout.points,
             &layout.roles,
             &layout.keys,
             last_actual.map(|(_, key)| key),
             last_actual.map(|(at, _)| at),
-        )?;
+        ) {
+            return Err(ModelError::EngineInvariant {
+                what: format!("快照布局: 活跃 turn {turn_id} 不在账"),
+            });
+        }
         if layout.reclassified > 0 || layout.reclass_miss > 0 || dropped > 0 {
             owl_shared::metrics::with_metrics_store(|m| {
                 m.counter_add(
@@ -710,7 +850,7 @@ impl<D: DeviceClient> Engine<D> {
         session_id: u64,
         key: owl_store::SnapKey,
     ) -> Result<()> {
-        let durable = self.store.snapshot_view(key).durability == Some(owl_store::SnapDurability::Durable);
+        let durable = self.store.snapshot_view(key).durability == Some(owl_store::protocol::SnapDurability::Durable);
         if durable {
             if let Some(slot) = self.device.dev.pool.snap_slot_of(key) {
                 // **账说 Host/Disk、池里却还绑着设备槽 = 镜像残留**。

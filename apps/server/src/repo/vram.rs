@@ -30,8 +30,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use owl_engine::{BlockRow, DiagSnapshot};
-use owl_store::{AssetKind, ComponentId, EventRow, MemoryPlan, StoreReport, Tier};
+use owl_engine::{BlockRow, ComponentId, DiagSnapshot, MemoryPlan};
+use owl_store::{StoreReport, Tier};
+use owl_store::protocol::{AssetKind, EventRow};
 use serde_json::{json, Value};
 
 const MIB: f64 = 1048576.0;
@@ -161,7 +162,13 @@ pub fn build(snap: &DiagSnapshot) -> LedgerReport {
     } else {
         snap.devices.clone()
     };
-    build_parts(&snap.report, &snap.pools, &devices, &snap.blocks)
+    build_parts(
+        &snap.report,
+        snap.plan.as_ref(),
+        &snap.pools,
+        &devices,
+        &snap.blocks,
+    )
 }
 
 /// 纯构建入口(单测用;不读全局态)。
@@ -169,6 +176,7 @@ pub fn build(snap: &DiagSnapshot) -> LedgerReport {
 #[allow(clippy::type_complexity)]
 pub fn build_parts(
     report: &StoreReport,
+    plan: Option<&MemoryPlan>,
     pools: &[(u8, Result<(u64, u64, u64, u64), String>)],
     devices: &[(u8, Result<(u64, u64), String>)],
     blocks: &[(u8, Result<Vec<BlockRow>, String>)],
@@ -199,7 +207,6 @@ pub fn build_parts(
     let blocks_by_rank: BTreeMap<u8, &Result<Vec<BlockRow>, String>> =
         blocks.iter().map(|(r, v)| (*r, v)).collect();
 
-    let plan = report.plan.as_ref();
     let (plan_pool_bytes, plan_fixed_bytes) = plan_pool_fixed(plan);
 
     let mut out = Vec::new();
@@ -630,8 +637,8 @@ fn weight_split_and_tp(rows: &[BlockRow], event_ids: &HashSet<u64>) -> (u64, u64
 #[cfg(test)]
 mod tests {
     use super::*;
-    use owl_engine::BlockRow;
-    use owl_store::{Owner, StoreReport};
+    use owl_engine::{BlockRow, Owner};
+    use owl_store::StoreReport;
 
     fn event(rank: u8, kind: AssetKind, bytes: usize) -> EventRow {
         EventRow {
@@ -687,7 +694,7 @@ mod tests {
         )];
         let pools = vec![(0, Ok((900, 900, 950, 950)))];
         let devices = vec![(0, Ok((0, 1000)))];
-        let plan = MemoryPlan::from_boot(owl_store::MemoryPlanBoot {
+        let plan = MemoryPlan::from_boot(owl_engine::MemoryPlanBoot {
             card_total_bytes: 1000,
             card_free_at_boot_bytes: 1000,
             reserve_bytes: 100,
@@ -708,9 +715,8 @@ mod tests {
             draft_pool_bytes: 0,
         })
         .unwrap();
-        let mut rep = report(rows, ids);
-        rep.plan = Some(plan);
-        let led = build_parts(&rep, &pools, &devices, &blocks);
+        let rep = report(rows, ids);
+        let led = build_parts(&rep, Some(&plan), &pools, &devices, &blocks);
         assert!(led.equal, "{led:?}");
         let r = &led.ranks[0];
         assert_eq!(r.weights_target_bytes, 250);
@@ -731,7 +737,7 @@ mod tests {
     #[test]
     fn missing_device_is_reported_not_silently_closed() {
         let rep = report(vec![event(0, AssetKind::Weight, 10)], vec![(0, vec![1])]);
-        let led = build_parts(&rep, &[], &[], &[]);
+        let led = build_parts(&rep, None, &[], &[], &[]);
         assert!(!led.equal);
         assert!(led.ranks[0].errors.iter().any(|e| e.contains("device")));
     }

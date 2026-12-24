@@ -184,40 +184,53 @@ impl<D: DeviceClient> Engine<D> {
         }
         // 历史守卫只做**诊断/旧键降级**：历史长度唯一真源 = tokens.len()；
         // 真正可复用面由 store 内容树回答，不能把历史长度当设备驻留长度。
-        let guard_miss = session.and_then(|id| match self.store.session_guard(id, &prompt_ids) {
-            Ok(true) | Err(_) => None,
-            Ok(false) => Some(id),
+        let guard_miss = session.and_then(|id| {
+            if self.store.session_view(id).is_err() {
+                return None;
+            }
+            let boundary = self.session_runtime.prompt_boundary(id);
+            if crate::session_state::guard_matches(
+                self.session_runtime.tokens(id),
+                &prompt_ids,
+                boundary,
+            ) {
+                None
+            } else {
+                Some(id)
+            }
         });
         if let Some(id) = guard_miss {
             // **守卫失配取证**(`[probes] debug`;§4.3):报首个分叉的**位置 +
             // 两侧 id 窗口**。渲染对称律的判据就是这一行:分叉在
             // "assistant 轮边界" = 渲染/切分不对称;分叉在别处 = 客户端回填不同。
             if self.boot.probes.debug {
-                if let Ok(view) = self.store.session_view(id) {
-                    let tokens = view.tokens;
-                    match self.store.session_first_divergence(id, &prompt_ids) {
-                        Ok(Some(i)) => {
-                            let lo = i;
-                            let hi_old = (i + 8).min(tokens.len());
-                            let hi_new = (i + 8).min(prompt_ids.len());
-                            let (a, b) = (&tokens[lo..hi_old], &prompt_ids[lo..hi_new]);
-                            owl_shared::log_debug!(
-                                "prefix",
-                                "历史失配 session={id} history_len={} 首个分叉 idx={i} \
-                                 旧(已入 KV)={a:?} ⇒ {:?} ‖ 新(本轮)={b:?} ⇒ {:?}",
-                                tokens.len(),
-                                self.boot.tok.decode(a),
-                                self.boot.tok.decode(b)
-                            );
-                        }
-                        _ => owl_shared::log_debug!(
+                let tokens = self.session_runtime.tokens(id);
+                let divergence = tokens
+                    .iter()
+                    .zip(prompt_ids.iter())
+                    .position(|(a, b)| a != b);
+                match divergence {
+                    Some(i) => {
+                        let lo = i;
+                        let hi_old = (i + 8).min(tokens.len());
+                        let hi_new = (i + 8).min(prompt_ids.len());
+                        let (a, b) = (&tokens[lo..hi_old], &prompt_ids[lo..hi_new]);
+                        owl_shared::log_debug!(
                             "prefix",
-                            "历史失配 session={id} history_len={} 但前缀全同\
-                             (长度不足?prompt={})",
+                            "历史失配 session={id} history_len={} 首个分叉 idx={i} \
+                             旧(已入 KV)={a:?} ⇒ {:?} ‖ 新(本轮)={b:?} ⇒ {:?}",
                             tokens.len(),
-                            prompt_ids.len()
-                        ),
+                            self.boot.tok.decode(a),
+                            self.boot.tok.decode(b)
+                        );
                     }
+                    None => owl_shared::log_debug!(
+                        "prefix",
+                        "历史失配 session={id} history_len={} 但前缀全同\
+                         (长度不足?prompt={})",
+                        tokens.len(),
+                        prompt_ids.len()
+                    ),
                 }
             }
         }
@@ -240,19 +253,33 @@ impl<D: DeviceClient> Engine<D> {
             .as_ref()
             .map(|d| d.ranges.as_slice())
             .unwrap_or(&[]);
-        let prefix_plan = self.store.plan_request_prefix(
-            page,
-            self.boot.cfg.knobs.prefix_cache,
-            session,
-            &prompt_ids,
-            &img_spans,
-            &positions,
-            positions_gap,
-            has_deletion,
-            deletion_first_a,
-            deletion_ranges,
-            session_busy,
-        )?;
+        let session_local_chain = session
+            .map(|id| self.session_runtime.local_chain(id))
+            .unwrap_or(false);
+        let prefix_plan = {
+            let session_positions = session
+                .map(|id| self.session_runtime.positions(id))
+                .unwrap_or(&[]);
+            let session_tokens = session
+                .map(|id| self.session_runtime.tokens(id))
+                .unwrap_or(&[]);
+            self.plan_request_prefix(
+                page,
+                self.boot.cfg.knobs.prefix_cache,
+                session,
+                session_tokens,
+                &prompt_ids,
+                &img_spans,
+                &positions,
+                session_positions,
+                positions_gap,
+                has_deletion,
+                deletion_first_a,
+                deletion_ranges,
+                session_busy,
+                session_local_chain,
+            )?
+        };
         let session_prefix = prefix_plan.session_prefix;
         let cached_hit = prefix_plan.cached;
         let resident_cached = prefix_plan.resident_cached;
@@ -340,7 +367,7 @@ impl<D: DeviceClient> Engine<D> {
         // 会话**一律持久**（2026-11-16 原始算法 §32）：无论显式键还是内容身份，
         // turn 终局只还设备表，不焚会话（idle 会话的快照/前缀账是下一轮命中的
         // 依据，焚掉等于内容身份失效）。
-        let session_id = self.store.get_or_create(session)?;
+        let session_id = self.get_or_create_session(session)?;
         // 删除轮（图像 leave-gap）的旧 padded 坐标不能按 offset 直接沿用：
         // 旧快照键要留给 scheduler 重挂到新链，绝不能在 submit 这里删掉。
         let snap_reconcile = snap_on && !session_busy && deletion.is_none() && !positions_gap;
@@ -358,9 +385,17 @@ impl<D: DeviceClient> Engine<D> {
         };
         // **树形布局（账本唯一产地）**：分叉/密度/降级/锚点缺口/旧键沿用/
         // 键回填/reclassify/保护面/布局外旧键出票全部在 store。
+        let protected_snaps: Vec<owl_store::SnapKey> = {
+            let active_facts = self.ingress.active_asset_facts();
+            let queued_facts = self.ingress.queued_asset_facts();
+            self.store
+                .protected_snaps_for_drop(session_id, &active_facts, &queued_facts)
+                .into_iter()
+                .collect()
+        };
         let layout = self.store.apply_turn_snap_layout(
             session_id,
-            &owl_store::TurnSnapLayoutInput {
+            &owl_store::protocol::TurnSnapLayoutInput {
                 page,
                 tail_at: prompt_end,
                 matched: matched_at,
@@ -370,6 +405,7 @@ impl<D: DeviceClient> Engine<D> {
                 reuse_anchor: None,
                 offset_carry: snap_reconcile && session_prefix > 0,
                 carry_until: session_prefix,
+                protected_snaps: &protected_snaps,
             },
         )?;
         if layout.degraded {
@@ -415,20 +451,36 @@ impl<D: DeviceClient> Engine<D> {
             });
         }
         let id = self.ingress.alloc_id();
-        self.store.note_turn_queued(
-            id,
-            session_id,
+        let (session_common_tokens, protect_leave_gap_chains, protect_leave_gap_snap) = {
+            let session_tokens = self.session_runtime.tokens(session_id);
+            let common = session_tokens
+                .iter()
+                .zip(prompt_ids.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            let (chains, snap) = if deletion_first_a.is_some() || !deletion_ranges.is_empty() {
+                match self.store.plan_leave_gap_reuse(
+                    session_id,
+                    session_tokens,
+                    &prompt_ids,
+                    deletion_ranges,
+                    page,
+                    |k| self.snap_physically_present(k),
+                ) {
+                    Some(p) => (p.hashes, p.restore_snap),
+                    None => (Vec::new(), None),
+                }
+            } else {
+                (Vec::new(), None)
+            };
+            (common, chains, snap)
+        };
+        let tags = crate::vision::block_tags_pos(
+            prompt_ids.len(),
             page,
-            &prompt_ids,
             &img_spans,
             &positions,
-            positions_gap,
-            deletion_first_a,
-            deletion_ranges,
-            &layout.points,
-            &layout.roles,
-            &layout.keys,
-        )?;
+        );
         self.ingress.enqueue(Turn {
             id,
             session_id,
@@ -449,6 +501,13 @@ impl<D: DeviceClient> Engine<D> {
             cached: cached_hit,
             resident_cached,
             submitted_ms: now_ms(),
+            session_common_tokens,
+            protect_leave_gap_chains,
+            protect_leave_gap_snap,
+            tags,
+            msg_snaps: layout.points,
+            msg_snap_roles: layout.roles,
+            msg_snap_keys: layout.keys,
         });
 
         Ok((session_id, id))
@@ -475,10 +534,14 @@ impl<D: DeviceClient> Engine<D> {
         // 系统提示撞车。图像 KV 的正确性由块身份里的 `img_tag` 守住。
         let ranges = self.prompt_image_ranges(prompt);
         let projected = strip_ranges(prompt, &ranges);
-        // 会话身份判定（最长前缀 + 历史守卫 + 文本投影兜底）唯一产地 = store。
-        let lookup = self
-            .store
-            .resolve_idle_session(prompt, page, &busy, Some(&projected));
+        // 会话身份判定（最长前缀 + 历史守卫 + 文本投影兜底）唯一产地 = engine。
+        let lookup = self.resolve_idle_session(
+            prompt,
+            page,
+            &busy,
+            &self.session_runtime.prompt_boundaries(),
+            Some(&projected),
+        );
         if let Some((id, matched)) = lookup.guard_failed {
             owl_shared::log_warn!(
                 "session",

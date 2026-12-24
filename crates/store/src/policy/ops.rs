@@ -1,4 +1,4 @@
-//! `StoreCore` 的准入 / Grant 账（store 侧 dry-run / commit / 归还）。
+//! `StoreCore` 的准入占用 / Grant 账（engine 决策后 commit / 终局归还）。
 
 use crate::pool::*;
 
@@ -10,199 +10,6 @@ use crate::pool::*;
 
 
 impl StoreCore {
-    /// **准入 dry-run**：只读账，返回“如果现在放行”的计划。
-    ///
-    /// 不建 Grant、不登记 admission、不借 GDN 行。完整请求链：
-    /// ```text
-    /// plan_admission -> Admit
-    ///     -> commit_admission(实际 floor/槽数) -> 开始执行
-    /// plan_admission -> EvictThen
-    ///     -> plan_need(need)（store 描述搬哪些块/丢谁）
-    ///     -> engine 执行 swap/drop
-    ///     -> commit_offload/commit_onload(实际搬成的块)
-    ///     -> 重新 plan_admission -> commit_admission
-    /// ```
-    /// 搬迁后账变了，旧 plan 不再有效；commit 只收实际完成值。
-    pub fn plan_admission(
-        &self,
-        turn: u64,
-        floor: TurnFloor,
-        ctx_tokens: usize,
-        reserved_slots: usize,
-        alloc_slots: usize,
-        protect: &Protected,
-    ) -> StoreResult<AdmissionPlan> {
-        let reserved_slots = reserved_slots.max(1);
-        let alloc_slots = alloc_slots.max(reserved_slots).max(1);
-        let floor_bytes = floor.floor_bytes(
-            ctx_tokens,
-            self.gate.budget.inputs().page_tokens,
-            self.gate.budget.inputs().kv_bytes_per_token,
-        );
-        let base = self.check(floor, ctx_tokens);
-        // 活跃天花板/地板已经拒或排队：保持原判决，不再用完整预算改写原因。
-        let verdict = if matches!(
-            &base,
-            AdmissionVerdict::Reject { .. } | AdmissionVerdict::Queue { .. }
-        ) {
-            base
-        } else {
-            self.plan_admission_full(
-                floor,
-                ctx_tokens,
-                reserved_slots,
-                floor_bytes,
-                base,
-                protect,
-            )?
-        };
-        Ok(AdmissionPlan {
-            turn,
-            floor,
-            ctx_tokens,
-            verdict,
-            reserved_slots,
-            alloc_slots,
-        })
-    }
-
-    /// **完整预算 / 超卖落地**校验（`plan_admission` 的第二段）。
-    ///
-    /// `floor` 只是 per-turn 的显存下限；真正要批准的是 `reserved_slots`
-    /// （非超卖 = ctx + max_new；超卖 = 设备工作集）。旧 `Admission::decide`
-    /// 在生产路径被 `decide_slots` 替掉后，这一段不能一起丢：
-    /// - 非超卖：`reserved` 字节放不进判据面 ⇒ EvictThen/Reject；
-    /// - 超卖：`ctx_pages − reserved_pages` 必须有宿主/磁盘位可落。
-    fn plan_admission_full(
-        &self,
-        floor: TurnFloor,
-        ctx_tokens: usize,
-        reserved_slots: usize,
-        floor_bytes: usize,
-        base: AdmissionVerdict,
-        protect: &Protected,
-    ) -> StoreResult<AdmissionVerdict> {
-        let inp = self.gate.budget.inputs();
-        let slot_bytes = self.kv_blocks.slot_bytes().max(1);
-        let need_bytes = reserved_slots.saturating_mul(slot_bytes);
-        // **完整预算必须进在册面**（2026-12-02 双 3080 现场）：
-        //
-        // `Admission::reserved_bytes()` 在 turn 起跑前只有 floor（ctx+2048），
-        // 而 `commit_admission` 已经按 `reserved_slots`（ctx+max_new）发了
-        // Grant。旧算式只读 `admission.reserved_bytes()` ⇒ 同一拍/相邻拍
-        // 第二个 turn 看不到第一个 turn 的完整预留，两个都判 Admit；
-        // 随后 `ensure_for_len` 按真实块表分配时撞“槽池耗尽”。
-        //
-        // 取 `max(实占, 票面)` 而不是相加：起跑后实占会覆盖票面的一部分，
-        // 相加会把同一批块算两次。`session_held/cache/elastic` 仍独立相加。
-        let committed = self
-            .gate
-            .admission
-            .reserved_bytes()
-            .max(self.gate.reserved_bytes())
-            .saturating_add(self.gate.admission.session_held_bytes())
-            .saturating_add(self.gate.admission.elastic_bytes())
-            .saturating_add(self.gate.admission.cache_bytes());
-        let face = self.gate.budget.face_bytes();
-        let total = committed.saturating_add(need_bytes);
-        if total > face {
-            let short = total - face;
-            if self.gate.evictable_bytes() >= short {
-                return self.executable_evict_then(floor_bytes, short, protect);
-            }
-            let tree = self.kv_blocks.tree_account();
-            return Ok(crate::policy::budget::verdict_for_full(
-                self.gate.policy.on_full,
-                format!(
-                    "完整预算 {reserved_slots} 页(={need_bytes} 字节)放不下：\
-                     已用 {committed}，判据面 {face}，欠 {short}；\
-                     可驱逐面仅 {}（设备叶 {} / 整枝 {}）",
-                    self.gate.evictable_bytes(),
-                    tree.evictable_leaf_bytes,
-                    tree.executable_bytes
-                ),
-            ));
-        }
-        // 非 Strict = 允许虚拟化：设备只驻工作集，差额必须真的能落到宿主/磁盘。
-        // Strict 不做这条（它的全量预算已由上面的 face 检查覆盖）。
-        if !floor.is_strict() {
-            let page = inp.page_tokens.max(1);
-            let ctx_pages = ctx_tokens.div_ceil(page);
-            let offload_pages = ctx_pages.saturating_sub(reserved_slots);
-            if offload_pages > 0 {
-                let host_pages = self
-                    .kv_blocks
-                    .host_total_slots()
-                    .saturating_mul(self.kv_blocks.planes());
-                let disk_pages = self.disk.kv_disk_free_slots()?.saturating_mul(
-                    self.disk
-                        .kv_disk_block_bytes()
-                        .unwrap_or(0)
-                        .div_ceil(slot_bytes),
-                );
-                let room = host_pages.saturating_add(disk_pages);
-                if offload_pages > room {
-                    return Ok(crate::policy::budget::verdict_for_full(
-                        self.gate.policy.on_full,
-                        format!(
-                            "超卖档溢出 {offload_pages} 页 > 宿主/磁盘可落 {host_pages}+{disk_pages} 页\
-                             （ctx {ctx_tokens} tok，驻留 {reserved_slots} 页）"
-                        ),
-                    ));
-                }
-            }
-        }
-        // 地板判据也可能先给 EvictThen；它同样必须能被执行。
-        match base {
-            AdmissionVerdict::EvictThen {
-                floor_bytes,
-                need_bytes,
-            } => self.executable_evict_then(floor_bytes, need_bytes, protect),
-            other => Ok(other),
-        }
-    }
-
-    /// **把 `EvictThen` 收紧成可执行判决**：用与执行臂同一份 `Protected`
-    /// 跑一次 `plan_need`，只有真的出得来回收票才返回 `EvictThen`。
-    ///
-    /// 旧实现只看 `evictable_bytes()`（refs==1 的字节账）就许诺 `EvictThen`；
-    /// 但保护面/链完整性/宿主余位会让实际候选为 0。准入于是每拍重试一个
-    /// 永远搬不动的计划（2026-11-28 183K 现场：2.96GiB“可驱逐”，实际 0 票）。
-    fn executable_evict_then(
-        &self,
-        floor_bytes: usize,
-        short: usize,
-        protect: &Protected,
-    ) -> StoreResult<AdmissionVerdict> {
-        let slot_bytes = self.kv_blocks.slot_bytes().max(1);
-        let pages = short.div_ceil(slot_bytes).max(1);
-        let want = pages.saturating_add(self.kv_blocks.slots_free());
-        let reclaim = self.plan_need(
-            crate::tier::hooks::Need::kv(want, crate::tier::hooks::NeedWhy::Admit),
-            protect,
-        )?;
-        if reclaim.deny.is_none() && !reclaim.out.is_empty() {
-            return Ok(AdmissionVerdict::EvictThen {
-                floor_bytes,
-                need_bytes: short,
-            });
-        }
-        let why = reclaim
-            .deny
-            .unwrap_or_else(|| "回收单为空（无设备叶/整链候选）".into());
-        let tree = self.kv_blocks.tree_account();
-        Ok(crate::policy::budget::verdict_for_full(
-            self.gate.policy.on_full,
-            format!(
-                "完整预算放不下且回收不可执行：欠 {short} 字节（{pages} 页），\
-                 字节账可驱逐面 {}（设备叶 {} / 整枝 {}）但执行候选为空/不足：{why}",
-                self.gate.evictable_bytes(),
-                tree.evictable_leaf_bytes,
-                tree.executable_bytes
-            ),
-        ))
-    }
-
     /// **提交准入状态**：engine 按 plan 做完后，把**实际值**报给 store。
     ///
     /// 这是独立的状态修改 API，不是事务：没有 open/commit/abort 三态，
@@ -358,16 +165,65 @@ impl StoreCore {
         Ok(out)
     }
 
-    /// 准入判决(§2.4 准入式;`evictable` = 缓存面 + 弹性面可动字节)。
-    pub fn check(&self, floor: TurnFloor, ctx_tokens: usize) -> AdmissionVerdict {
-        let evictable = self.gate.evictable_bytes();
-        crate::policy::budget::check_admission(
-            &self.gate.budget,
-            &self.gate.admission,
-            floor,
-            ctx_tokens,
-            evictable,
-            self.gate.policy.on_full,
-        )
+}
+
+impl Store {
+    /// 使用即触达（快照出序/淘汰的真源）。
+    pub fn touch_snap(&mut self, key: crate::SnapKey) {
+        self.core.snapshot.state.touch(key);
     }
+
+    /// 为 turn 预留一张快照槽位票（turn 生命周期）。
+    pub fn reserve_snap_for_turn(&mut self, turn: u64) -> crate::StoreResult<()> {
+        self.core.reserve_snap_for_turn(turn)
+    }
+
+
+
+    /// 快照受害者出序（store 唯一策略）。
+    pub fn snap_victim_order(
+        &self,
+        protect: &[crate::SnapKey],
+    ) -> crate::StoreResult<Vec<crate::SnapKey>> {
+        self.core.snap_victim_order(protect)
+    }
+
+    /// 快照宿主层空槽数。
+    pub(crate) fn snap_host_free_slots(&self) -> crate::StoreResult<usize> {
+        self.core.snapshot.host.free_slots()
+    }
+
+    /// 打开一批回灌票：Load + Temp 各一张并消费容量（turn 生命周期内归还）。
+    pub fn open_load_grants(
+        &mut self,
+        turn: u64,
+        slots: usize,
+        bytes: usize,
+    ) -> crate::StoreResult<()> {
+        let load_grant = self.core.reserve_load(turn, slots)?;
+        self.core
+            .gate
+            .consume_capacity(load_grant.id, slots, bytes)?;
+        let temp_grant = self.core.gate.reserve_temp(turn, slots, bytes)?;
+        self.core
+            .gate
+            .consume_capacity(temp_grant.id, slots, bytes)?;
+        Ok(())
+    }
+
+    /// KV 块账房统计。
+    pub fn kv_stats(&self) -> crate::KvStats {
+        self.core.kv_blocks.kv_stats()
+    }
+
+    /// KV 盘账驻留块数。
+    pub(crate) fn kv_disk_resident_count(&self) -> usize {
+        self.core.disk.kv_disk_resident_count()
+    }
+
+    /// 宿主树账对账（清无内容幽灵条目）。
+    pub fn reconcile_host_presence(&mut self) -> crate::StoreResult<usize> {
+        self.core.reconcile_host_presence()
+    }
+
 }

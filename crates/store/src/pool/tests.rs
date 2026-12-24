@@ -1,28 +1,22 @@
 use super::*;
-use crate::policy::budget::BudgetInputs;
+use crate::policy::budget::StorageCapacity;
 use crate::tier::hooks::{EvictOut, Need, NeedWhy, Sink};
 use crate::utils::id::ChainHash;
-use crate::policy::QueuePolicy;
 
 const BLOCK_BYTES: usize = 1 << 20;
 
-fn inputs() -> BudgetInputs {
-    BudgetInputs {
-        v_card_bytes: 25_000_000_000,
-        weights_bytes: 17_500_000_000,
-        runtime_floor_bytes: 2_000_000_000,
-        draft_pool_bytes: 0,
-        gdn_row_bytes: 162_000_000,
-        kv_bytes_per_token: 32 * 1024,
+fn inputs() -> StorageCapacity {
+    StorageCapacity {
         page_tokens: 32,
+        kv_bytes_per_token: 32 * 1024,
         host_bytes: 8 << 20,
         disk_bytes: 0,
-        kv_face_bytes: 0,
+        gdn_row_bytes: 162_000_000,
     }
 }
 
 /// 测试用账本单元(预算 = 入参的 host/disk 总量 —— 与 boot 同式)
-fn cell_for(i: &BudgetInputs) -> crate::tier::SharedLedger {
+fn cell_for(i: &StorageCapacity) -> crate::tier::SharedLedger {
     crate::tier::shared_ledger(crate::tier::TierBudget {
         host_bytes: i.host_bytes,
         disk_bytes: i.disk_bytes,
@@ -45,7 +39,7 @@ fn core(turns: usize) -> StoreCore {
     let i = inputs();
     let mut r = StoreCore::open(
         i,
-        AdmissionPolicy::new(turns, QueuePolicy::Reject),
+        turns,
         kv_cfg(64, 32),
         cell_for(&i),
     )
@@ -72,7 +66,7 @@ fn core_no_host(turns: usize) -> StoreCore {
     cfg.host_bytes = 0;
     let mut r = StoreCore::open(
         i,
-        AdmissionPolicy::new(turns, QueuePolicy::Reject),
+        turns,
         cfg,
         cell_for(&i),
     )
@@ -95,12 +89,12 @@ fn toks(n: usize) -> Vec<u32> {
 }
 
 /// 装配带盘层的 StoreCore(测试辅助)。
-fn core_with_disk(i: &mut BudgetInputs, kv_bytes: usize, snap_bytes: usize) -> StoreCore {
+fn core_with_disk(i: &mut StorageCapacity, kv_bytes: usize, snap_bytes: usize) -> StoreCore {
     // 2026-11-18：盘层 = 一层一个总池；测试把两个账域旧配额合并成总账。
     i.disk_bytes = kv_bytes.saturating_add(snap_bytes);
     let mut r = StoreCore::open(
         *i,
-        AdmissionPolicy::new(2, QueuePolicy::Reject),
+        2,
         kv_cfg(64, 32),
         cell_for(i),
     )

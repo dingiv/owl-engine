@@ -72,7 +72,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         // **余量单源**（`sched_policy::reclaim_margin`）：与命中面裁剪同一份算式
         // —— 两处各算一套就是 2026-10-27 立案的 P1-2（同一个"池还剩多少能用"
         // 得到两个答案）。
-        let margin = owl_store::reclaim_margin(self.boot.cfg.prefill_chunk.div_ceil(page));
+        let margin = crate::session_plan::reclaim_margin(self.boot.cfg.prefill_chunk.div_ceil(page));
         if !sink.is_empty() && self.store.store_facts()?.slots_free >= margin + need.len() {
             self.telemetry.sel.note_lazy_keep(sink.len());
             owl_shared::log_debug!(
@@ -127,7 +127,17 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             let (blocks, pieces, tbl) = {
                 // diag-only(store-hook): 选择层诊断直接取搬运计划，不走生产
                 // StoreHook；生产路径只经 pump/store_hook。
-                let p = self.store.begin_kv_offload_blocks(&hashes, &[])?;
+                let p = match self
+                    .store
+                    .offload_step(&hashes, &[], owl_store::protocol::OffloadFeedback::Start)?
+                {
+                    owl_store::protocol::OffloadStep::Copy { plan } => plan,
+                    owl_store::protocol::OffloadStep::Done { .. } => {
+                        return Err(ModelError::EngineInvariant {
+                            what: "offload_step(Start) 返回 Done".into(),
+                        });
+                    }
+                };
                 if !p.skipped.is_empty() {
                     owl_shared::log_warn!(
                         "cov-probe",
@@ -150,7 +160,14 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                     let waiter = match self.device.swap_out_begin(&pieces, tbl) {
                         Ok(w) => w,
                         Err(e) => {
-                            if let Err(ae) = self.store.finish_offload(&blocks, None) {
+                            if let Err(ae) = self.store.offload_step(
+                                &[],
+                                &[],
+                                owl_store::protocol::OffloadFeedback::SwapDone {
+                                    blocks: blocks.clone(),
+                                    outcome: None,
+                                },
+                            ) {
                                 owl_shared::log_error!(
                                     "store-rollback",
                                     "回滚再失败(原错误仍上抛):{ae}"
@@ -202,7 +219,14 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                     {
                         Ok(t) => t,
                         Err(e) => {
-                            if let Err(ae) = self.store.finish_offload(&blocks, None) {
+                            if let Err(ae) = self.store.offload_step(
+                                &[],
+                                &[],
+                                owl_store::protocol::OffloadFeedback::SwapDone {
+                                    blocks: blocks.clone(),
+                                    outcome: None,
+                                },
+                            ) {
                                 owl_shared::log_error!(
                                     "store-rollback",
                                     "回滚再失败(原错误仍上抛):{ae}"
@@ -213,7 +237,21 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                     };
                     rec_phase("select.rec.out_swap", t_swap);
                     let t_commit = std::time::Instant::now();
-                    let n = self.store.finish_offload(&blocks, Some(t))?;
+                    let n = match self.store.offload_step(
+                        &[],
+                        &[],
+                        owl_store::protocol::OffloadFeedback::SwapDone {
+                            blocks: blocks.clone(),
+                            outcome: Some(t),
+                        },
+                    )? {
+                        owl_store::protocol::OffloadStep::Done { n } => n,
+                        _ => {
+                            return Err(ModelError::EngineInvariant {
+                                what: "offload_step(SwapDone) 未返回 Done".into(),
+                            });
+                        }
+                    };
                     rec_phase("select.rec.out_commit", t_commit);
                     let sunk_set: std::collections::HashSet<ChainHash> =
                         blocks.iter().map(|(h, _)| *h).collect();
@@ -246,10 +284,25 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             let _ = crate::mem::ensure_host_resident(bank, &hashes).await?;
             rec_phase("select.rec.in_host", t_host);
             let t_plan = std::time::Instant::now();
-            let (cs, slots, pieces, tbl) = {
+            let (pieces, tbl) = {
                 // diag-only(store-hook): 同上；仅诊断/选择层探针。
-                let p = self.store.begin_onload(&hashes)?;
-                (p.chains, p.slots, p.pieces, p.table)
+                let p = match self
+                    .store
+                    .onload_step(&hashes, owl_store::protocol::OnloadFeedback::Start)?
+                {
+                    owl_store::protocol::OnloadStep::Copy { plan } => plan,
+                    owl_store::protocol::OnloadStep::Recover => {
+                        return Err(ModelError::Msg(
+                            "coverage recall: onload 槽位不足需要恢复".into(),
+                        ));
+                    }
+                    owl_store::protocol::OnloadStep::Done { .. } => {
+                        return Err(ModelError::EngineInvariant {
+                            what: "onload_step(Start) 返回 Done".into(),
+                        });
+                    }
+                };
+                (p.pieces, p.table)
             };
             rec_phase("select.rec.in_plan", t_plan);
             rec_count("select.rec.in_blocks", need.len() as u64);
@@ -266,7 +319,10 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             {
                 Ok(t) => t,
                 Err(e) => {
-                    if let Err(ae) = self.store.finish_onload(&cs, &slots, None) {
+                    if let Err(ae) = self.store.onload_step(
+                        &hashes,
+                        owl_store::protocol::OnloadFeedback::SwapDone { outcome: None },
+                    ) {
                         owl_shared::log_error!("store-rollback", "回滚再失败(原错误仍上抛):{ae}");
                     }
                     return Err(e);
@@ -274,7 +330,19 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             };
             rec_phase("select.rec.in_swap", t_swap);
             let t_commit = std::time::Instant::now();
-            let got = self.store.finish_onload(&cs, &slots, Some(tbl))?;
+            let got = match self.store.onload_step(
+                &hashes,
+                owl_store::protocol::OnloadFeedback::SwapDone {
+                    outcome: Some(tbl),
+                },
+            )? {
+                owl_store::protocol::OnloadStep::Done { slots } => slots,
+                _ => {
+                    return Err(ModelError::EngineInvariant {
+                        what: "onload_step(SwapDone) 未返回 Done".into(),
+                    });
+                }
+            };
             rec_phase("select.rec.in_commit", t_commit);
             staged = got.len();
             // 槽写回表(同序:need 与 cs 同序)
@@ -305,8 +373,8 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
     /// 点积在核内 f32 累加。
     pub(crate) async fn kvscore_softmax_gpu(
         dev: &mut crate::engine::RankDev<D>,
-        index: &owl_store::MeanKIndex,
-        face: &owl_store::QueryFace,
+        index: &crate::kvmem::MeanKIndex,
+        face: &crate::kvmem::QueryFace,
         cands: &[owl_store::ChainHash],
         gqa: &[u16],
     ) -> Result<Vec<f32>> {
@@ -580,13 +648,13 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         let host_skipped = bt
             .iter()
             .take(n_blocks)
-            .filter(|p| owl_store::is_host_placeholder(**p))
+            .filter(|p| owl_store::protocol::is_host_placeholder(**p))
             .count();
         let mut pieces: Vec<(&owl_iface::contract::Bytes, usize, usize)> = Vec::new();
         let mut scale_pieces: Vec<(&owl_iface::contract::Bytes, usize, usize)> = Vec::new();
         for kv in self.device.dev.pool.kvs().iter().take(layers) {
             for phys in bt.iter().take(n_blocks) {
-                if owl_store::is_host_placeholder(*phys) {
+                if owl_store::protocol::is_host_placeholder(*phys) {
                     continue;
                 }
                 let off = (*phys as usize) * page_bytes;
@@ -638,7 +706,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                 None
             };
             for (lb, phys) in bt.iter().take(n_blocks).enumerate() {
-                if owl_store::is_host_placeholder(*phys) {
+                if owl_store::protocol::is_host_placeholder(*phys) {
                     continue;
                 }
                 let _ = lb;

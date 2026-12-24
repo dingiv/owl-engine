@@ -132,7 +132,6 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         }
         if self.ingress.queued_turn(turn).is_some() {
             if let Some(t) = self.ingress.take_queued_turn(turn) {
-                self.store.note_turn_finished(t.id);
                 // 排队 turn 未占设备资源(块链/GDN 行都在起 turn 时借)⇒ 只清账。
                 // **会话保留**：它是 submit 时按内容身份建的持久账（F-18 的
                 // "临时会话漏焚"已随 ephemeral 概念一起退休 —— 2026-11-16）。
@@ -201,9 +200,6 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         if let Err(e) = self.release_turn_snaps(act.id) {
             owl_shared::log_warn!("snap", "turn {} 中断:释放快照 pin 失败: {e}", act.id);
         }
-        // 落账完成后再摘 turn_gate（保护面随终局收口；先前提前摘会让
-        // `ledger_written` 读不到 store 自持的布局事实）。
-        self.store.note_turn_finished(act.id);
         // ⚠️ **不在这里对账**（2026-12-21 现场：TTFT 从 0.2s 涨到 11~20s）：
         // 本 turn 的 KV 链要到紧随其后的 `StoreHook::Release(...)` 才发布，
         // 此刻它自己的新快照边界还不在树里 ⇒ 对账会把它们判成孤儿**强制作废**
@@ -270,13 +266,13 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         // `at == fed` 也走同一条快路径：那里已有持久快照就是同一边界的
         // 同内容，不必再拷一次 159 MiB。
         let promoted = self
-            .store
-            .active_turn_last_snap(turn)
+            .ingress
+            .active_last_snap(turn)
             .filter(|(at_last, _)| *at_last == at)
             .map(|(_, key)| key)
             .is_some_and(|key| {
                 self.store
-                    .promote_snap_durable(key, owl_store::SnapRole::Tail)
+                    .promote_snap_durable(key, owl_store::protocol::SnapRole::Tail)
             });
         if promoted {
             self.add_active_snap_point(at)?;
@@ -304,8 +300,8 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         let captured = self
             .capture_snap_at_cursor(
                 sid,
-                owl_store::SnapDurability::Durable,
-                owl_store::SnapRole::Tail,
+                owl_store::protocol::SnapDurability::Durable,
+                owl_store::protocol::SnapRole::Tail,
             )
             .await?;
         self.reconcile_active_snap_layout().await?;
@@ -361,13 +357,13 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                 // **G7 同款修复（2026-12-03）**：`at < fed` 时 `at` 处往往已有
                 // 一张 Transient 生成段快照 —— 必须**升级**它，否则旧路径
                 // 的 reconcile 对 Transient 恒拒，尾锚点实际没被保护。
-                let last_snap = self.store.active_turn_last_snap(act.id);
+                let last_snap = self.ingress.active_last_snap(act.id);
                 let promoted = last_snap
                     .filter(|(at_last, _)| *at_last == at)
                     .map(|(_, key)| key)
                     .is_some_and(|key| {
                         self.store
-                            .promote_snap_durable(key, owl_store::SnapRole::Tail)
+                            .promote_snap_durable(key, owl_store::protocol::SnapRole::Tail)
                     });
                 owl_shared::log_debug!(
                     "snap",
@@ -394,8 +390,8 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                         match self
                             .capture_snap_at_cursor(
                                 sid,
-                                owl_store::SnapDurability::Durable,
-                                owl_store::SnapRole::Tail,
+                                owl_store::protocol::SnapDurability::Durable,
+                                owl_store::protocol::SnapRole::Tail,
                             )
                             .await
                         {
@@ -473,19 +469,32 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         // 落账后再摘 gate（失败也不能把 gate 留在账上）。
         let ledger = self.store.commit_turn_ledger(
             act.session_id,
-            owl_store::TurnLedgerCommit {
-                turn: act.id,
+            owl_store::protocol::TurnLedgerCommit {
                 prompt_ids: &act.prompt_ids,
                 out: &act.out,
                 positions: &act.positions,
+                msg_snaps: &act.msg_snaps,
+                msg_snap_roles: &act.msg_snap_roles,
+                msg_snap_keys: &act.msg_snap_keys,
+                last_snap: act.last_snap_at.zip(act.last_snap),
                 img_spans: act.img_spans.clone(),
                 img_pads: act.img_pads.clone(),
             },
         );
-        self.store.note_turn_finished(act.id);
         ledger?;
         let d_ledger = t_mid.elapsed();
         crate::utils::mrec("turn.complete.ledger", d_ledger);
+        let mut committed_tokens = Vec::with_capacity(act.prompt_ids.len() + act.out.len());
+        committed_tokens.extend_from_slice(&act.prompt_ids);
+        committed_tokens.extend_from_slice(&act.out);
+        self.session_runtime
+            .set_tokens(act.session_id, committed_tokens);
+        let max_pos = crate::session_state::max_pos_of(&act.positions);
+        self.session_runtime.set_max_pos(act.session_id, max_pos);
+        self.session_runtime
+            .set_positions(act.session_id, act.positions.clone());
+        self.session_runtime
+            .set_prompt_boundary(act.session_id, act.prompt_ids.len());
         // A3：会话账已收口，释放本 turn 的快照硬 pin（最后一个 holder 才清内容）。
         let t_rel_snaps = std::time::Instant::now();
         self.release_turn_snaps(act.id)?;
@@ -688,7 +697,7 @@ impl<D: owl_iface::contract::DeviceClient> crate::engine::Engine<D> {
     /// ③ 谁最热（路由行数）；④ 账与设备态是否一致（显存专家数 vs Σ K）。
     ///
     /// **engine 只搬原始字**：去重（按累计条数）、冷热对账、分类统计全在
-    /// `owl_store::moe_audit`（账房）—— engine 不在这里做任何判断。
+    /// `engine::mem::moe::audit`（审计账）—— engine 不在这里做任何判断。
     #[cfg(feature = "moe-audit")]
     fn audit_moe_turn(&mut self, turn: u64) {
         // 两个"跳过"都**出声**（WARN）：审计不生效时必须能立刻分辨是
@@ -713,7 +722,7 @@ impl<D: owl_iface::contract::DeviceClient> crate::engine::Engine<D> {
             return;
         };
         // 逐层把 host-mapped `stat` 里的已观测事实喂给 store 的审计账
-        // （零 D2H、零副作用；审计逻辑与判定都在 `owl_store::moe_audit`）。
+        // （零 D2H、零副作用；审计逻辑与判定都在 `engine::mem::moe::audit`）。
         use owl_models::layers::qwen4::moe::paged::MoeEvictKind;
         for (layer, l) in rt.layers.iter().enumerate() {
             let stat = &l.state.stat;
@@ -731,7 +740,7 @@ impl<D: owl_iface::contract::DeviceClient> crate::engine::Engine<D> {
                     (r.step, r.in_expert, r.out_expert, r.out_lastuse, kind)
                 })
                 .collect();
-            self.store.moe_audit_record(
+            self.moe_audit_record(
                 turn,
                 0,
                 layer,
@@ -741,13 +750,13 @@ impl<D: owl_iface::contract::DeviceClient> crate::engine::Engine<D> {
                 &evict_ring,
             );
         }
-        if let Some(rep) = self.store.moe_audit_report() {
+        if let Some(rep) = self.moe_audit_report() {
             owl_shared::log_info!("moe-audit", "turn {turn}: {rep}");
         }
-        if let Some(hot) = self.store.moe_audit_hot(5) {
+        if let Some(hot) = self.moe_audit_hot(5) {
             owl_shared::log_info!("moe-audit", "turn {turn}: {hot}");
         }
-        for line in self.store.moe_audit_recent(3) {
+        for line in self.moe_audit_recent(3) {
             owl_shared::log_info!("moe-audit", "turn {turn}: 换页 {line}");
         }
     }

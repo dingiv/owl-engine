@@ -4,6 +4,7 @@
 //! 也不回调 `store_hook`；容量计划的落地走 `Engine::apply_verdict`。
 
 use super::*;
+use owl_store::protocol::{HousekeepingFeedback, HousekeepingStep};
 
 pub(crate) struct PoolRuntime<'a, D: DeviceClient> {
     pub(crate) engine: &'a mut Engine<D>,
@@ -24,10 +25,10 @@ impl<'a, D: DeviceClient> PoolRuntime<'a, D> {
     // Phase 3 后 spec `snap_*` / H3/H6 均已收口；仅剩 coverage 诊断直呼。
     pub(crate) async fn pool_housekeeping(
         &mut self,
-        need: owl_store::Need,
+        need: owl_store::protocol::Need,
         extra_snaps: &[owl_store::SnapKey],
         reconcile_pairs: bool,
-    ) -> Result<owl_store::Applied> {
+    ) -> Result<owl_store::protocol::Applied> {
         self.pool_housekeeping_scoped(need, extra_snaps, reconcile_pairs, None)
             .await
     }
@@ -37,16 +38,16 @@ impl<'a, D: DeviceClient> PoolRuntime<'a, D> {
     /// 保护面、执行臂用另一份保护面，`EvictThen` 仍会“承诺能搬、实际 0 票”。
     pub(crate) async fn pool_housekeeping_scoped(
         &mut self,
-        need: owl_store::Need,
+        need: owl_store::protocol::Need,
         extra_snaps: &[owl_store::SnapKey],
         reconcile_pairs: bool,
-        protect_override: Option<owl_store::Protected>,
-    ) -> Result<owl_store::Applied> {
+        protect_override: Option<owl_store::protocol::Protected>,
+    ) -> Result<owl_store::protocol::Applied> {
         // 两个账域各自"宿主关 ⇒ 该账域目标清零"(旧行为:宿主关 = 不换出,**也不做无谓驱逐**;
         // 两个账域独立,不能因为状态快照域开就顺手把 KV 面 Drop 掉)
         let need = self.engine.store.normalize_need(need);
         if need.is_zero() {
-            return Ok(owl_store::Applied::default());
+            return Ok(owl_store::protocol::Applied::default());
         }
         // 保护面由 store 计算（engine 只报 turn/请求事实）。
         let turn = self
@@ -68,28 +69,39 @@ impl<'a, D: DeviceClient> PoolRuntime<'a, D> {
                 )?;
                 p
             }
-            None => self.engine.store.protect_housekeeping(
-                page,
-                prefix_cache,
-                Some(turn),
-                need.why(),
-                extra_snaps,
-                snap_capacity,
-            )?,
+            None => {
+                let active = self.engine.ingress.active_asset_facts();
+                let queued = self.engine.ingress.queued_asset_facts();
+                self.engine.store.protect_housekeeping(
+                    page,
+                    prefix_cache,
+                    Some(turn),
+                    need.why(),
+                    extra_snaps,
+                    snap_capacity,
+                    &active,
+                    &queued,
+                )?
+            }
         };
-        let mut snap_tried: Vec<u64> = Vec::new();
-        let mut cold_done = false;
+        let mut feedback = HousekeepingFeedback::Start;
         let verdict = loop {
-            match self.engine.store.plan_housekeeping_recovery(
-                need,
-                &protect,
-                page,
-                &snap_tried,
-                cold_done,
-            )? {
-                owl_store::HousekeepingStep::Apply(verdict) => break verdict,
-                owl_store::HousekeepingStep::SnapReclaim(plan) => {
-                    snap_tried.push(plan.session);
+            let step = {
+                let active = self.engine.ingress.active_asset_facts();
+                let queued = self.engine.ingress.queued_asset_facts();
+                self.engine.store.housekeeping_step(
+                    need,
+                    &protect,
+                    page,
+                    &active,
+                    &queued,
+                    feedback,
+                )?
+            };
+            match step {
+                HousekeepingStep::Apply(verdict) => break verdict,
+                HousekeepingStep::SnapReclaim(plan) => {
+                    let session = plan.session;
                     match self.engine.execute_cold_reclaim_plan(&plan, page).await {
                         Ok(true) => {
                             self.engine.sync_pool_account()?;
@@ -98,11 +110,12 @@ impl<'a, D: DeviceClient> PoolRuntime<'a, D> {
                         Err(e) => owl_shared::log_warn!(
                             "store",
                             "快照压力回收会话 {:#x} 失败（继续）：{e}",
-                            plan.session
+                            session
                         ),
                     }
+                    feedback = HousekeepingFeedback::SnapDone { session };
                 }
-                owl_store::HousekeepingStep::ColdEvict {
+                HousekeepingStep::ColdEvict {
                     want_free,
                     protect_session,
                 } => {
@@ -111,7 +124,7 @@ impl<'a, D: DeviceClient> PoolRuntime<'a, D> {
                         .engine
                         .evict_cold_sessions(want_free, protect_session)
                         .await?;
-                    cold_done = true;
+                    feedback = HousekeepingFeedback::ColdDone;
                     if n > 0 {
                         owl_shared::log_warn!(
                             "store",
@@ -125,7 +138,7 @@ impl<'a, D: DeviceClient> PoolRuntime<'a, D> {
             }
         };
         if verdict.is_noop() {
-            return Ok(owl_store::Applied::default());
+            return Ok(owl_store::protocol::Applied::default());
         }
         let (n_out, n_in) = (verdict.out.len(), verdict.in_.len());
         // **可观测性（2026-11-29 真机定谳）**：只在真有票时打 info。
@@ -138,14 +151,14 @@ impl<'a, D: DeviceClient> PoolRuntime<'a, D> {
         let mut sinks = [0usize; 4];
         for e in &verdict.out {
             let i = match e.sink() {
-                owl_store::Sink::Host => 0,
-                owl_store::Sink::Disk => 1,
-                owl_store::Sink::Drop => 2,
+                owl_store::protocol::Sink::Host => 0,
+                owl_store::protocol::Sink::Disk => 1,
+                owl_store::protocol::Sink::Drop => 2,
             };
             sinks[i] += 1;
         }
         let (n_host, n_disk, n_drop) = (sinks[0], sinks[1], sinks[2]);
-        let span_of = |want: owl_store::Sink| -> usize {
+        let span_of = |want: owl_store::protocol::Sink| -> usize {
             verdict
                 .out
                 .iter()
@@ -166,11 +179,11 @@ impl<'a, D: DeviceClient> PoolRuntime<'a, D> {
                 n_out,
                 out_span,
                 n_host,
-                span_of(owl_store::Sink::Host),
+                span_of(owl_store::protocol::Sink::Host),
                 n_disk,
-                span_of(owl_store::Sink::Disk),
+                span_of(owl_store::protocol::Sink::Disk),
                 n_drop,
-                span_of(owl_store::Sink::Drop),
+                span_of(owl_store::protocol::Sink::Drop),
                 verdict.deny
             );
             // **逐票明细**（最多 4 张；`out=3 out_span=2503` 看不出谁在 Drop，

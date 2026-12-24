@@ -15,8 +15,8 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         sid: u64,
         key: owl_store::SnapKey,
         full_blocks: usize,
-        durability: owl_store::SnapDurability,
-        role: owl_store::SnapRole,
+        durability: owl_store::protocol::SnapDurability,
+        role: owl_store::protocol::SnapRole,
     ) -> Result<bool> {
         let gdn_slot = self.ingress.active_gdn_slot().unwrap_or(0);
         // **准入(2026-11-12)**:先问账,再选槽/拷贝。
@@ -31,7 +31,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         // 活跃 turn 的最新恢复点不能被同会话的 Replace 顶掉。
         let mut protect_admit: Vec<owl_store::SnapKey> = Vec::new();
         if let Ok(act) = self.ingress.active_turn() {
-            if let Some((_, k)) = self.store.active_turn_last_snap(act.id) {
+            if let Some((_, k)) = self.ingress.active_last_snap(act.id) {
                 protect_admit.push(k);
             }
         }
@@ -42,17 +42,17 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             .store
             .admit_snap_for_capture(sid, key, durability, &protect_admit);
         match admit {
-            owl_store::SnapAdmit::Add => {
+            owl_store::protocol::SnapAdmit::Add => {
                 owl_shared::metrics::with_metrics_store(|m| {
                     m.counter_add("snap.admit.add", 1, file!(), line!());
                 });
             }
-            owl_store::SnapAdmit::Touch => {
+            owl_store::protocol::SnapAdmit::Touch => {
                 owl_shared::metrics::with_metrics_store(|m| {
                     m.counter_add("snap.admit.touch", 1, file!(), line!());
                 });
             }
-            owl_store::SnapAdmit::Skip(reason) => {
+            owl_store::protocol::SnapAdmit::Skip(reason) => {
                 owl_shared::metrics::with_metrics_store(|m| {
                     m.counter_add("snap.admit.skip", 1, file!(), line!());
                 });
@@ -62,12 +62,12 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                 );
                 return Ok(false);
             }
-            owl_store::SnapAdmit::Replace(victim) => {
+            owl_store::protocol::SnapAdmit::Replace(victim) => {
                 // **Transient 捕获绝不为腾准入位下沉/丢弃 Durable**：
                 // 瞬态只是 rollback 加速面，宁可跳过本次捕获。
-                if durability == owl_store::SnapDurability::Transient
+                if durability == owl_store::protocol::SnapDurability::Transient
                     && self.store.snapshot_view(victim).durability
-                        == Some(owl_store::SnapDurability::Durable)
+                        == Some(owl_store::protocol::SnapDurability::Durable)
                 {
                     owl_shared::metrics::with_metrics_store(|m| {
                         m.counter_add("snap.admit.transient.skip_durable", 1, file!(), line!());
@@ -84,7 +84,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         let slot = match self
             .try_snap_ensure_slot(
                 key,
-                role == owl_store::SnapRole::Tail,
+                role == owl_store::protocol::SnapRole::Tail,
                 Some(durability),
             )
             .await?
@@ -153,11 +153,15 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         let at = full_blocks.saturating_mul(self.device.page());
         let turn_id = self.ingress.active_turn()?.id;
         let old_snap = self
-            .store
-            .active_turn_last_snap(turn_id)
+            .ingress
+            .active_last_snap(turn_id)
             .map(|(_, key)| key);
         self.replace_turn_snap(turn_id, old_snap, Some(key))?;
-        self.store.note_turn_active_last_snap(turn_id, key, at)?;
+        if !self.ingress.note_active_last_snap(turn_id, key, at) {
+            return Err(ModelError::EngineInvariant {
+                what: format!("capture: 活跃 turn {turn_id} 不在账"),
+            });
+        }
         Ok(true)
     }
 
@@ -175,8 +179,8 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
     pub(crate) async fn capture_snap_at_cursor(
         &mut self,
         sid: u64,
-        durability: owl_store::SnapDurability,
-        role: owl_store::SnapRole,
+        durability: owl_store::protocol::SnapDurability,
+        role: owl_store::protocol::SnapRole,
     ) -> Result<bool> {
         let (full_blocks, key) = {
             let (blocks, tail) = self
@@ -213,8 +217,12 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             // （turn 末 Dense 尾锚点通常在最后一个消息边界之后，不匹配 = 正常）。
             let page = self.device.page1();
             let at = full_blocks * page;
-            if let Ok(act) = self.ingress.active_turn() {
-                self.store.note_turn_active_snap_key(act.id, at, key)?;
+            if let Some(turn_id) = self.ingress.active_turn().ok().map(|a| a.id) {
+                if !self.ingress.note_active_snap_key(turn_id, at, key) {
+                    return Err(ModelError::EngineInvariant {
+                        what: format!("cursor 补拍: 活跃 turn {turn_id} 不在账"),
+                    });
+                }
             }
             owl_shared::log_info!(
                 "snap",

@@ -19,7 +19,8 @@ mod store;
 pub use ops::{SnapAssetDrop, SnapDropOutcome};
 pub use plan::SnapPlanCfg;
 pub use store::SnapshotStore;
-pub(crate) use ops::{SnapOffloadBegin, SnapOnloadBegin, SnapRelease, TurnSnapRelease};
+pub use ops::{SnapOffloadBegin, SnapOnloadBegin};
+pub(crate) use ops::{SnapRelease, TurnSnapRelease};
 
 use crate::utils::error::{StoreError, StoreResult};
 use crate::utils::id::SnapKey;

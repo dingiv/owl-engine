@@ -361,7 +361,7 @@ impl StoreCore {
     /// - 快照块 = `snap_bytes × world`（需先 `attach_snap_layout`；未注册时
     ///   快照盘层不可用）。
     pub fn attach_disk(&mut self, root: impl Into<std::path::PathBuf>) -> StoreResult<DiskAttach> {
-        let total = self.gate.budget.tier_budget().disk_bytes;
+        let total = crate::tier::book_lock(&self.ledger)?.tiers().budget().disk_bytes;
         if total == 0 {
             return Err(StoreError::Budget(
                 "磁盘层配置为 0(先给 [store] disk_pool_size)".into(),
@@ -558,5 +558,73 @@ impl StoreCore {
             }
         }
         by_session.into_values().collect()
+    }
+}
+
+impl Store {
+    /// KV 盘层清扫视图：`(根目录, 在账活路径)`。
+    pub fn kv_disk_sweep_view(
+        &self,
+    ) -> Option<(std::path::PathBuf, std::collections::HashSet<std::path::PathBuf>)> {
+        if !self.core.disk.disk_enabled() {
+            return None;
+        }
+        let root = self.core.disk.kv_disk_root()?.to_path_buf();
+        Some((root, self.core.disk.disk_live_paths()))
+    }
+
+    /// KV 盘触达。
+    pub fn kv_disk_touch(&mut self, key: crate::ChainHash) -> crate::StoreResult<()> {
+        self.core.disk.kv_disk_touch(key)
+    }
+
+    /// 快照盘触达。
+    pub fn snap_disk_touch(&mut self, key: crate::SnapKey) -> crate::StoreResult<()> {
+        self.core.disk.snap_disk_touch(key)
+    }
+
+    /// 宿主 KV 只读内容。
+    pub fn host_block(&self, key: crate::ChainHash) -> Option<&crate::HostBlock> {
+        self.core.kv_blocks.host_block(key)
+    }
+
+    /// 批量回填前的宿主预占。
+    pub fn host_stage_reserve(
+        &mut self,
+        slots: usize,
+        protect: &[crate::ChainHash],
+    ) -> crate::StoreResult<usize> {
+        self.core.host_stage_reserve(slots, protect)
+    }
+
+    /// 宿主落块（满时让位）。
+    pub fn host_fill(
+        &mut self,
+        key: crate::ChainHash,
+        buf: crate::HostBlock,
+    ) -> crate::StoreResult<()> {
+        self.core.host_fill(key, buf)
+    }
+
+    /// 取快照宿主内容。
+    pub fn snap_host_take(&mut self, key: crate::SnapKey) -> crate::StoreResult<crate::HostBlock> {
+        self.core.snapshot.host.take(key)
+    }
+
+    /// 改快照层账。
+    pub fn set_snap_tier(&mut self, key: crate::SnapKey, tier: crate::Tier) -> crate::StoreResult<()> {
+        self.core.snapshot.state.set_tier(key, tier)
+    }
+
+    /// 带 tag 的链尾身份。
+    pub fn tail_hash_tagged(
+        &self,
+        tokens: &[u32],
+        full_blocks: usize,
+        tags: &[crate::BlockTag],
+    ) -> Option<crate::ChainHash> {
+        self.core
+            .kv_blocks
+            .tail_hash_tagged(tokens, full_blocks, tags)
     }
 }

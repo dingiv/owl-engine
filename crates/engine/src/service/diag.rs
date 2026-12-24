@@ -136,6 +136,8 @@ pub struct DiagSnapshot {
     pub device: Result<(u64, u64), String>,
     /// **逐 rank 设备显存实况**（TP2 闭合账；`device` 是 rank0 兼容面）。
     pub devices: Vec<(u8, Result<(u64, u64), String>)>,
+    /// **整卡显存计划**（engine boot planner 持有）。
+    pub plan: Option<crate::memory_plan::MemoryPlan>,
 }
 
 /// 状态快照域淘汰序预览（engine 诊断投影；字段与 store 计划输出同源）。
@@ -150,7 +152,7 @@ pub struct SnapEvictPreview {
     /// 是否为生成段(逐出即丢)。
     pub transient: bool,
     /// 持久角色（Tail / History；Transient 看 `transient`）。
-    pub role: owl_store::SnapRole,
+    pub role: owl_store::protocol::SnapRole,
 }
 
 /// L1 会话资产只读投影（engine 诊断投影；字段与 store 会话账同源）。
@@ -167,7 +169,7 @@ pub struct SessionAssets {
     /// 持久快照布局点（Tail + History；升序）。
     pub msg_snaps: Vec<usize>,
     /// 与 `msg_snaps` 同序的角色。
-    pub msg_snap_roles: Vec<owl_store::SnapRole>,
+    pub msg_snap_roles: Vec<owl_store::protocol::SnapRole>,
     /// 与 `msg_snaps` 同序的快照键。
     pub msg_snap_keys: Vec<Option<owl_store::SnapKey>>,
     /// 是否为 leave-gap 后的本地链（仅 turn 内）。
@@ -363,6 +365,7 @@ pub async fn snapshot<D: DeviceClient>(running: &mut Engine<D>) -> crate::Result
         batch,
         device,
         devices,
+        plan: running.memory_plan.clone(),
     })
 }
 

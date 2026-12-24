@@ -80,7 +80,7 @@ impl VlmImageKey {
         Self::of(&as_image)
     }
 
-    /// **图像内容指纹**(64 位;块身份 `owl_store::BlockTag` 的产地)。
+    /// **图像内容指纹**(64 位;块身份 `owl_store::protocol::BlockTag` 的产地)。
     ///
     /// 双哈希合成一枚:同图必同值、异图实际必异。用于把"同 token 不同图"
     /// 从缓存命中里排除(2026-11-03 陈旧图像 KV 定谳)。

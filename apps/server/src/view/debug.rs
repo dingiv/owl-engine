@@ -553,7 +553,7 @@ pub fn vram_json(snap: &owl_engine::DiagSnapshot) -> Value {
             })).collect::<Vec<_>>(),
         },
         // **MemoryPlan**(V0/V1):固定项逐项来源 + 主池 + 预留 + 卡面闭合。
-        "plan": r.plan.as_ref().map(|p| {
+        "plan": snap.plan.as_ref().map(|p| {
             let c = p.check_card();
             json!({
                 "epoch": p.epoch,

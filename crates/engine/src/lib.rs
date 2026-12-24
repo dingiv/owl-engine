@@ -31,6 +31,13 @@ mod parallel; // 并行域:TP2 双 rank 装配
 mod ple; // PLE 大表装载 / host 表 / 每步运行态
 mod sampling; // host 采样器(裸 decode 与 spec 共用)
 mod sched; // 调度域(S0 决策半):词汇 / 政策 / 选择层 / 保洁账
+mod session_plan; // turn 起点前缀复用规划（Phase 1.3：自 Store ingress 迁回）
+mod admission_gate; // 准入门控状态机（Phase 1.4：自 Store policy/gate 迁回）
+mod admission_budget; // 整卡 VRAM 预算 / 准入判据（Phase 1.4：自 Store policy/budget 迁回）
+mod memory_plan; // 整卡显存计划（Phase 1.4：自 Store pool/plan 迁回）
+mod turn_admission; // turn 准入规划 / 容量事实 / spec 预算（Phase 1.4）
+mod turn_start; // turn 起点块链/MTP 草稿链规划（Phase 1.4：自 Store policy/start_chain 迁回）
+mod session_state; // session 运行态账（Phase 1.3：从 Store 迁回的运行态逐步归此）
 mod spec; // 投机解码域:草稿族 + 轮机器 + lookup
 mod utils; // 通用小工具(I/O、转换、metrics、文本)
 mod vision; // 视觉:VLM 请求态 / 塔输出缓存 / 图像段前缀删除
@@ -68,6 +75,10 @@ pub use service::{launch_trace, BlockRow, LaunchRow, LaunchTrace};
 /// **装载前预检**（`--check` 的检查点事实；2026-11-16 业务下沉 P2）
 pub mod preflight;
 
+pub use memory_plan::{
+    CardPlan, ComponentId, MemComponent, MemoryPlan, MemoryPlanBoot, MemoryPoolPlan, PlanCheck,
+    PlanPolicy, TierPlan, VramClosure,
+};
 pub use engine::{EngineBuilder, EngineConfig, EngineKnobs, PREFILL_TAIL_MERGE};
 pub use owl_iface::handle::{AssetClass, DeviceHandle, Owner};
 

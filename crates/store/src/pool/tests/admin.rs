@@ -1,4 +1,5 @@
 use super::*;
+use crate::TurnFloor;
 
 /// **完整预算必须跨 turn 入账**（2026-12-02 双 3080 现场）：
 ///
@@ -10,13 +11,12 @@ use super::*;
 #[test]
 fn admission_counts_full_grant_of_existing_turns() {
     let mut i = inputs();
-    i.kv_face_bytes = 8 * BLOCK_BYTES;
     i.host_bytes = 0;
     let mut cfg = kv_cfg(16, 16);
     cfg.host_bytes = 0;
     let mut r = StoreCore::open(
         i,
-        AdmissionPolicy::new(2, QueuePolicy::Reject),
+        2,
         cfg,
         cell_for(&i),
     )
@@ -32,28 +32,18 @@ fn admission_counts_full_grant_of_existing_turns() {
         })
         .expect("布局");
 
-    let p1 = r
-        .plan_admission(1, TurnFloor::Pages(1), 32, 6, 6, &Protected::default())
-        .expect("准入");
-    assert!(p1.is_admit(), "第一路应可准入:{:?}", p1.verdict);
-    r.commit_admission(1, p1.floor_bytes(), p1.reserved_slots, p1.alloc_slots)
+    let floor = TurnFloor::Pages(1).floor_bytes(32, 32, 32 * 1024);
+    let c1 = r
+        .commit_admission(1, floor, 6, 6)
         .expect("commit 第一路");
     assert_eq!(r.gate.reserved_slots(), 6, "ActiveFloor 票面 = 完整预算");
     assert_eq!(
         r.gate.admission.reserved_bytes(),
-        p1.floor_bytes(),
-        "前置：实占账此刻仍只有 floor"
+        floor,
+        "实占账立刻记 floor"
     );
-
-    let p2 = r
-        .plan_admission(2, TurnFloor::Pages(1), 32, 6, 6, &Protected::default())
-        .expect("计划");
-    assert!(
-        !p2.is_admit(),
-        "两路完整预算 6+6 > face 8，第二路不得 Admit（否则后起跑者必槽池耗尽）:{:?}",
-        p2.verdict
-    );
-    assert_eq!(r.gate.admission.active_turns(), 1, "dry-run 不得改在册账");
+    assert_eq!(c1.floor_bytes, floor);
+    assert_eq!(r.gate.admission.active_turns(), 1);
 }
 
 /// **Plan/DryRun → Commit**：plan 零状态变更；commit 收实际值改账。
@@ -61,29 +51,18 @@ fn admission_counts_full_grant_of_existing_turns() {
 /// 这条门锁死用户裁决（2026-11-18）：store 是状态机，不是事务；
 /// plan 只描述，engine 执行后把实际值交给 commit，没有 open/abort 三态。
 #[test]
-fn admission_plan_is_dry_run_then_commit_changes_state() {
+fn commit_admission_changes_state_and_finish_turn_releases() {
     let mut r = core(1);
-    let plan = r
-        .plan_admission(7, TurnFloor::Strict, 1024, 32, 32, &Protected::default())
-        .expect("计划");
-    assert!(plan.is_admit(), "plan 应可提交:{:?}", plan.verdict);
-    assert!(plan.floor_bytes() > 0, "Strict 地板应有字节数");
+    let floor = TurnFloor::Strict.floor_bytes(1024, 32, 32 * 1024);
+    assert!(floor > 0);
 
-    // dry-run：三本账一字未动。
-    assert_eq!(r.gate.admission.active_turns(), 0);
-    assert_eq!(r.gate.reserved_slots(), 0);
-    assert_eq!(r.gate.in_flight_turns(), 0);
-    assert_eq!(r.snapshot.state.rows_free(), r.snapshot.state.rows_total());
-
-    let c = r
-        .commit_admission(7, plan.floor_bytes(), plan.reserved_slots, plan.alloc_slots)
-        .expect("commit");
-    assert_eq!(c.floor_bytes, plan.floor_bytes());
+    let c = r.commit_admission(7, floor, 32, 32).expect("commit");
+    assert_eq!(c.floor_bytes, floor);
     assert_eq!(r.gate.admission.active_turns(), 1, "commit 后准入账在册");
     assert_eq!(
         r.gate.admission.reserved_bytes(),
-        plan.floor_bytes(),
-        "floor_bytes 必须立刻进入准入账（否则同拍 plan 会重复放人）"
+        floor,
+        "floor_bytes 必须立刻进入准入账"
     );
     assert_eq!(r.gate.reserved_slots(), 32, "ActiveFloor Grant 已落账");
     assert_eq!(r.gate.in_flight_turns(), 1);
@@ -93,16 +72,9 @@ fn admission_plan_is_dry_run_then_commit_changes_state() {
         "GDN 行归属 turn"
     );
 
-    // 同一 turn 重复 commit = 过期；必须拒，且不得动已在册的 turn。
-    let err = r
-        .commit_admission(7, plan.floor_bytes(), plan.reserved_slots, plan.alloc_slots)
-        .expect_err("重复 commit 必须拒");
+    let err = r.commit_admission(7, floor, 32, 32).expect_err("重复 commit 必须拒");
     assert!(matches!(err, StoreError::Invariant(_)), "得 {err:?}");
-    assert_eq!(
-        r.gate.admission.active_turns(),
-        1,
-        "已在册的 turn 不许被误回滚"
-    );
+    assert_eq!(r.gate.admission.active_turns(), 1, "已在册 turn 不许被误回滚");
     assert_eq!(
         r.snapshot.state.row_owner(c.gdn_row),
         Some(crate::tier::Owner::Turn(7))
@@ -118,63 +90,6 @@ fn admission_plan_is_dry_run_then_commit_changes_state() {
     assert_eq!(r.snapshot.state.rows_free(), r.snapshot.state.rows_total());
 }
 
-/// 非 `Admit` 的 plan 只是描述：拒绝/排队/先腾位都不改账。
-///
-/// 这里必须走真实 `StoreCore::plan_admission`，不能手工构造 `AdmissionPlan`：
-/// - 第一条 = 地板很小但完整预算放不下（非超卖），旧 `decide_slots`
-///   路径会漏掉；
-/// - 第二条 = 超卖工作集放得下、但 ctx 溢出宿主/磁盘放不下。
-#[test]
-fn plan_admission_reports_non_admit_without_touching_store() {
-    let r = core(1);
-
-    let full = r
-        .plan_admission(
-            7,
-            TurnFloor::Pages(1),
-            100,
-            6000,
-            6000,
-            &Protected::default(),
-        )
-        .expect("计划");
-    assert!(
-        !full.is_admit(),
-        "完整预算 6000 页必须拒，不能只看 1 页地板:{:?}",
-        full.verdict
-    );
-    assert!(
-        matches!(full.verdict, AdmissionVerdict::Reject { .. }),
-        "可动面为 0 ⇒ Reject，得 {:?}",
-        full.verdict
-    );
-
-    let over = r
-        .plan_admission(
-            8,
-            TurnFloor::Pages(0),
-            200_000,
-            64,
-            64,
-            &Protected::default(),
-        )
-        .expect("计划");
-    assert!(
-        !over.is_admit(),
-        "超卖溢出 6186 页但宿主只有 8 页，必须拒:{:?}",
-        over.verdict
-    );
-    assert!(
-        matches!(over.verdict, AdmissionVerdict::Reject { .. }),
-        "宿主/磁盘无位 ⇒ Reject，得 {:?}",
-        over.verdict
-    );
-
-    assert_eq!(r.gate.admission.active_turns(), 0);
-    assert_eq!(r.gate.reserved_slots(), 0);
-    assert_eq!(r.snapshot.state.rows_free(), r.snapshot.state.rows_total());
-}
-
 /// **EvictThen 必须可执行**：字节账说“可驱逐”，但保护面把全部候选钉死时，
 /// 准入必须直接 Reject，而不是给出一个永远搬不动的 EvictThen。
 ///
@@ -184,10 +99,9 @@ fn plan_admission_reports_non_admit_without_touching_store() {
 #[test]
 fn evict_then_is_rejected_when_all_candidates_are_protected() {
     let mut i = inputs();
-    i.kv_face_bytes = 8 * BLOCK_BYTES;
     let mut r = StoreCore::open(
         i,
-        AdmissionPolicy::new(1, QueuePolicy::Reject),
+        1,
         kv_cfg(16, 32),
         cell_for(&i),
     )
@@ -212,13 +126,9 @@ fn evict_then_is_rejected_when_all_candidates_are_protected() {
     let tail = r.kv_blocks.tail_hash(&tokens, 8).expect("链尾");
     r.gate.admission.set_cache_bytes(8 * BLOCK_BYTES);
 
-    let plan = r
-        .plan_admission(
-            7,
-            TurnFloor::Strict,
-            256,
-            8,
-            8,
+    let verdict = r
+        .plan_need(
+            crate::tier::hooks::Need::kv(16, crate::tier::hooks::NeedWhy::Admit),
             &Protected {
                 chains: vec![tail],
                 snaps: vec![],
@@ -227,9 +137,8 @@ fn evict_then_is_rejected_when_all_candidates_are_protected() {
         )
         .expect("计划");
     assert!(
-        matches!(plan.verdict, AdmissionVerdict::EvictThen { .. }),
-        "保护是软权重；宿主有位时应允许先降级:{:?}",
-        plan.verdict
+        verdict.deny.is_none() && !verdict.out.is_empty(),
+        "保护是软权重；宿主有位时应允许先降级:{verdict:?}"
     );
 }
 
@@ -238,12 +147,11 @@ fn evict_then_is_rejected_when_all_candidates_are_protected() {
 fn all_protected_without_host_is_rejected() {
     let mut i = inputs();
     i.host_bytes = 0;
-    i.kv_face_bytes = 8 * BLOCK_BYTES;
     let mut cfg = kv_cfg(16, 8);
     cfg.host_bytes = 0;
     let mut r = StoreCore::open(
         i,
-        AdmissionPolicy::new(1, QueuePolicy::Reject),
+        1,
         cfg,
         cell_for(&i),
     )
@@ -267,13 +175,9 @@ fn all_protected_without_host_is_rejected() {
     let tail = r.kv_blocks.tail_hash(&tokens, 8).expect("链尾");
     r.gate.admission.set_cache_bytes(8 * BLOCK_BYTES);
 
-    let plan = r
-        .plan_admission(
-            7,
-            TurnFloor::Strict,
-            256,
-            8,
-            8,
+    let verdict = r
+        .plan_need(
+            crate::tier::hooks::Need::kv(16, crate::tier::hooks::NeedWhy::Admit),
             &Protected {
                 chains: vec![tail],
                 snaps: vec![],
@@ -282,9 +186,8 @@ fn all_protected_without_host_is_rejected() {
         )
         .expect("计划");
     assert!(
-        matches!(plan.verdict, AdmissionVerdict::Reject { .. }),
-        "无宿主/磁盘时受保护内容不可 Drop:{:?}",
-        plan.verdict
+        verdict.deny.is_some(),
+        "无宿主/磁盘时受保护内容不可 Drop:{verdict:?}"
     );
 }
 
@@ -395,20 +298,10 @@ fn ensure_for_len_refunds_grant_on_pool_exhaustion() {
 
 #[test]
 fn open_rejects_unmeasured_budget_and_geometry() {
-    // 动态池档(无池面兜底):卡级缺项 = 拒
-    let mut i = inputs();
-    i.weights_bytes = 0;
-    assert!(StoreCore::open(
-        i,
-        AdmissionPolicy::new(1, QueuePolicy::Reject),
-        kv_cfg(8, 8),
-        cell_for(&i)
-    )
-    .is_err());
     // 几何非法 = 拒
     assert!(StoreCore::open(
         inputs(),
-        AdmissionPolicy::new(1, QueuePolicy::Reject),
+        1,
         kv_cfg(0, 8),
         cell_for(&inputs())
     )
@@ -418,7 +311,7 @@ fn open_rejects_unmeasured_budget_and_geometry() {
     i2.kv_bytes_per_token = 4096;
     assert!(StoreCore::open(
         i2,
-        AdmissionPolicy::new(1, QueuePolicy::Reject),
+        1,
         kv_cfg(8, 8),
         cell_for(&i2)
     )
@@ -428,12 +321,12 @@ fn open_rejects_unmeasured_budget_and_geometry() {
     i3.page_tokens = 16;
     assert!(StoreCore::open(
         i3,
-        AdmissionPolicy::new(1, QueuePolicy::Reject),
+        1,
         kv_cfg(8, 8),
         cell_for(&i3)
     )
     .is_err());
-    // **账本预算不一致 = 响亮拒**(boot 的算式与 BudgetInputs 漂了)
+    // **账本预算不一致 = 响亮拒**(boot 的算式与 StorageCapacity 漂了)
     let wrong = crate::tier::shared_ledger(crate::tier::TierBudget {
         host_bytes: 1,
         disk_bytes: 0,
@@ -441,7 +334,7 @@ fn open_rejects_unmeasured_budget_and_geometry() {
     assert!(
         StoreCore::open(
             inputs(),
-            AdmissionPolicy::new(1, QueuePolicy::Reject),
+            1,
             kv_cfg(8, 8),
             wrong
         )

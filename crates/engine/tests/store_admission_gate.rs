@@ -132,7 +132,7 @@ async fn boot_virt(ws_tokens: usize) -> owl_engine::Engine<owl_engine::DeviceHan
             pool_tokens: Some(POOL_TOKENS),
             ram_pool_size: 16,
             gdn_slots: 1,
-            dense_floor: owl_store::TurnFloor::Pages(0),
+            dense_floor: owl_store::protocol::TurnFloor::Pages(0),
             kvmem_virtualization: true,
             select_decode: true,
             select_partial: true,
@@ -396,7 +396,7 @@ async fn non_strict_dense_floor_is_refused_loudly() {
         prefill_chunk: 32,
         knobs: EngineKnobs {
             sampler_enabled: false,
-            dense_floor: owl_store::TurnFloor::Pages(1),
+            dense_floor: owl_store::protocol::TurnFloor::Pages(1),
             ..Default::default()
         },
     };
@@ -435,7 +435,7 @@ async fn non_strict_dense_floor_is_refused_loudly() {
             num_prompt(0, WORDS),
             5,
             owl_engine::TurnOpts {
-                dense_floor: Some(owl_store::TurnFloor::Pages(1)),
+                dense_floor: Some(owl_store::protocol::TurnFloor::Pages(1)),
                 ..Default::default()
             },
         )
@@ -505,7 +505,7 @@ async fn non_strict_dense_floor_is_allowed_when_virtualization_is_on() {
             // 本门测的是“虚拟化开 ⇒ 非 Strict 放行”，不是自动池推导：
             // 显式给 16 页（与下方工作集注释 11 页/turn 的上界一致）。
             pool_tokens: Some(16 * 32),
-            dense_floor: owl_store::TurnFloor::Pages(0), // 允许全量下沉
+            dense_floor: owl_store::protocol::TurnFloor::Pages(0), // 允许全量下沉
             kvmem_virtualization: true,                  // 配置面两条门都开
             select_decode: true,
             select_partial: true,
@@ -548,7 +548,7 @@ async fn non_strict_dense_floor_is_allowed_when_virtualization_is_on() {
         WORDS,
         8,
         owl_engine::TurnOpts {
-            dense_floor: Some(owl_store::TurnFloor::Pages(4)),
+            dense_floor: Some(owl_store::protocol::TurnFloor::Pages(4)),
             ..Default::default()
         },
     )
@@ -580,7 +580,7 @@ async fn per_turn_floor_above_workspace_is_refused_loudly() {
         WORDS,
         8,
         owl_engine::TurnOpts {
-            dense_floor: Some(owl_store::TurnFloor::Pages(2)),
+            dense_floor: Some(owl_store::protocol::TurnFloor::Pages(2)),
             ..Default::default()
         },
     )
@@ -597,7 +597,7 @@ async fn per_turn_floor_above_workspace_is_refused_loudly() {
         WORDS,
         224,
         owl_engine::TurnOpts {
-            dense_floor: Some(owl_store::TurnFloor::Pages(4)),
+            dense_floor: Some(owl_store::protocol::TurnFloor::Pages(4)),
             ..Default::default()
         },
     )

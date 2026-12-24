@@ -11,7 +11,7 @@ fn plan_need_spills_host_kv_to_disk_when_host_full() {
     i.host_bytes = 1 << 20;
     let mut r = StoreCore::open(
         i,
-        AdmissionPolicy::new(2, QueuePolicy::Reject),
+        2,
         cfg,
         cell_for(&i),
     )
@@ -92,7 +92,7 @@ fn host_pressure_skips_gpu_to_host_and_emits_disk_only() {
     i.host_bytes = 1 << 20;
     let mut r = StoreCore::open(
         i,
-        AdmissionPolicy::new(2, QueuePolicy::Reject),
+        2,
         cfg,
         cell_for(&i),
     )
@@ -150,7 +150,7 @@ fn host_free_slots_is_counted_in_chain_slots_under_tp() {
     i.host_bytes = 4 * 2 * BLOCK_BYTES;
     let mut r = StoreCore::open_world(
         i,
-        AdmissionPolicy::new(1, QueuePolicy::Reject),
+        1,
         cfg,
         cell_for(&i),
         2,
@@ -189,7 +189,7 @@ fn disk_block_is_the_host_slot_under_tp() {
     i.host_bytes = 2 * 2 * BLOCK_BYTES;
     let mut r = StoreCore::open_world(
         i,
-        AdmissionPolicy::new(1, QueuePolicy::Reject),
+        1,
         cfg,
         cell_for(&i),
         2,
@@ -226,7 +226,7 @@ fn host_fill_relieves_cold_copy_when_full() {
     i.host_bytes = BLOCK_BYTES;
     let mut r = StoreCore::open(
         i,
-        AdmissionPolicy::new(2, QueuePolicy::Reject),
+        2,
         cfg,
         cell_for(&i),
     )
@@ -271,7 +271,7 @@ fn plan_need_prunes_cold_host_chain_to_make_room_for_device_chain() {
     i.host_bytes = BLOCK_BYTES;
     let mut r = StoreCore::open(
         i,
-        AdmissionPolicy::new(2, QueuePolicy::Reject),
+        2,
         cfg,
         cell_for(&i),
     )
@@ -333,7 +333,7 @@ fn plan_need_spills_host_snapshot_to_disk_but_not_transient() {
     cfg.host_bytes = i.host_bytes; // 状态快照域宿主 = 0(本测试直接造"已在宿主"的账)
     let mut r = StoreCore::open(
         i,
-        AdmissionPolicy::new(2, QueuePolicy::Reject),
+        2,
         cfg,
         cell_for(&i),
     )
@@ -395,7 +395,7 @@ fn host_pressure_keeps_kv_and_snapshot_goals_independent() {
     i.host_bytes = BLOCK_BYTES;
     let mut r = StoreCore::open(
         i,
-        AdmissionPolicy::new(2, QueuePolicy::Reject),
+        2,
         cfg,
         cell_for(&i),
     )
@@ -711,7 +711,7 @@ fn snap_disk_evict_forgets_state_only_when_disk_was_last_copy() {
     let _ = std::fs::remove_dir_all(&dir);
     let mut r = StoreCore::open(
         i,
-        AdmissionPolicy::new(2, QueuePolicy::Reject),
+        2,
         kv_cfg(8, 8),
         cell_for(&i),
     )
@@ -770,7 +770,7 @@ fn snap_disk_drop_paths_are_handed_to_engine() {
     let _ = std::fs::remove_dir_all(&dir);
     let mut r = StoreCore::open(
         i,
-        AdmissionPolicy::new(2, QueuePolicy::Reject),
+        2,
         kv_cfg(8, 8),
         cell_for(&i),
     )
@@ -840,7 +840,7 @@ fn abort_snap_onload_keeps_disk_tier_when_disk_copy_exists() {
     let _ = std::fs::remove_dir_all(&dir);
     let mut r = StoreCore::open(
         i,
-        AdmissionPolicy::new(2, QueuePolicy::Reject),
+        2,
         kv_cfg(8, 8),
         cell_for(&i),
     )
@@ -891,7 +891,7 @@ fn host_stage_reserve_protects_whole_batch() {
     cfg.host_bytes = 2 * BLOCK_BYTES;
     let mut r = StoreCore::open(
         i,
-        AdmissionPolicy::new(2, QueuePolicy::Reject),
+        2,
         cfg,
         cell_for(&i),
     )
@@ -938,7 +938,7 @@ fn host_stage_reserve_refuses_without_victims_without_partial_evict() {
     cfg.host_bytes = 2 * BLOCK_BYTES;
     let mut r = StoreCore::open(
         i,
-        AdmissionPolicy::new(2, QueuePolicy::Reject),
+        2,
         cfg,
         cell_for(&i),
     )
@@ -982,7 +982,7 @@ fn plan_need_host_prune_respects_protected_pending_chain() {
     cfg.host_bytes = 2 * BLOCK_BYTES;
     let mut r = StoreCore::open(
         i,
-        AdmissionPolicy::new(2, QueuePolicy::Reject),
+        2,
         cfg,
         cell_for(&i),
     )
@@ -1052,7 +1052,7 @@ fn offload_scoped_does_not_drop_pending_host_prefix() {
     cfg.host_bytes = BLOCK_BYTES;
     let mut r = StoreCore::open(
         i,
-        AdmissionPolicy::new(2, QueuePolicy::Reject),
+        2,
         cfg,
         cell_for(&i),
     )
@@ -1119,7 +1119,7 @@ fn disk_backed_chain_drop_does_not_count_as_host_missing() {
     i.host_bytes = 4 << 20;
     let mut r = StoreCore::open(
         i,
-        AdmissionPolicy::new(2, QueuePolicy::Reject),
+        2,
         cfg,
         cell_for(&i),
     )
@@ -1204,7 +1204,7 @@ fn dropped_disk_backed_chain_becomes_an_unlink_and_leaves_the_ledger() {
     i.host_bytes = 4 << 20;
     let mut r = StoreCore::open(
         i,
-        AdmissionPolicy::new(2, QueuePolicy::Reject),
+        2,
         cfg,
         cell_for(&i),
     )
@@ -1261,7 +1261,7 @@ fn disk_backed_rebind_still_drops_stale_host_copy() {
     i.host_bytes = 4 << 20;
     let mut r = StoreCore::open(
         i,
-        AdmissionPolicy::new(2, QueuePolicy::Reject),
+        2,
         cfg,
         cell_for(&i),
     )
@@ -1339,7 +1339,7 @@ fn host_spill_never_evicts_the_request_own_prefix_to_disk() {
     i.host_bytes = 2 << 20;
     let mut r = StoreCore::open(
         i,
-        AdmissionPolicy::new(2, QueuePolicy::Reject),
+        2,
         cfg,
         cell_for(&i),
     )
@@ -1434,7 +1434,7 @@ fn plan_need_counts_spare_host_buffers_as_available() {
     cfg.host_bytes = 8 << 20;
     let mut r = StoreCore::open(
         i,
-        AdmissionPolicy::new(2, QueuePolicy::Reject),
+        2,
         cfg,
         cell_for(&i),
     )

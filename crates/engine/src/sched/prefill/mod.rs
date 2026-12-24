@@ -55,6 +55,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             probes: self.boot.probes,
             knobs: &self.boot.cfg.knobs,
             sid,
+            mtp_inherited_pages: self.session_runtime.mtp_inherited(sid),
             bt_chain,
             prompt_ids: &prompt_ids,
             positions: &positions,
@@ -74,6 +75,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             probes: self.boot.probes,
             knobs: &self.boot.cfg.knobs,
             sid,
+            mtp_inherited_pages: self.session_runtime.mtp_inherited(sid),
             bt_chain,
             prompt_ids: &prompt_ids,
             positions: &positions,
@@ -141,11 +143,11 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             let (prompt_len, msg_snaps, evict_snaps, img_end_snap) = {
                 let act = self.ingress.active_turn()?;
                 let msg_snaps = self
-                    .store
-                    .active_turn_snap_points(act.id)
+                    .ingress
+                    .active_snap_points(act.id)
                     .map(|s| s.to_vec())
                     .ok_or_else(|| ModelError::EngineInvariant {
-                        what: format!("活跃 turn {} 的快照布局不在 store 账", act.id),
+                        what: format!("活跃 turn {} 的快照布局不在 engine 账", act.id),
                     })?;
                 (
                     act.prompt_ids.len(),
@@ -214,7 +216,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             // **索引采集节奏**：与 `coverage_analyze` 的完整召回同拍 ——
             // 廉价边界只攒身份/页号，不触发 D2H；下次完整召回前一次补齐。
             // `coverage_probe` 诊断档要求每边界都有索引 ⇒ 全采。
-            let index_every = owl_store::index_cadence(self.boot.cfg.knobs.recall_every);
+            let index_every = crate::kvmem::index_cadence(self.boot.cfg.knobs.recall_every);
             let index_now = self.boot.cfg.knobs.coverage_probe
                 || last_boundary
                 || img_end_snap
@@ -254,11 +256,11 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         let (prompt_len, msg_snaps, evict_snaps) = {
             let act = self.ingress.active_turn()?;
             let msg_snaps = self
-                .store
-                .active_turn_snap_points(act.id)
+                .ingress
+                .active_snap_points(act.id)
                 .map(|s| s.to_vec())
                 .ok_or_else(|| ModelError::EngineInvariant {
-                    what: format!("活跃 turn {} 的快照布局不在 store 账", act.id),
+                    what: format!("活跃 turn {} 的快照布局不在 engine 账", act.id),
                 })?;
             (
                 act.prompt_ids.len(),
@@ -436,6 +438,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                 probes: self.boot.probes,
                 knobs: &self.boot.cfg.knobs,
                 sid: chunk.sid,
+                mtp_inherited_pages: self.session_runtime.mtp_inherited(chunk.sid),
                 bt_chain: chunk.bt_chain,
                 prompt_ids: chunk.prompt_ids,
                 positions: chunk.positions,
@@ -507,6 +510,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             probes: self.boot.probes,
             knobs: &self.boot.cfg.knobs,
             sid: chunk.sid,
+            mtp_inherited_pages: self.session_runtime.mtp_inherited(chunk.sid),
             bt_chain: chunk.bt_chain,
             prompt_ids: chunk.prompt_ids,
             positions: chunk.positions,
@@ -618,6 +622,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                 probes: self.boot.probes,
                 knobs: &self.boot.cfg.knobs,
                 sid: chunk.sid,
+                mtp_inherited_pages: self.session_runtime.mtp_inherited(chunk.sid),
                 bt_chain: chunk.bt_chain,
                 prompt_ids: chunk.prompt_ids,
                 positions: chunk.positions,
@@ -907,6 +912,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             probes: self.boot.probes,
             knobs: &self.boot.cfg.knobs,
             sid: prev.sid,
+            mtp_inherited_pages: self.session_runtime.mtp_inherited(prev.sid),
             bt_chain: &bt_chain,
             prompt_ids: &prompt_ids,
             positions: &positions,
@@ -1277,6 +1283,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                 probes: self.boot.probes,
                 knobs: &self.boot.cfg.knobs,
                 sid,
+                mtp_inherited_pages: self.session_runtime.mtp_inherited(sid),
                 bt_chain: &bt_chain,
                 prompt_ids: &prompt_ids,
                 positions: &positions,
@@ -1296,6 +1303,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                 probes: self.boot.probes,
                 knobs: &self.boot.cfg.knobs,
                 sid,
+                mtp_inherited_pages: self.session_runtime.mtp_inherited(sid),
                 bt_chain: &bt_chain,
                 prompt_ids: &prompt_ids,
                 positions: &positions,
@@ -1397,6 +1405,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                     probes: self.boot.probes,
                     knobs: &replay_knobs,
                     sid,
+                    mtp_inherited_pages: self.session_runtime.mtp_inherited(sid),
                     bt_chain: &replay_bt,
                     prompt_ids: &prompt_ids,
                     positions: &positions_replay,

@@ -314,7 +314,7 @@ pub struct EngineKnobs {
     /// 请求可用 `TurnOpts::dense_floor` 逐 turn 覆写 —— 覆写面当前只认 `Strict`
     /// (**响亮拒**,见 `running::submit_session_opts`:接受非 Strict 而无执行面
     /// 就是静默降级)。
-    pub dense_floor: owl_store::TurnFloor,
+    pub dense_floor: owl_store::protocol::TurnFloor,
     /// eager 直发,跳过图捕获(原 OWL_NO_GRAPH;**总闸**)
     pub no_graph: bool,
     // **`prefill_tail_merge` 字段已删**（2026-11-16 用户裁决）：合并由
@@ -463,7 +463,7 @@ impl Default for EngineKnobs {
             dense_floor_mib: None,
             admission_on_full: owl_shared::config::AdmissionOnFullCfg::Reject,
             ttft_on_expire: owl_shared::config::TtftOnExpire::default(),
-            dense_floor: owl_store::TurnFloor::Strict,
+            dense_floor: owl_store::protocol::TurnFloor::Strict,
             no_graph: false,
             max_generation_length: 32768,
             prefill_shadow: false,
@@ -502,7 +502,7 @@ impl EngineKnobs {
     /// - 非虚拟化 ⇒ `Strict`(唯一诚实值,不会变);
     /// - 虚拟化 ⇒ `Pages(0)`,真值由 [`Self::derive_turn_ws`] 在池页宽已知后落
     ///   (显式 MiB → 页 / 未给 ⇒ 工作集页数)。
-    fn dense_floor_of(cfg: &owl_shared::config::KvmemCfg) -> owl_store::TurnFloor {
+    fn dense_floor_of(cfg: &owl_shared::config::KvmemCfg) -> owl_store::protocol::TurnFloor {
         Self::dense_floor_for(cfg.virtualization_enabled(), cfg.dense_floor_mib)
     }
 
@@ -512,14 +512,14 @@ impl EngineKnobs {
     ///
     /// `floor_mib = Some(n)` 时仍需页宽才能定页数 ⇒ 本函数给的是
     /// `Pages(0)` 占位,**真值在装配期**(见 [`Self::dense_floor_with_mib`])。
-    pub fn dense_floor_for(virtualization: bool, floor_mib: Option<u64>) -> owl_store::TurnFloor {
+    pub fn dense_floor_for(virtualization: bool, floor_mib: Option<u64>) -> owl_store::protocol::TurnFloor {
         if !virtualization {
             // 虚拟化不在场 ⇒ 唯一诚实值(非 Strict 会被 boot 拦)
-            return owl_store::TurnFloor::Strict;
+            return owl_store::protocol::TurnFloor::Strict;
         }
         // 页宽未知:先落 0 页占位(装配期 `derive_turn_ws` 用池页宽覆盖)。
         let _ = floor_mib;
-        owl_store::TurnFloor::Pages(0)
+        owl_store::protocol::TurnFloor::Pages(0)
     }
 
     /// 准入满员姿态的等待上限(毫秒;`Reject` ⇒ 0 = 不等)。
@@ -915,7 +915,7 @@ pub struct EngineBuilder<D: DeviceClient> {
     /// 设备面(**唯一咽喉**:分配/归还/换层都在这里发事件;见 `iface::handle`)
     face: DeviceHandle<D>,
     /// **共享账本单元**(与执行态 store 的 `StoreCore` 同一本;boot 造、随句柄传)
-    ledger: owl_store::SharedLedger,
+    ledger: owl_store::protocol::SharedLedger,
     /// 本引擎句柄使用的**稳定** `LedgerCell`(TP rank1 预接管/幂等 adopt 的键;
     /// `ledger_entry` 每次调用会包新 Arc,不能拿它做同一性判断)
     ledger_cell: owl_iface::handle::LedgerCell,
@@ -957,8 +957,8 @@ fn build_memory_plan(
     draft_weights_bytes: usize,
     graph_slab_bytes: usize,
     planned_slab_mb: u64,
-) -> Result<owl_store::MemoryPlan> {
-    Ok(owl_store::MemoryPlan::from_boot(owl_store::MemoryPlanBoot {
+) -> Result<crate::memory_plan::MemoryPlan> {
+    Ok(crate::memory_plan::MemoryPlan::from_boot(crate::memory_plan::MemoryPlanBoot {
         card_total_bytes: boot.total_bytes as usize,
         card_free_at_boot_bytes: boot.v_card_bytes as usize,
         reserve_bytes: (cfg.knobs.vram_activation_reserve << 20) as usize,
@@ -985,7 +985,10 @@ fn build_memory_plan(
 /// 纪律:能测的必须测;无设备账档(CPU mock)由**固定池档**放宽规则接管
 /// (`kv_face_bytes > 0` ⇒ 准入走池墙,卡级三项可为 0 —— 但由
 /// `VramBudget::card_measured()` 标出,不装成"测过了")。
-fn assemble_budget(cfg: &EngineConfig, plan: &owl_store::MemoryPlan) -> Result<()> {
+fn assemble_budget(
+    cfg: &EngineConfig,
+    plan: &crate::memory_plan::MemoryPlan,
+) -> Result<crate::admission_budget::VramBudget> {
     // 非 Strict 地板需要虚拟化两扇门 —— 已前移到 `boot_knobs_check`（F-07）
     check_dense_floor_gate(cfg)?;
     let inputs = plan.to_budget_inputs()?;
@@ -998,13 +1001,13 @@ fn assemble_budget(cfg: &EngineConfig, plan: &owl_store::MemoryPlan) -> Result<(
         ));
     }
     let snap_pool = plan
-        .component(owl_store::ComponentId::GdnSnapshots)
+        .component(crate::memory_plan::ComponentId::GdnSnapshots)
         .map_or(0, |c| c.bytes)
         + plan
-            .component(owl_store::ComponentId::SpecSnapshots)
+            .component(crate::memory_plan::ComponentId::SpecSnapshots)
             .map_or(0, |c| c.bytes)
         + plan
-            .component(owl_store::ComponentId::ReplaySnapshots)
+            .component(crate::memory_plan::ComponentId::ReplaySnapshots)
             .map_or(0, |c| c.bytes);
     owl_shared::log_info!(
         "boot",
@@ -1022,7 +1025,10 @@ fn assemble_budget(cfg: &EngineConfig, plan: &owl_store::MemoryPlan) -> Result<(
         mb(inputs.host_bytes),
         inputs.weights_bytes > 0 && inputs.runtime_floor_bytes > 0,
     );
-    Ok(())
+    Ok(crate::admission_budget::VramBudget::decompose(
+        inputs,
+        cfg.knobs.gdn_slots.max(1),
+    )?)
 }
 
 /// boot 序号(metrics 打点命名空间;进程内自增,b1/b2…)
@@ -1104,7 +1110,7 @@ impl EngineBuilder<GpuClient> {
     /// 交给 rank1 的本构造;两侧**然后**再各自 `loader().slice(..)` 装载。
     pub fn new_with_ledger(
         cfg: EngineConfig,
-        ledger: owl_store::SharedLedger,
+        ledger: owl_store::protocol::SharedLedger,
         dev_rank: u8,
     ) -> Result<Self> {
         let face = spawn_gpu_face(&cfg)?;
@@ -1133,7 +1139,7 @@ impl<D: DeviceClient + 'static> EngineBuilder<D> {
     /// 同一本(`into_running` 传入)。
     pub fn on(cfg: EngineConfig, face: D) -> Result<Self> {
         let ledger =
-            owl_store::shared_ledger_for_pools(cfg.knobs.ram_pool_size, cfg.knobs.disk_pool_size);
+            owl_store::protocol::shared_ledger_for_pools(cfg.knobs.ram_pool_size, cfg.knobs.disk_pool_size);
         Self::on_with_ledger(cfg, face, ledger)
     }
 
@@ -1141,7 +1147,7 @@ impl<D: DeviceClient + 'static> EngineBuilder<D> {
     pub fn on_with_ledger(
         cfg: EngineConfig,
         face: D,
-        ledger: owl_store::SharedLedger,
+        ledger: owl_store::protocol::SharedLedger,
     ) -> Result<Self> {
         // boot 显存快照(准入预算的真源;S3b §23.3)—— 必须在任何池/权重之前取
         // 2026-10-24:改读**本设备** account(TP2 两 rank 不再互相覆盖)
@@ -1151,7 +1157,7 @@ impl<D: DeviceClient + 'static> EngineBuilder<D> {
             total_bytes: vram.total,
             live_at_new: vram.live,
         };
-        let ledger_cell = owl_store::ledger_entry(&ledger);
+        let ledger_cell = owl_store::protocol::ledger_entry(&ledger);
         // 输出口注入(2026-10-21):`[device-handle]` 的告警/自愈面走统一日志门
         // (level + tag 白黑名单);iface 不依赖 owl-shared ⇒ 在这里显式给。
         let face =
@@ -1169,12 +1175,12 @@ impl<D: DeviceClient + 'static> EngineBuilder<D> {
     pub(crate) fn from_handle(
         cfg: EngineConfig,
         face: DeviceHandle<D>,
-        ledger: owl_store::SharedLedger,
+        ledger: owl_store::protocol::SharedLedger,
         boot: BootVram,
     ) -> Result<Self> {
         let ledger_cell = face
             .ledger_cell()
-            .unwrap_or_else(|| owl_store::ledger_entry(&ledger));
+            .unwrap_or_else(|| owl_store::protocol::ledger_entry(&ledger));
         Ok(Self {
             face,
             ledger,
@@ -1185,7 +1191,7 @@ impl<D: DeviceClient + 'static> EngineBuilder<D> {
     }
 
     /// 本引擎的**账本单元**(TP 接管/诊断面)。
-    pub fn ledger_cell(&self) -> owl_store::SharedLedger {
+    pub fn ledger_cell(&self) -> owl_store::protocol::SharedLedger {
         self.ledger.clone()
     }
 
@@ -1328,7 +1334,7 @@ impl<D: DeviceClient + 'static> EngineBuilder<D> {
     ) -> (
         DeviceHandle<D>,
         EngineConfig,
-        owl_store::SharedLedger,
+        owl_store::protocol::SharedLedger,
         BootVram,
     ) {
         (self.face, self.cfg, self.ledger, self.boot)
@@ -1373,7 +1379,7 @@ pub(crate) async fn into_running<D: DeviceClient>(
     boot: BootVram,
     mut dev: RankDev<D>,
     peer: Option<RankDev<D>>,
-    ledger: owl_store::SharedLedger,
+    ledger: owl_store::protocol::SharedLedger,
     weights_bytes: u64,
     stages: usize,
     // **段间 hand-off**（PP；`None` = 单卡/TP）。
@@ -1476,7 +1482,7 @@ pub(crate) async fn into_running<D: DeviceClient>(
         "[moe-audit] 编译=yes · 运行期开关 probes.moe_audit={}",
         cfg.knobs.probes.moe_audit
     );
-    assemble_budget(&cfg, &memory_plan)?;
+    let vram_budget = assemble_budget(&cfg, &memory_plan)?;
     let host_bytes = cfg.knobs.ram_pool_size << 20;
     // **S2:状态快照域三层化**(§25.2)—— 注册快照池布局(快照 = 「槽 × 片」),
     // 并把 store 的状态快照域宿主层挂上(KV 块账房宿主分片之外的部分)。
@@ -1517,9 +1523,10 @@ pub(crate) async fn into_running<D: DeviceClient>(
         (true, Some(p)) => p,
         _ => &dev,
     };
-    let mut bank = {
+    let mut restored_boundaries: Vec<(u64, Vec<u32>, usize)> = Vec::new();
+    let bank = {
         let mut b = owl_store::Store::new(
-            owl_store::BankPlan {
+            owl_store::protocol::BankPlan {
                 nb: dev.pool.geom.nb,
                 page: dev.pool.geom.page,
                 block_bytes,
@@ -1538,64 +1545,21 @@ pub(crate) async fn into_running<D: DeviceClient>(
                 stages,
                 stage_block_bytes,
             },
-            memory_plan.to_budget_inputs()?,
+            {
+                let bi = vram_budget.inputs();
+                owl_store::StorageCapacity {
+                    page_tokens: bi.page_tokens,
+                    kv_bytes_per_token: bi.kv_bytes_per_token,
+                    host_bytes: bi.host_bytes,
+                    disk_bytes: bi.disk_bytes,
+                    gdn_row_bytes: bi.gdn_row_bytes,
+                }
+            },
             cfg.knobs.gdn_slots.max(1),
-            cfg.knobs.admission_on_full,
             dev.pool.pool_layout(0),
             spec_side.pool.mtp_pool_layout(0),
             ledger,
         )?;
-        // **准入几何**（配置事实交给 store；floor/ctx/reserved/alloc 由 store 推导）。
-        b.configure_admission_geometry(
-            cfg.knobs.max_batch.max(1),
-            cfg.knobs.workspace_per_req.max(1),
-            cfg.prefill_chunk.max(1),
-            cfg.knobs.kvmem_virtualization,
-            cfg.knobs.dense_floor,
-            cfg.knobs.select_partial,
-            cfg.knobs.select_sink,
-            cfg.knobs.select_recent,
-        )?;
-        // **MoE 专家账**（2026-12-11）：bank 是 loader 建的（只有它有源与槽），
-        // 但"多少在显存 / 多少在 host / 下一步换谁"属于账房 —— 和 KV 池、快照池
-        // 抢同一张卡，分开记就答不出"换进来还装得下吗"。策略在 `owl_store::moe`。
-        if let Some(m) = moe.as_ref() {
-            let c = b.moe_init(
-                m.layers,
-                m.experts,
-                m.slots,
-                m.expert_bytes,
-                &m.placement,
-            )?;
-            // **开审计账**（`[probes] moe_audit`；只在编了 `moe-audit` 时存在）。
-            // 不调用 ⇒ `moe_audit_report()` 恒 None ⇒ turn 末一行都不打（实测踩过）。
-            #[cfg(feature = "moe-audit")]
-            if cfg.knobs.probes.moe_audit {
-                b.moe_audit_open(4096);
-            }
-            owl_shared::log_info!(
-                "boot",
-                "[moe-ledger] 层 {} × E{} / K{} · 单专家 {:.2}MiB ‖ 显存 {} 个 = {:.1}MiB · host {} 个 = {:.1}MiB · 槽 {}/{}",
-                m.layers,
-                m.experts,
-                m.slots,
-                m.expert_bytes as f64 / 1048576.0,
-                c.device_experts,
-                c.device_bytes as f64 / 1048576.0,
-                c.host_experts,
-                c.host_bytes as f64 / 1048576.0,
-                c.slots_used,
-                c.slots_total,
-            );
-            owl_shared::log_info!(
-                "boot",
-                "[moe-ledger] 实测 bank 字节：显存 {:.1}MiB / host {:.1}MiB（槽账按单专家均值折算 {:.1}/{:.1}MiB，差异=层间不等长与 MTP 层）",
-                m.device_bytes as f64 / 1048576.0,
-                m.host_bytes as f64 / 1048576.0,
-                c.device_bytes as f64 / 1048576.0,
-                c.host_bytes as f64 / 1048576.0,
-            );
-        }
         // **TP:peer 平面布局**(2026-10-20 双卡 KVMem)。两 rank 的池句柄 id
         // 是两套 ⇒ 每个平面必须用**自己那套** `PieceSpec` 组片(靠偏移平移不行)。
         // TP 的宿主层双平面；流水线段是**两本设备池**（不是平面），不走这里。
@@ -1630,22 +1594,6 @@ pub(crate) async fn into_running<D: DeviceClient>(
             cfg.knobs.snap_session_cap,
             cfg.knobs.snap_pin_fork
         );
-        if cfg.knobs.index_probe {
-            // B 轴索引几何:层 = 全注意力层数,头 = KV 头数,dim = head_dim
-            b.attach_index(
-                dev.pool.geom.dims.hd,
-                dev.pool.kvs().len(),
-                dev.pool.geom.dims.hkv,
-            )?;
-            owl_shared::log_info!(
-                "boot",
-                "选择层索引:采集开(dim={} 层={} KV 头={};每块 {}B)",
-                dev.pool.geom.dims.hd,
-                dev.pool.kvs().len(),
-                dev.pool.geom.dims.hkv,
-                b.index_block_bytes().unwrap_or(0)
-            );
-        }
         if dev.pool.geom.paged && dev.pool.snap_capacity() > 0 {
             // **TP**：两 rank 快照槽同形 ⇒ 挂 peer 布局（宿主层按 world 平面计）。
             // **PP**：两段的快照各含**本段层** ⇒ 一条快照 = 两段切片之和
@@ -1792,7 +1740,7 @@ pub(crate) async fn into_running<D: DeviceClient>(
                 let decoded = std::fs::read(p)
                     .map_err(|e| format!("{e}"))
                     .and_then(|bytes| {
-                        owl_store::decode_chain_index(&bytes).map_err(|e| format!("{e}"))
+                        owl_store::protocol::decode_chain_index(&bytes).map_err(|e| format!("{e}"))
                     });
                 match decoded {
                     Ok(i) => {
@@ -1806,11 +1754,11 @@ pub(crate) async fn into_running<D: DeviceClient>(
             }
             let kv_residents: Vec<_> = kv_entries
                 .iter()
-                .map(|(k, p, _)| owl_store::disk_resident(*k, stamp(p)))
+                .map(|(k, p, _)| owl_store::protocol::disk_resident(*k, stamp(p)))
                 .collect();
             let snap_residents: Vec<_> = snap_entries
                 .iter()
-                .map(|(k, p, _)| owl_store::disk_resident(*k, stamp(p)))
+                .map(|(k, p, _)| owl_store::protocol::disk_resident(*k, stamp(p)))
                 .collect();
 
             // **策略全在 store**：孤儿 → 叶链尾部分删（遇到分叉停手）
@@ -1915,7 +1863,9 @@ pub(crate) async fn into_running<D: DeviceClient>(
             // 用 tail ChainHash 派生稳定内部 id；请求进来后
             // `match_idle_session` 才能命中盘上的 C，admission 才会把它
             // 当可复用前缀而不是 cold。
-            let (restored, restore_skipped) = b.restore_disk_sessions(&idxs, &idx_stamps)?;
+            let (restored, restore_skipped, restored_seeds) =
+                b.restore_disk_sessions(&idxs, &idx_stamps)?;
+            restored_boundaries = restored_seeds;
             owl_shared::log_info!(
                 "store",
                 "boot 会话账恢复:{} 条（跳过 {restore_skipped}；盘上无 session_id，id 由 tail hash 派生）",
@@ -1927,7 +1877,7 @@ pub(crate) async fn into_running<D: DeviceClient>(
             // 盘是 cache，快照是加速面 —— 边界 KV 可能稍后才被 adopt/重建，
             // 先删只会丢掉可复用面。真正配对失守由召回路径兜底：
             // `reuse_face` 要求末块有快照且 KV 在场，恢复不了就 fresh 重算。
-            let (repaired, fixed) = b.reconcile_snapshot_layers(false)?;
+            let (repaired, fixed) = b.reconcile_snapshot_layers(false, &[])?;
             if repaired + fixed > 0 {
                 owl_shared::log_info!(
                     "store",
@@ -1995,8 +1945,45 @@ pub(crate) async fn into_running<D: DeviceClient>(
         }
         b
     };
-    // **V0/V1:计划与准入账交叉校验**（plan 投影必须与 StoreCore::open 的入参逐字一致）。
-    bank.attach_memory_plan(memory_plan.clone())?;
+    // **MoE 专家账**（2026-12-11；2026-12-23 归属 engine）：bank 是 loader 建的
+    // （只有它有源与槽），专家驻留账 + 换页审计由 engine 自己持有；Store 不再持账。
+    let mut moe_state = crate::mem::MoeState::default();
+    if let Some(m) = moe.as_ref() {
+        let c = moe_state.init(
+            m.layers,
+            m.experts,
+            m.slots,
+            m.expert_bytes,
+            &m.placement,
+        )?;
+        // **开审计账**（`[probes] moe_audit`；只在编了 `moe-audit` 时存在）。
+        #[cfg(feature = "moe-audit")]
+        if cfg.knobs.probes.moe_audit {
+            moe_state.open_audit(4096);
+        }
+        owl_shared::log_info!(
+            "boot",
+            "[moe-ledger] 层 {} × E{} / K{} · 单专家 {:.2}MiB ‖ 显存 {} 个 = {:.1}MiB · host {} 个 = {:.1}MiB · 槽 {}/{}",
+            m.layers,
+            m.experts,
+            m.slots,
+            m.expert_bytes as f64 / 1048576.0,
+            c.device_experts,
+            c.device_bytes as f64 / 1048576.0,
+            c.host_experts,
+            c.host_bytes as f64 / 1048576.0,
+            c.slots_used,
+            c.slots_total,
+        );
+        owl_shared::log_info!(
+            "boot",
+            "[moe-ledger] 实测 bank 字节：显存 {:.1}MiB / host {:.1}MiB（槽账按单专家均值折算 {:.1}/{:.1}MiB，差异=层间不等长与 MTP 层）",
+            m.device_bytes as f64 / 1048576.0,
+            m.host_bytes as f64 / 1048576.0,
+            c.device_bytes as f64 / 1048576.0,
+            c.host_bytes as f64 / 1048576.0,
+        );
+    }
 
     // **KV 前缀复用的 boot 门**（2026-12-13 §42）：混合模型（GDN/PLE 逐槽状态）
     // 的复用**必须有状态快照** —— 命中点要恢复 GDN conv/rec + PLE conv，否则
@@ -2131,6 +2118,16 @@ pub(crate) async fn into_running<D: DeviceClient>(
         cfg.knobs.snap_session_device_cap
     );
 
+    let index_geom = if cfg.knobs.index_probe {
+        // B 轴索引几何:层 = 全注意力层数,头 = KV 头数,dim = head_dim
+        Some((
+            dev.pool.geom.dims.hd,
+            dev.pool.kvs().len(),
+            dev.pool.geom.dims.hkv,
+        ))
+    } else {
+        None
+    };
     let boot = crate::engine::BootCtx {
         probes: cfg.knobs.probes,
         tok: tokenizer,
@@ -2138,12 +2135,39 @@ pub(crate) async fn into_running<D: DeviceClient>(
         cfg,
         seq: BOOT_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1,
     };
+    let kvmem_index = if let Some((dim, layers, kv_heads)) = index_geom {
+        let ix = crate::kvmem::MeanKIndex::new(dim, layers, kv_heads)?;
+        owl_shared::log_info!(
+            "boot",
+            "选择层索引:采集开(dim={} 层={} KV 头={};每块 {}B)",
+            dim,
+            layers,
+            kv_heads,
+            ix.block_bytes()
+        );
+        Some(ix)
+    } else {
+        None
+    };
     // 草稿 ring 标签账：行数 = GDN 行容量（与 `gdn.gdn_slots` 同源）
     let gdn_rows = dev.pool.geom.gdn_slots;
     Ok(Engine {
         boot,
         ingress: crate::sched::turn::TurnLedger::new(),
         store: bank,
+        kvmem_index,
+        moe_state,
+        session_runtime: {
+            let mut rt = crate::session_state::SessionRuntimeStore::default();
+            for (sid, tokens, boundary) in restored_boundaries {
+                rt.set_tokens(sid, tokens);
+                rt.set_prompt_boundary(sid, boundary);
+            }
+            rt
+        },
+        admission_gate: crate::admission_gate::AdmissionGate::default(),
+        memory_plan: Some(memory_plan),
+        vram_budget,
         draft_ring: crate::spec::DraftRuntime::new(gdn_rows),
         pending_out: None,
         pending_unlinks: crate::mem::PendingUnlinks::new(),
@@ -3616,7 +3640,7 @@ pub(crate) async fn boot_rank<D: DeviceClient + 'static>(
     // **每 turn 工作集派生**(唯一产地;对外一个 token 数 ⇒ 内部三件)。
     // 位置 = 装配期(页几何已知)、**与虚拟化档无关** —— 诊断档(只跑选择器
     // 读数)也要同一口径,否则配置写了 token 却被静默忽略。
-    let ws = owl_store::plan_boot_workspace(owl_store::BootWorkspaceFacts {
+    let ws = crate::kvmem::plan_boot_workspace(crate::kvmem::BootWorkspaceFacts {
         workspace_tokens: cfg.knobs.workspace_per_req,
         verify_view_tokens: cfg.knobs.verify_view_tokens,
         select_sink: cfg.knobs.select_sink,
@@ -3636,6 +3660,12 @@ pub(crate) async fn boot_rank<D: DeviceClient + 'static>(
         pool_tokens: plan.pool_tokens,
         ram_pool_mib: cfg.knobs.ram_pool_size,
     })?;
+    owl_shared::log_debug!(
+        "boot",
+        "workspace plan: pages={} bytes={}",
+        ws.workspace_pages,
+        ws.workspace_bytes
+    );
     cfg.knobs.select_sink = ws.select_sink;
     cfg.knobs.select_recent = ws.select_recent;
     cfg.knobs.select_blocks = ws.select_blocks;

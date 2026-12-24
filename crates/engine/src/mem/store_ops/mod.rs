@@ -46,19 +46,34 @@ impl<D: DeviceClient> Engine<D> {
         (driver_free, reserve_bytes)
     }
 
+    /// 会话生命周期入口：创建/取回资产账，并在 engine 运行态登记。
+    pub(crate) fn get_or_create_session(&mut self, id: Option<u64>) -> Result<u64> {
+        let sid = self.store.get_or_create(id)?;
+        self.session_runtime.ensure(sid, id.is_none());
+        Ok(sid)
+    }
+
     /// 显式关会话（客户端声明不再续；账本清票，块链归还账房）。
     pub fn close_session(&mut self, id: u64) -> Result<()> {
-        self.store.close(id)
+        self.store.close(id)?;
+        self.session_runtime.remove(id);
+        Ok(())
     }
 
     /// 会话账观测（已入 KV 的 token 数；None = 会话不存在）。
     pub fn session_len(&self, id: u64) -> Option<usize> {
-        self.store.session_view(id).ok().map(|s| s.tokens.len())
+        self.store
+            .session_view(id)
+            .ok()
+            .map(|_| self.session_runtime.tokens(id).len())
     }
 
     /// 会话 token 账（诊断/门面：prompt + 已生成，逐 token）。
     pub fn session_token_ids(&self, sid: u64) -> Option<Vec<u32>> {
-        self.store.session_view(sid).ok().map(|s| s.tokens.to_vec())
+        self.store
+            .session_view(sid)
+            .ok()
+            .map(|_| self.session_runtime.tokens(sid).to_vec())
     }
 
     /// store 报告面（三层 + 两个账域 + 保留/弹性/可动面）。
@@ -79,14 +94,14 @@ impl<D: DeviceClient> Engine<D> {
                 msg_snaps: a.msg_snaps,
                 msg_snap_roles: a.msg_snap_roles,
                 msg_snap_keys: a.msg_snap_keys,
-                local_chain: a.local_chain,
+                local_chain: self.session_runtime.local_chain(a.id),
                 last_use: a.last_use,
             })
             .collect()
     }
 
     /// KV 块账房报告（槽/缓存/宿主/搬运计数 + 可动面）。
-    pub fn kv_block_stats(&self) -> owl_store::KvBlockStats {
+    pub fn kv_block_stats(&self) -> owl_store::protocol::KvBlockStats {
         self.store.kv_block_stats()
     }
 }

@@ -1,4 +1,4 @@
-//! **选择层(B 轴;KVMem 式)纯逻辑核心** —— 索引 / 打分 / 选择 / 装配计划。
+//! **选择层(B 轴;KVMem 式)纯逻辑核心** —— 索引 / 打分 / 选择 / 装配计划。（自 owl-store 迁入）
 //!
 //! 依据:`docs/arch/kvmem-选择层-设计与施工.md`(B 轴卷)+ 设计卷 §29(论文精读)。
 //! 本模块**只做纯 host 逻辑**(零 I/O、零设备面)—— 与 `store` 的既有纪律一致:
@@ -21,10 +21,7 @@
 //! 执行(页表写、re-RoPE、gather/scatter 搬运)仍归 engine —— 与 store 卷 §21
 //! 的「store 不做 I/O,engine 编排」同一条律。
 
-mod ops;
-
-use crate::utils::error::{StoreError, StoreResult};
-use crate::utils::id::ChainHash;
+use owl_store::{ChainHash, StoreError, StoreResult};
 
 // ───────────────────────────── 索引(账) ─────────────────────────────
 

@@ -2,7 +2,7 @@
 //!
 //! 为什么在 store：决策跑在 GPU 内核里（性能最优，别搬），但"它为什么这么换、
 //! 换得对不对"必须能被人看见。**看见**这件事属于账房 —— 和专家分布账
-//! （[`crate::moe::MoeResidency`]）同屋：一个记"现在谁在哪"，一个记"它怎么动的"。
+//! （[`super::MoeResidency`]）同屋：一个记"现在谁在哪"，一个记"它怎么动的"。
 //!
 //! 边界：
 //! - **零 I/O、零设备**：只吃调用方喂进来的已观测事实（内核写在 host-mapped
@@ -28,7 +28,7 @@
 
 use std::collections::VecDeque;
 
-use crate::moe::{MoeCensus, MoeGeom};
+use super::{MoeCensus, MoeGeom};
 
 /// 换页事件的种类（与内核 `kind` 字一一对应；未知字单独一档，**不静默归并**）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,7 +149,7 @@ pub struct MoeAuditVerdict {
     pub hotspots_seen: bool,
 }
 
-/// **MoE 换页审计账**（store 侧唯一产地）。
+/// **MoE 换页审计账**（engine 侧唯一产地）。
 #[derive(Clone, Debug)]
 pub struct MoeAudit {
     geom: MoeGeom,

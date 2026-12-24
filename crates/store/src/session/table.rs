@@ -44,8 +44,6 @@ pub struct SessionAssets {
     pub msg_snap_roles: Vec<crate::SnapRole>,
     /// 与 `msg_snaps` 同序的快照键（`None` = 未拍/已逐出）
     pub msg_snap_keys: Vec<Option<crate::SnapKey>>,
-    /// 是否为 leave-gap 后的本地链（仅 turn 内）
-    pub local_chain: bool,
     /// LRU 触达时钟(越小越老；仅淘汰顺序用)。
     pub last_use: u64,
 }
@@ -58,6 +56,7 @@ pub struct SessionAssets {
 /// **不能大**：容差就是"认错对话"的窗口 —— 容差 ≥ chat 模板前缀长度时，
 /// 无关对话只靠模板前缀就能匹配上（2026-11-16 真机故障形态：每个请求都
 /// 命中 MRU 会话，`cached_tokens` 报一个假 32）。
+#[cfg(test)]
 pub const MATCH_TAIL_TOLERANCE: usize = 4;
 
 /// **回缩（严格前缀）臂的尾部容差**（2026-12-03）。
@@ -73,8 +72,10 @@ pub const MATCH_TAIL_TOLERANCE: usize = 4;
 /// - 上限必须小：容差就是"认错对话"的窗口（见 [`MATCH_TAIL_TOLERANCE`] 注）。
 ///   16 足以覆盖模板收尾（`\n<|im_end|><|im_start|>assistant\n` + think 空块），
 ///   又远小于任何有区分度的用户内容。
+#[cfg(test)]
 pub const TRUNCATION_TAIL_TOLERANCE: usize = 16;
 
+#[cfg(test)]
 fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
@@ -178,9 +179,7 @@ impl SessionTable {
     /// 能挂多少会话只受**缓存面 + 宿主预算**约束(§2.3 的目标形态)。
     pub(crate) fn get_or_create(&mut self, id: Option<u64>) -> Result<(u64, &mut AgentSession)> {
         // **临时会话**（`id == None` = 客户端没给会话 id ⇒ 不会有下一轮）：
-        // turn 收尾要连草稿链一起还（草稿链不可按内容复用，留着只会把
-        // 单链容量的 MTP 页池吃干）。显式 id 的会话照旧跨 turn 保留。
-        let ephemeral = id.is_none();
+        // 该运行态事实归 engine（`SessionRuntimeStore`）；Store 这里只建资产账。
         let id = id.unwrap_or_else(|| {
             let id = self.next_id;
             self.next_id += 1;
@@ -191,11 +190,7 @@ impl SessionTable {
         // 已存在会话直接复用(不占新格;last_use 触达 = LRU 新鲜度);
         // 不存在则新建。两路同一条收口，无需二次查表。
         let next = self.next_id;
-        let s = self.sessions.entry(id).or_insert_with(|| {
-            let mut fresh = AgentSession::new(id, 0);
-            fresh.ephemeral = ephemeral;
-            fresh
-        });
+        let s = self.sessions.entry(id).or_insert_with(|| AgentSession::new(id, 0));
         s.last_use = tick;
         self.next_id = next.max(id + 1);
         Ok((id, s))
@@ -218,11 +213,14 @@ impl SessionTable {
     ///
     /// 返回 `(会话 id, 命中可见 token 数)`;`None` = 没有会话够格(调用方新建)。
     /// 匹配是**只读**的(不 touch `last_use`):"命中"只有引擎确认要续写时才成立。
+    #[cfg(test)]
     pub fn match_prefix(
         &self,
         prompt: &[u32],
         min_tokens: usize,
         busy: &std::collections::HashSet<u64>,
+        prompt_boundaries: &std::collections::HashMap<u64, usize>,
+        tokens_by_session: &std::collections::HashMap<u64, &[u32]>,
     ) -> Option<(u64, usize)> {
         if prompt.is_empty() {
             return None;
@@ -233,20 +231,24 @@ impl SessionTable {
             if busy.contains(&s.id) {
                 continue;
             }
+            let Some(tokens) = tokens_by_session.get(&s.id).copied() else {
+                continue;
+            };
             // 上界剪枝:(tokens 的可见长 ≤ tokens.len(),故它只是**上界**)
             // 连上界都赢不过现最佳就不必扫。取 `<` 而非 `<=`:平手仍可能
             // 靠 MRU 胜出。
             if let Some((_, bn, _, _)) = best {
-                if s.tokens.len().min(prompt.len()) < bn {
+                if tokens.len().min(prompt.len()) < bn {
                     continue;
                 }
             }
             // 参考长 = **上一轮 prompt 段**（不含生成段）。账不可信（未收口/
             // pad 坏）⇒ 该会话退出身份匹配，不猜一个数字。
-            let Some(ref_len) = s.prompt_visible_len() else {
+            let boundary = prompt_boundaries.get(&s.id).copied().unwrap_or(0);
+            let Some(ref_len) = s.prompt_visible_len(tokens, boundary) else {
                 continue;
             };
-            let n = s.common_prefix_text(prompt);
+            let n = s.common_prefix_text(tokens, prompt);
             // 短的一方必须被完整覆盖（接缝处允许 `MATCH_TAIL_TOLERANCE`）。
             //
             // **图像尾部例外**（2026-12-01）：GUI agent 每轮换截图时，图像内容
@@ -326,11 +328,14 @@ impl SessionTable {
     /// - 仍要求投影公共前缀**完整覆盖较短一方**，避免只靠系统提示撞车。
     ///
     /// 返回 `(会话 id, 文本投影公共前缀)`。
+    #[cfg(test)]
     pub fn match_prefix_text_only(
         &self,
         prompt: &[u32],
         min_tokens: usize,
         busy: &std::collections::HashSet<u64>,
+        prompt_boundaries: &std::collections::HashMap<u64, usize>,
+        tokens_by_session: &std::collections::HashMap<u64, &[u32]>,
     ) -> Option<(u64, usize)> {
         if prompt.is_empty() {
             return None;
@@ -340,7 +345,11 @@ impl SessionTable {
             if busy.contains(&s.id) || !s.img_spans.iter().any(|sp| sp.evict) {
                 continue;
             }
-            let Some(old) = s.visible_prompt_without_images() else {
+            let Some(tokens) = tokens_by_session.get(&s.id).copied() else {
+                continue;
+            };
+            let boundary = prompt_boundaries.get(&s.id).copied().unwrap_or(0);
+            let Some(old) = s.visible_prompt_without_images(tokens, boundary) else {
                 continue;
             };
             if old.is_empty() {
@@ -377,11 +386,6 @@ impl SessionTable {
         self.sessions.len()
     }
 
-    /// 会话表是否为空。
-    pub fn is_empty(&self) -> bool {
-        self.sessions.is_empty()
-    }
-
     /// 按 id 查会话账（不存在 = `None`；带错误的入口是
     /// [`Self::session`]/[`Self::session_mut`]）。
     pub fn get(&self, id: u64) -> Option<&AgentSession> {
@@ -405,13 +409,12 @@ impl SessionTable {
             .values()
             .map(|s| SessionAssets {
                 id: s.id,
-                history_len: s.tokens.len(),
+                history_len: s.history_len,
                 tail_snap: s.tail_snap,
                 tail_at: s.tail_at,
                 msg_snaps: s.msg_snaps.clone(),
                 msg_snap_roles: s.msg_snap_roles.clone(),
                 msg_snap_keys: s.msg_snap_keys.clone(),
-                local_chain: s.local_chain,
                 last_use: s.last_use,
             })
             .collect();
@@ -433,11 +436,18 @@ impl SessionTable {
 mod truncation_tests {
     use super::*;
 
-    fn session(tokens: Vec<u32>) -> AgentSession {
+    fn session(history_len: usize) -> AgentSession {
         let mut s = AgentSession::new(1, 0);
-        s.tokens = tokens;
-        s.prompt_boundary = s.tokens.len();
+        s.history_len = history_len;
         s
+    }
+
+    fn tokens_map(
+        tokens: &[u32],
+    ) -> std::collections::HashMap<u64, &[u32]> {
+        let mut m = std::collections::HashMap::new();
+        m.insert(1, tokens);
+        m
     }
 
     /// **回缩**：`A = a1 + a2` 之后来 `A' = a1`（模板尾巴差 9 token）必须认作同一会话。
@@ -450,12 +460,14 @@ mod truncation_tests {
         let mut full = a1.clone();
         full.extend(2000..2500); // a2
         let mut t = SessionTable::default();
-        t.sessions.insert(1, session(full.clone()));
+        t.sessions.insert(1, session(full.len()));
+        let tokens = tokens_map(&full);
+        let pb: std::collections::HashMap<u64, usize> = [(1, full.len())].into();
 
         // 新 prompt = a1 + 模板尾巴（9 枚不同的 token）
         let mut shrink = a1.clone();
         shrink.extend(9000..9009);
-        let hit = t.match_prefix(&shrink, 32, &Default::default());
+        let hit = t.match_prefix(&shrink, 32, &Default::default(), &pb, &tokens);
         assert_eq!(hit.map(|(_, n)| n), Some(a1.len()), "回缩必须认作同一会话");
 
         // 对照：内容里换掉尾部 40 token（真分叉）⇒ 不许认
@@ -463,7 +475,7 @@ mod truncation_tests {
         diverge.truncate(a1.len() - 40);
         diverge.extend(7000..7049);
         assert!(
-            t.match_prefix(&diverge, 32, &Default::default()).is_none(),
+            t.match_prefix(&diverge, 32, &Default::default(), &pb, &tokens).is_none(),
             "内容真分叉不得被模板容差放过"
         );
     }
@@ -475,12 +487,14 @@ mod truncation_tests {
         let mut full = a1.clone();
         full.extend(2000..2500);
         let mut t = SessionTable::default();
-        t.sessions.insert(1, session(full));
+        t.sessions.insert(1, session(full.len()));
+        let tokens = tokens_map(&full);
+        let pb: std::collections::HashMap<u64, usize> = [(1, full.len())].into();
 
         let mut other_tail = a1.clone();
         other_tail.extend(3000..3500); // a3：等长换尾
         assert!(
-            t.match_prefix(&other_tail, 32, &Default::default())
+            t.match_prefix(&other_tail, 32, &Default::default(), &pb, &tokens)
                 .is_none(),
             "换尾分叉不是同一会话"
         );

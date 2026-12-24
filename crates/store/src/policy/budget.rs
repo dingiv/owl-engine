@@ -8,53 +8,31 @@
 //!                ∧ #active_turn + 1 ≤ gdn_slots
 //! ```
 //!
-//! **A5.1 律**:`BudgetInputs` 的每一项都必须来自实测;缺项(0)在 `decompose` 里
+//! **A5.1 律**:整卡预算入参的每一项都必须来自实测;缺项(0)在 engine `VramBudget::decompose` 里
 //! 只允许"确实为 0 的项"(草稿池关/host 关),权重与运行底价为 0 = 分解失败。
 //! **例外 = 固定池档**(`kv_face_bytes > 0`):准入判据走池墙,卡级三项可以不实测
-//! (记 0,报告面由 [`VramBudget::card_measured`] 标出"未实测";绝不静默)。
+//! (记 0,报告面由 engine 的 `VramBudget::card_measured` 标出"未实测";绝不静默)。
 
 use crate::utils::error::{StoreError, StoreResult};
-use crate::tier::TierBudget;
 
-/// 预算输入(**全部为实测字节数**;设计卷 §2.2)。
+/// **Store 存储容量入参**（存储层几何/配额事实；整卡预算归 engine）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BudgetInputs {
-    /// 卡可用字节(实测 `cudaMemGetInfo` free,不是标称容量)。
-    pub v_card_bytes: usize,
-    /// 权重常驻(27B AWQ 实测 ≈17.5GB —— 账面 13.7GB,**2G 待审计**)。
-    pub weights_bytes: usize,
-    /// 运行底价:图 slab + warmup 瞬态 + **快照池** + 其它非池固定项。
-    /// boot 由 [`crate::pool::plan::MemoryPlan::to_budget_inputs`] 从固定项投影,
-    /// 不再用两次 `live_bytes()` 的残差反推。
-    pub runtime_floor_bytes: usize,
-    /// 草稿池(MTP/DFlash2;关 = 0。按 `pool_tokens` 全额预留,是第二主池)。
-    pub draft_pool_bytes: usize,
-    /// **每活跃 turn** 的 GDN 行(27B:48 层 × 3.38MB ≈ 162MB)。
-    pub gdn_row_bytes: usize,
-    /// 每 token KV 字节(27B:`k` = 32KiB fp8 / 64KiB f16)。
-    pub kv_bytes_per_token: usize,
-    /// **页宽(token/页)**。与 `kv_bytes_per_token` 合起来定义页字节
-    /// = `page_tokens × kv_bytes_per_token`(`StoreCore::open` 与 KV 块账房几何交叉校验)。
-    ///
-    /// 为什么进预算入参(A7 收口,2026-10-19):准入地板与池下限算式必须是
-    /// **同一把尺** —— 块表/池容量都按页粒度走(`div_ceil(seq/page)`),
-    /// 地板若按字节算,页宽或布局一变就会“各说各话”。
+pub struct StorageCapacity {
+    /// 页宽（token/页）。
     pub page_tokens: usize,
-    /// host 层上限(0 = 关层;要求 C4 显式配置)。
+    /// 每 token KV 字节。
+    pub kv_bytes_per_token: usize,
+    /// host 层上限（0 = 关层）。
     pub host_bytes: usize,
-    /// 磁盘层上限(0 = 关层)。
+    /// 磁盘层上限（0 = 关层）。
     pub disk_bytes: usize,
-    /// **预分配的设备 KV 面**(池字节;设计卷 §23.2)。
-    ///
-    /// `> 0` = **固定池档**:设备 KV 在 boot 预分配完,准入按池墙判(§2.3 的
-    /// `Σ N_j·k + N_i·k + 缓存 ≤ pool·k`);`0` = **动态池档**:按卡级余量
-    /// `V_avail` 判(§2.4 式,池随请求增长)。
-    pub kv_face_bytes: usize,
+    /// 每活跃 turn 的 GDN 行字节。
+    pub gdn_row_bytes: usize,
 }
 
 /// per-turn 预算诉求 = **KVMem 式损失的耐受度**(设计卷 §2.4)。
 ///
-/// **单位 = 页**(页宽由 `BudgetInputs::page_tokens` 定义) —— A7 收口
+/// **单位 = 页**(页宽由 `StorageCapacity::page_tokens` 定义) —— A7 收口
 /// (2026-10-19):旧版是 `Bytes`,与块表/池容量的页口径各算一套;现在地板
 /// 与池下限/(链增长)共用同一把尺。字节只在**报告面**由 `floor_bytes` 派生。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,119 +78,6 @@ impl TurnFloor {
     }
 }
 
-/// 卡级预算分解结果。
-#[derive(Clone, Copy, Debug)]
-pub struct VramBudget {
-    inputs: BudgetInputs,
-    /// 本档允许的活跃 turn 上限(boot 旋钮;硬天花板)。
-    gdn_slots: usize,
-}
-
-impl VramBudget {
-    /// 分解(唯一入口)。
-    ///
-    /// 失败条件(A5.1 响亮拒):权重或运行底价为 0(说明没有实测数字)、
-    /// `gdn_slots == 0`、或按上限满编的活跃 turn 行都放不下。
-    pub fn decompose(inputs: BudgetInputs, gdn_slots: usize) -> StoreResult<Self> {
-        if inputs.kv_bytes_per_token == 0 {
-            return Err(StoreError::Budget("每 token KV 字节为 0".into()));
-        }
-        if inputs.page_tokens == 0 {
-            return Err(StoreError::Budget(
-                "页宽(page_tokens)为 0(地板/池下限无从按页对齐)".into(),
-            ));
-        }
-        if gdn_slots == 0 {
-            return Err(StoreError::Budget(
-                "gdn_slots = 0(没有任何 turn 能跑)".into(),
-            ));
-        }
-        // 固定池档(池已预分配)⇒ 准入判据不看卡级三项 ⇒ 允许未实测(记 0 + 标记);
-        // 动态池档 ⇒ 卡级三项是判据本身,缺项 = 分解失败(A5.1)。
-        let fixed_pool = inputs.kv_face_bytes > 0;
-        let card_measured = inputs.weights_bytes > 0 && inputs.runtime_floor_bytes > 0;
-        if !card_measured && !fixed_pool {
-            let miss = if inputs.weights_bytes == 0 {
-                "权重字节"
-            } else {
-                "运行底价"
-            };
-            return Err(StoreError::Budget(format!(
-                "{miss}为 0(缺实测数字,禁进预算式;动态池档无池面兜底)"
-            )));
-        }
-        let rows = inputs
-            .gdn_row_bytes
-            .checked_mul(gdn_slots)
-            .ok_or_else(|| StoreError::Budget("GDN 行预算溢出".into()))?;
-        let fixed = inputs
-            .weights_bytes
-            .checked_add(inputs.runtime_floor_bytes)
-            .and_then(|v| v.checked_add(rows))
-            .and_then(|v| v.checked_add(inputs.draft_pool_bytes))
-            .ok_or_else(|| StoreError::Budget("固定面预算溢出".into()))?;
-        if card_measured && fixed >= inputs.v_card_bytes {
-            return Err(StoreError::Budget(format!(
-                "固定面 {fixed} ≥ 卡可用 {}:装不下权重+底价+{}×{}MB 行+草稿",
-                inputs.v_card_bytes,
-                gdn_slots,
-                inputs.gdn_row_bytes / (1 << 20)
-            )));
-        }
-        Ok(Self { inputs, gdn_slots })
-    }
-
-    /// 卡级三项(`v_card`/权重/底价)是否实测。固定池档允许缺项 —— 缺了不是
-    /// "没这回事",而是**这个档的准入不依赖它**;报告面与日志必须区分。
-    #[allow(dead_code)] // 报告/测试面 API；当前由单测钉住
-    pub fn card_measured(&self) -> bool {
-        self.inputs.weights_bytes > 0 && self.inputs.runtime_floor_bytes > 0
-    }
-
-    /// **准入判据面**(唯一产地;设计卷 §23.2):固定池档 = 预分配池;动态池档 = 卡级余量。
-    pub fn face_bytes(&self) -> usize {
-        if self.inputs.kv_face_bytes > 0 {
-            self.inputs.kv_face_bytes
-        } else {
-            self.v_avail_bytes()
-        }
-    }
-
-    /// 当前档位下,满编活跃 turn 时留给 KV 的字节(= 容量线①的分子)。
-    pub fn v_avail_bytes(&self) -> usize {
-        self.inputs
-            .v_card_bytes
-            .saturating_sub(self.inputs.weights_bytes)
-            .saturating_sub(self.inputs.runtime_floor_bytes)
-            .saturating_sub(self.inputs.gdn_row_bytes.saturating_mul(self.gdn_slots))
-            .saturating_sub(self.inputs.draft_pool_bytes)
-    }
-
-    /// 容量线①:`N*` = 当前档位下**dense 全量**能放下的最大 token 数。
-    #[allow(dead_code)] // 预算报告/单测 API
-    pub fn kv_tokens_capacity(&self) -> usize {
-        self.v_avail_bytes() / self.inputs.kv_bytes_per_token.max(1)
-    }
-
-    /// 输入(报告/断言用)。
-    pub fn inputs(&self) -> BudgetInputs {
-        self.inputs
-    }
-
-    /// 活跃 turn 上限(硬天花板)。
-    pub fn gdn_slots(&self) -> usize {
-        self.gdn_slots
-    }
-
-    /// 三层预算(交给 `TierLedger`)。
-    pub fn tier_budget(&self) -> TierBudget {
-        TierBudget {
-            host_bytes: self.inputs.host_bytes,
-            disk_bytes: self.inputs.disk_bytes,
-        }
-    }
-}
-
 /// 活跃 turn 的在飞占用(准入面的状态;方法自肃,只改自身)。
 ///
 /// 四个面(§23.2 拆分规则):
@@ -251,7 +116,7 @@ impl Admission {
         Self::default()
     }
 
-    /// 登记一个活跃 turn(准入前置:调用方必须先用 [`check_admission`] 判过)。
+    /// 登记一个活跃 turn(准入前置:engine 已用整卡预算判过)。
     pub fn admit(
         &mut self,
         turn: u64,
@@ -447,87 +312,6 @@ pub enum AdmissionVerdict {
         reason: String,
     },
 }
-
-/// 准入判据(自由函数:I/O 与判定分离;`Admission` 只提供状态)。
-///
-/// 判据顺序(设计卷 §2.4 准入式):
-/// ① 并发天花板(`gdn_slots`)→ ② 直接地板能否放下(含驱逐面)→
-/// ③ `Strict` 时还需"全量在卡"(不满足即拒/排队)。
-pub fn check_admission(
-    budget: &VramBudget,
-    admission: &Admission,
-    floor: TurnFloor,
-    ctx_tokens: usize,
-    evictable_bytes: usize,
-    on_full: crate::policy::QueuePolicy,
-) -> AdmissionVerdict {
-    let inp = budget.inputs();
-    if admission.active_turns() >= budget.gdn_slots() {
-        let reason = format!(
-            "活跃 turn 已达天花板({}/{})",
-            admission.active_turns(),
-            budget.gdn_slots()
-        );
-        return verdict_for_full(on_full, reason);
-    }
-    let floor_bytes = floor.floor_bytes(ctx_tokens, inp.page_tokens, inp.kv_bytes_per_token);
-    let ctx_pages = ctx_tokens.div_ceil(inp.page_tokens.max(1));
-    // 已用 = 保留面 + 会话持有面 + 弹性面 + 缓存面;固定面(权重/底价/行/草稿)已从 V_avail 扣掉
-    let committed = admission.reserved_bytes()
-        + admission.session_held_bytes()
-        + admission.elastic_bytes()
-        + admission.cache_bytes();
-    // 判据面 = 固定池档的池墙 / 动态池档的卡级余量(§23.2,一产地)
-    let face = budget.face_bytes();
-    if committed.saturating_add(floor_bytes) <= face {
-        // 地板放得下。`Strict` 的语义已由 `floor_pages = ctx 页数` 直接兑现
-        // (A7:不再需要“精确 ctx 字节 > 地板”的二次判定 —— 两者同源)。
-        return AdmissionVerdict::Admit { floor_bytes };
-    }
-    let short = (committed + floor_bytes).saturating_sub(face);
-    if evictable_bytes >= short {
-        return AdmissionVerdict::EvictThen {
-            floor_bytes,
-            need_bytes: short,
-        };
-    }
-    let pages = floor.floor_pages(ctx_tokens, inp.page_tokens);
-    let reason = if floor.is_strict() {
-        format!(
-            "Strict turn(零耐受)显存不足:需 {pages} 页(={floor_bytes} 字节,ctx {ctx_tokens} tok = {ctx_pages} 页,欠 {short}),可驱逐面仅 {evictable_bytes}"
-        )
-    } else {
-        format!(
-            "显存不足:需 {pages} 页(={floor_bytes} 字节,ctx {ctx_tokens} tok,欠 {short}),可驱逐面仅 {evictable_bytes}"
-        )
-    };
-    if floor.is_strict() {
-        // 零耐受:不许降级 ⇒ 拒(或按策略排队)
-        verdict_for_full(on_full, reason)
-    } else {
-        // 有耐受:把地板压到"能给的量",并把差额推给三层(下限 = 0)
-        let grantable = face.saturating_sub(committed);
-        if grantable == 0 {
-            return verdict_for_full(on_full, reason);
-        }
-        AdmissionVerdict::Admit {
-            floor_bytes: grantable,
-        }
-    }
-}
-
-pub(crate) fn verdict_for_full(
-    on_full: crate::policy::QueuePolicy,
-    reason: String,
-) -> AdmissionVerdict {
-    match on_full {
-        crate::policy::QueuePolicy::Reject => AdmissionVerdict::Reject { reason },
-        crate::policy::QueuePolicy::Queue { max_wait_ms } => AdmissionVerdict::Queue {
-            reason: format!("{reason}(排队 ≤{max_wait_ms}ms 等待释放)"),
-        },
-    }
-}
-
 
 // ───────────────────────── 池容量纯算式 ─────────────────────────
 
@@ -827,116 +611,6 @@ mod pool_tests {
         assert!(t.explain().contains("草稿ring"));
     }
 
-    /// 固定项从 `PoolFixedTerms` 投影到 `MemoryPlan/BudgetInputs` 时不得重算/漏算。
-    #[test]
-    fn fixed_terms_match_memory_plan_projection() {
-        use crate::pool::plan::{
-            CardPlan, ComponentId, MemComponent, MemoryPlan, PlanPolicy, PlanSource, PoolPlan,
-            TierPlan,
-        };
-        use crate::tier::{Owner, Tier};
-
-        let terms = PoolFixedTerms::from_inputs(PoolFixedInputs {
-            gdn_layers: 2,
-            gdn_slots: 3,
-            gdn_slot_elems: 5,
-            gdn_elem_bytes: 4,
-            snap_device_slots: 2,
-            draft_ring_bytes: 100,
-            spec_snapshot: true,
-            replay_snapshot: true,
-        });
-        let graph = 2 << 20;
-        let fixed = vec![
-            MemComponent::new(
-                ComponentId::Weights,
-                1 << 30,
-                PlanSource::Measured,
-                Tier::Gpu,
-                Owner::System,
-            ),
-            MemComponent::new(
-                ComponentId::GdnGrid,
-                terms.gdn_grid,
-                PlanSource::Measured,
-                Tier::Gpu,
-                Owner::System,
-            ),
-            MemComponent::new(
-                ComponentId::GdnSnapshots,
-                terms.gdn_snap,
-                PlanSource::Measured,
-                Tier::Gpu,
-                Owner::Cache,
-            ),
-            MemComponent::new(
-                ComponentId::SpecSnapshots,
-                terms.spec_snap,
-                PlanSource::Measured,
-                Tier::Gpu,
-                Owner::Cache,
-            ),
-            MemComponent::new(
-                ComponentId::ReplaySnapshots,
-                terms.replay_snap,
-                PlanSource::Measured,
-                Tier::Gpu,
-                Owner::Cache,
-            ),
-            MemComponent::new(
-                ComponentId::GraphSlab,
-                graph,
-                PlanSource::Conservative,
-                Tier::Gpu,
-                Owner::System,
-            ),
-            MemComponent::new(
-                ComponentId::DraftPool,
-                terms.draft_ring,
-                PlanSource::Measured,
-                Tier::Gpu,
-                Owner::System,
-            ),
-        ];
-        let plan = MemoryPlan::new(
-            0,
-            CardPlan {
-                total_bytes: 24 << 30,
-                free_at_boot_bytes: 16 << 30,
-                reserve_bytes: 1 << 30,
-            },
-            fixed,
-            PoolPlan {
-                pages: 4,
-                page_tokens: 32,
-                tokens: 128,
-                per_token_bytes: 32 << 10,
-                block_bytes: 1 << 20,
-                bytes: 4 << 20,
-                gdn_slots: 3,
-                gdn_row_bytes: terms.gdn_grid / 3,
-            },
-            TierPlan::default(),
-            PlanPolicy { fixed_pool: true },
-        )
-        .expect("plan");
-        let inp = plan.to_budget_inputs().expect("projection");
-        assert_eq!(inp.weights_bytes, 1 << 30);
-        assert_eq!(inp.gdn_row_bytes * 3, terms.gdn_grid);
-        assert_eq!(inp.draft_pool_bytes, terms.draft_ring);
-        assert_eq!(
-            inp.runtime_floor_bytes,
-            terms.gdn_snap + terms.spec_snap + terms.replay_snap + graph
-        );
-        assert_eq!(
-            inp.weights_bytes
-                + inp.runtime_floor_bytes
-                + inp.draft_pool_bytes
-                + inp.gdn_row_bytes * 3,
-            plan.fixed_bytes()
-        );
-    }
-
     #[test]
     fn zero_per_token_is_rejected() {
         let mut i = inputs();
@@ -949,125 +623,7 @@ mod pool_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::policy::QueuePolicy;
 
-    fn budget(max_turns: usize) -> VramBudget {
-        // 24G 卡档:卡 25.0GB 可用;权重 17.5GB;底价 2.0GB;行 162MB;fp8 k=32KiB;草稿 0
-        let inp = BudgetInputs {
-            v_card_bytes: 25_000_000_000,
-            weights_bytes: 17_500_000_000,
-            runtime_floor_bytes: 2_000_000_000,
-            draft_pool_bytes: 0,
-            gdn_row_bytes: 162_000_000,
-            kv_bytes_per_token: 32 * 1024,
-            page_tokens: 32,
-            host_bytes: 16 << 30,
-            disk_bytes: 0,
-            kv_face_bytes: 0,
-        };
-        VramBudget::decompose(inp, max_turns).expect("分解")
-    }
-
-    /// **固定池档**:池已预分配 ⇒ 准入按池墙判;卡级三项未实测也允许装配
-    /// (但报告面必须能看见 —— `card_measured() == false`)。
-    fn pool_budget(max_turns: usize, face: usize) -> VramBudget {
-        let inp = BudgetInputs {
-            v_card_bytes: 0,
-            weights_bytes: 0,
-            runtime_floor_bytes: 0,
-            draft_pool_bytes: 0,
-            gdn_row_bytes: 1,
-            kv_bytes_per_token: 32 * 1024,
-            page_tokens: 32,
-            host_bytes: 0,
-            disk_bytes: 0,
-            kv_face_bytes: face,
-        };
-        VramBudget::decompose(inp, max_turns).expect("固定池档装配")
-    }
-
-    #[test]
-    fn decompose_rejects_missing_measurements() {
-        let inp = BudgetInputs {
-            v_card_bytes: 25_000_000_000,
-            weights_bytes: 0, // 没实测
-            runtime_floor_bytes: 1,
-            draft_pool_bytes: 0,
-            gdn_row_bytes: 1,
-            kv_bytes_per_token: 1,
-            page_tokens: 32,
-            host_bytes: 0,
-            disk_bytes: 0,
-            kv_face_bytes: 0, // 也没有池面兑底 ⇒ 必须拒
-        };
-        assert!(matches!(
-            VramBudget::decompose(inp, 1),
-            Err(StoreError::Budget(_))
-        ));
-    }
-
-    #[test]
-    fn fixed_pool_absorbs_unmeasured_card_but_says_so() {
-        let b = pool_budget(1, 1 << 20);
-        assert!(!b.card_measured(), "未实测必须可查（不许静默）");
-        assert_eq!(b.face_bytes(), 1 << 20, "判据面 = 池");
-        assert_eq!(b.v_avail_bytes(), 0, "卡级余量确实为 0（没实测）");
-    }
-
-    #[test]
-    fn pool_face_is_the_admission_wall() {
-        let b = pool_budget(2, 4 << 20); // 池 4MiB；k=32KiB ⇒ 128 tok 容量
-        let a = Admission::new();
-        // 128 tok × 32KiB = 4MiB ⇒ 刚好装下
-        assert!(matches!(
-            check_admission(&b, &a, TurnFloor::Strict, 128, 0, QueuePolicy::Reject),
-            AdmissionVerdict::Admit { .. }
-        ));
-        // 129 tok ⇒ 超池 ⇒ 响亮拒（卡级 v_avail=0 时不误报 Admit）
-        match check_admission(&b, &a, TurnFloor::Strict, 129, 0, QueuePolicy::Reject) {
-            AdmissionVerdict::Reject { reason } => assert!(reason.contains("Strict"), "{reason}"),
-            other => panic!("应拒，得 {other:?}"),
-        }
-        // 可动面够 ⇒ 先腾后进
-        let mut a2 = Admission::new();
-        a2.set_cache_bytes(4 << 20); // 池满（全在缓存面）
-        let v = check_admission(
-            &b,
-            &a2,
-            TurnFloor::Strict,
-            128,
-            4 << 20,
-            QueuePolicy::Reject,
-        );
-        match v {
-            AdmissionVerdict::EvictThen { need_bytes, .. } => assert_eq!(need_bytes, 4 << 20),
-            other => panic!("应先腾后进，得 {other:?}"),
-        }
-    }
-
-    #[test]
-    fn committed_is_exactly_pool_occupancy() {
-        // §23.2 拆分规则:reserved(活跃实占) + cache(其余池实占) = 池实占
-        let b = pool_budget(2, 8 << 20);
-        let mut a = Admission::new();
-        a.admit(1, 0, 0).expect("登记");
-        a.set_floor(1, 2 << 20).expect("实占更新");
-        a.set_cache_bytes(3 << 20);
-        assert_eq!(a.reserved_bytes(), 2 << 20);
-        assert_eq!(a.cache_bytes(), 3 << 20);
-        // 池 8MiB，已 commit 5MiB ⇒ 再要 3MiB 刚好；要 3MiB+1 就超
-        assert!(matches!(
-            check_admission(&b, &a, TurnFloor::Strict, 96, 0, QueuePolicy::Reject),
-            AdmissionVerdict::Admit { .. }
-        ));
-        assert!(matches!(
-            check_admission(&b, &a, TurnFloor::Strict, 97, 0, QueuePolicy::Reject),
-            AdmissionVerdict::Reject { .. }
-        ));
-    }
-
-    /// `commit_admission` 后、第一次 `sync_pool_account` 前：新 turn 还没有
-    /// 槽号并集，但它的 floor 必须立刻计入保留面（否则同拍 plan 重复放人）。
     #[test]
     fn unassigned_turn_floor_counts_before_slots() {
         let mut a = Admission::new();
@@ -1078,115 +634,6 @@ mod tests {
     }
 
     #[test]
-    fn v_avail_and_capacity_match_hand_math() {
-        let b = budget(2);
-        // 25.0 − 17.5 − 2.0 − 2×0.162 = 5.176GB
-        assert_eq!(
-            b.v_avail_bytes(),
-            25_000_000_000 - 17_500_000_000 - 2_000_000_000 - 324_000_000
-        );
-        // N* = 5.176GB / 32KiB ≈ 157k tok
-        let n_star = b.kv_tokens_capacity();
-        assert!((150_000..165_000).contains(&n_star), "N* = {n_star}");
-    }
-
-    /// **A7 收口(2026-10-19)**:地板是**页口径** —— 与链增长/池下限同一把尺。
-    #[test]
-    fn floor_is_page_granular_and_capped() {
-        // 页 = 32 tok × 32KiB = 1 MiB
-        assert_eq!(
-            TurnFloor::Strict.floor_pages(100, 32),
-            4,
-            "100 tok 占 4 页(ceil)"
-        );
-        assert_eq!(
-            TurnFloor::Strict.floor_bytes(100, 32, 32 * 1024),
-            4 << 20,
-            "Strict = 整页粒度(不是精确 100 tok)"
-        );
-        assert_eq!(TurnFloor::Strict.floor_pages(96, 32), 3, "对齐不浪费页");
-        assert_eq!(TurnFloor::Pages(2).floor_pages(100, 32), 2);
-        assert_eq!(
-            TurnFloor::Pages(9).floor_pages(100, 32),
-            4,
-            "高于 ctx 页数 ⇒ 封顶到 ctx"
-        );
-        assert_eq!(
-            TurnFloor::Pages(0).floor_bytes(100, 32, 32 * 1024),
-            0,
-            "0 页 = 允许全量下沉(不是“未设”)"
-        );
-        assert_eq!(
-            TurnFloor::Pages(1).floor_bytes(0, 32, 32 * 1024),
-            0,
-            "零长 ctx = 零地板"
-        );
-    }
-
-    #[test]
-    fn decompose_rejects_zero_page_width() {
-        let mut inp = pool_budget(1, 1 << 20).inputs();
-        inp.page_tokens = 0;
-        assert!(matches!(
-            VramBudget::decompose(inp, 1),
-            Err(StoreError::Budget(_))
-        ));
-    }
-
-    #[test]
-    fn strict_turn_beyond_capacity_is_rejected_loudly() {
-        let b = budget(1);
-        let a = Admission::new();
-        // 262k × 32KiB = 8.59GB > v_avail(≈5.3GB)⇒ 零耐受只能拒
-        let v = check_admission(&b, &a, TurnFloor::Strict, 262_144, 0, QueuePolicy::Reject);
-        match v {
-            AdmissionVerdict::Reject { reason } => assert!(reason.contains("Strict"), "{reason}"),
-            other => panic!("应拒,得 {other:?}"),
-        }
-    }
-
-    #[test]
-    fn tolerant_turn_gets_grantable_floor() {
-        let b = budget(1);
-        let a = Admission::new();
-        // 地板只要 2.1GB(64K 执行视图)⇒ 放得下 ⇒ 准入
-        let floor = TurnFloor::Pages(64);
-        let v = check_admission(&b, &a, floor, 262_144, 0, QueuePolicy::Reject);
-        assert!(matches!(v, AdmissionVerdict::Admit { .. }), "得 {v:?}");
-    }
-
-    #[test]
-    fn tolerant_turn_is_squeezed_when_tight_but_never_below_available() {
-        let b = budget(2);
-        let mut a = Admission::new();
-        // 两个满编 turn 把 v_avail 吃掉
-        let v_avail = b.v_avail_bytes();
-        a.admit(1, v_avail, 0).expect("占满");
-        let v = check_admission(&b, &a, TurnFloor::Pages(1), 4096, 0, QueuePolicy::Reject);
-        // 剩余 0 ⇒ 拒(不会给出 0 字节地板假装成功)
-        assert!(matches!(v, AdmissionVerdict::Reject { .. }), "得 {v:?}");
-    }
-
-    #[test]
-    fn evictable_face_can_cover_the_gap() {
-        let b = budget(1);
-        let mut a = Admission::new();
-        let v_avail = b.v_avail_bytes();
-        a.set_cache_bytes(v_avail - (1 << 20)); // 缓存几乎占满
-        let v = check_admission(
-            &b,
-            &a,
-            TurnFloor::Pages(4),
-            8192,
-            8 << 20,
-            QueuePolicy::Reject,
-        );
-        assert!(matches!(v, AdmissionVerdict::EvictThen { .. }), "得 {v:?}");
-    }
-
-    /// **P0-3**:两个活跃 turn 共享前缀时,保留面按槽号并集计,
-    /// 第三个同尺寸 turn 不应因重复计数被误拒。
-    #[test]
     fn active_slots_missing_turn_does_not_set_width() {
         let mut a = Admission::new();
         assert!(a.set_active_slots(1, [1u32], 1 << 20).is_err());
@@ -1194,8 +641,21 @@ mod tests {
     }
 
     #[test]
+    fn floor_is_page_granular_and_capped() {
+        assert_eq!(TurnFloor::Strict.floor_pages(100, 32), 4);
+        assert_eq!(
+            TurnFloor::Strict.floor_bytes(100, 32, 32 * 1024),
+            4 << 20
+        );
+        assert_eq!(TurnFloor::Strict.floor_pages(96, 32), 3);
+        assert_eq!(TurnFloor::Pages(2).floor_pages(100, 32), 2);
+        assert_eq!(TurnFloor::Pages(9).floor_pages(100, 32), 4);
+        assert_eq!(TurnFloor::Pages(0).floor_bytes(100, 32, 32 * 1024), 0);
+        assert_eq!(TurnFloor::Pages(1).floor_bytes(0, 32, 32 * 1024), 0);
+    }
+
+    #[test]
     fn shared_prefix_is_counted_once() {
-        let b = pool_budget(3, 4 << 20); // 4MiB 池;1MiB/块
         let mut a = Admission::new();
         a.admit(1, 0, 0).expect("t1");
         a.admit(2, 0, 0).expect("t2");
@@ -1203,41 +663,7 @@ mod tests {
         a.set_active_slots(2, [1u32, 2, 3], 1 << 20)
             .expect("t2 slots");
         assert_eq!(a.reserved_bytes(), 3 << 20, "共享块只计一次");
-        // 第三 turn 1 块:3MiB + 1MiB = 4MiB,刚好准入(双计则会 5MiB 被拒)
-        assert!(matches!(
-            check_admission(&b, &a, TurnFloor::Strict, 32, 0, QueuePolicy::Reject),
-            AdmissionVerdict::Admit { .. }
-        ));
-        // 释放共享方之一,并集仍覆盖另一 turn 的全部块
         a.release(1).expect("release");
         assert_eq!(a.reserved_bytes(), 3 << 20);
-    }
-
-    #[test]
-    fn concurrency_ceiling_is_hard() {
-        let b = budget(1);
-        let mut a = Admission::new();
-        a.admit(1, 1 << 20, 0).expect("第一个");
-        let v = check_admission(
-            &b,
-            &a,
-            TurnFloor::Pages(1),
-            32,
-            1 << 30,
-            QueuePolicy::Reject,
-        );
-        match v {
-            AdmissionVerdict::Reject { reason } => assert!(reason.contains("天花板"), "{reason}"),
-            other => panic!("应拒,得 {other:?}"),
-        }
-        let q = check_admission(
-            &b,
-            &a,
-            TurnFloor::Pages(1),
-            32,
-            1 << 30,
-            QueuePolicy::Queue { max_wait_ms: 50 },
-        );
-        assert!(matches!(q, AdmissionVerdict::Queue { .. }), "得 {q:?}");
     }
 }

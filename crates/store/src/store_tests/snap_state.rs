@@ -8,9 +8,7 @@
 
 use owl_cpu::CpuFace;
 use owl_iface::contract::{DeviceClient, Dtype, HeapRegion, PinnedRegion, SwapDir};
-use crate::{
-    AdmissionPolicy, BlockClass, BudgetInputs, ChainHash, KvBlockConfig, PieceSpec, PoolLayout,
-    QueuePolicy, SnapDurability, SnapKey, SnapRole, StoreCore, StoreError, Tier,
+use crate::{ BlockClass, ChainHash, KvBlockConfig, PieceSpec, PoolLayout, SnapDurability, SnapKey, SnapRole, StorageCapacity, StoreCore, StoreError, Tier,
 };
 
 const ROW_BYTES: usize = 64; // 一条"行宽"(片步长)
@@ -34,17 +32,12 @@ async fn snap_pieces(face: &mut CpuFace, slots: usize) -> Vec<PieceSpec> {
 }
 
 fn core(host_bytes: usize) -> StoreCore {
-    let inputs = BudgetInputs {
-        v_card_bytes: 8 << 30,
-        weights_bytes: 1 << 30,
-        runtime_floor_bytes: 64 << 20,
-        draft_pool_bytes: 0,
-        gdn_row_bytes: 1 << 20,
-        kv_bytes_per_token: 32 * 1024,
+    let inputs = StorageCapacity {
         page_tokens: 32,
+        kv_bytes_per_token: 32 * 1024,
         host_bytes,
         disk_bytes: 0,
-        kv_face_bytes: 8 * (1 << 20),
+        gdn_row_bytes: 1 << 20,
     };
     let kv_cfg = KvBlockConfig {
         slots: 8,
@@ -62,7 +55,7 @@ fn core(host_bytes: usize) -> StoreCore {
     .into_shared_ledger();
     StoreCore::open(
         inputs,
-        AdmissionPolicy::new(2, QueuePolicy::Reject),
+        2,
         kv_cfg,
         cell,
     )

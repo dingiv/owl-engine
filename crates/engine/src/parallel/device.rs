@@ -6,7 +6,7 @@
 use super::*;
 use crate::engine::RankDev;
 use crate::sampling::concat_head_rows;
-use owl_store::{GenerationKind, generation_target_for};
+use crate::turn_admission::{GenerationKind, generation_target_for};
 use crate::spec::DraftHead as _;
 use crate::vision::VlmMergedCache;
 use owl_iface::contract::DeviceClient;
@@ -603,8 +603,8 @@ impl<D: DeviceClient> DeviceSet<D> {
         world: usize,
         dir: owl_iface::contract::SwapDir,
         pieces: &[Vec<owl_iface::contract::SwapPiece>],
-        table: owl_store::SlotTable,
-    ) -> Result<owl_store::SlotTable> {
+        table: owl_store::protocol::SlotTable,
+    ) -> Result<owl_store::protocol::SlotTable> {
         if pieces.len() != world {
             return Err(owl_iface::contract::ModelError::EngineInvariant {
                 what: format!(
@@ -647,7 +647,7 @@ impl<D: DeviceClient> DeviceSet<D> {
                     "宿主腿 swap({dir:?}) rank{p} 失败(engine 编排): {e}"
                 ))
             })?;
-            table = owl_store::SlotTable::reclaim(conn)?;
+            table = owl_store::protocol::SlotTable::reclaim(conn)?;
         }
         Ok(table)
     }
@@ -666,7 +666,7 @@ impl<D: DeviceClient> DeviceSet<D> {
         rank: usize,
         dir: owl_iface::contract::SwapDir,
         pieces: &[owl_iface::contract::SwapPiece],
-        table: owl_store::SlotTable,
+        table: owl_store::protocol::SlotTable,
     ) -> Result<owl_iface::contract::SwapWaiter> {
         let face = match rank {
             0 => self.dev.graphs.session.face_mut(),
@@ -690,7 +690,7 @@ impl<D: DeviceClient> DeviceSet<D> {
     pub(crate) fn swap_out_begin(
         &mut self,
         pieces: &[Vec<owl_iface::contract::SwapPiece>],
-        table: owl_store::SlotTable,
+        table: owl_store::protocol::SlotTable,
     ) -> Result<owl_iface::contract::SwapWaiter> {
         let w = self.dev.graphs.session.face_mut().swap_begin(
             owl_iface::contract::SwapDir::Out,

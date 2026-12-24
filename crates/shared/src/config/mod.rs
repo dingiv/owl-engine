@@ -1760,7 +1760,7 @@ pub struct KvmemCfg {
     /// **准入地板**(MiB;`None` = 跟随虚拟化姿态)。
     ///
     /// 语义 = "本 turn 至少要有多少 **KV 页**直接驻留在设备"
-    /// (`owl_store::TurnFloor::Pages`)。MiB 在装配期按**池页宽**换成页数
+    /// (`owl_store::protocol::TurnFloor::Pages`)。MiB 在装配期按**池页宽**换成页数
     /// (向上取整;与池下限算式同一把尺)。它决定**准入判据**:
     /// - `None` + 虚拟化开 ⇒ **0** = "只要工作集装得下就准入"(低显存档默认);
     /// - `None` + 虚拟化关 ⇒ **Strict** = 要全量 dense 放得下(旧行为);

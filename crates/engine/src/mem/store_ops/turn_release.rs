@@ -184,15 +184,34 @@ impl<D: DeviceClient> Engine<D> {
         // engine 只报本 turn 的完整事实，不再自己裁/拼会话数组后再交给 store 落账。
         let written = self.store.commit_written_prefix(
             act.session_id,
-            owl_store::WrittenPrefixCommit {
-                turn: act.id,
+            owl_store::protocol::WrittenPrefixCommit {
                 prompt_ids: &act.prompt_ids,
                 requested_written: raw_written,
                 positions: &act.positions,
+                msg_snaps: &act.msg_snaps,
+                msg_snap_roles: &act.msg_snap_roles,
+                msg_snap_keys: &act.msg_snap_keys,
                 img_spans: act.img_spans.clone(),
                 img_pads: act.img_pads.clone(),
             },
         )?;
+        let max_pos = if act.positions.len() >= written {
+            crate::session_state::max_pos_of(&act.positions[..written])
+        } else {
+            0
+        };
+        self.session_runtime.set_max_pos(act.session_id, max_pos);
+        let kept_positions = if act.positions.len() >= written {
+            act.positions[..written].to_vec()
+        } else {
+            Vec::new()
+        };
+        self.session_runtime
+            .set_tokens(act.session_id, act.prompt_ids[..written].to_vec());
+        self.session_runtime
+            .set_positions(act.session_id, kept_positions);
+        self.session_runtime
+            .set_prompt_boundary(act.session_id, written);
         if written != raw_written {
             owl_shared::log_debug!(
                 "prefix",
@@ -221,7 +240,6 @@ impl<D: DeviceClient> Engine<D> {
         if self.ingress.admit_wait().map(|(id, _)| id) == Some(t.id) {
             self.ingress.clear_admit_wait();
         }
-        self.store.note_turn_finished(t.id);
         self.close_admission(t.id);
     }
 }

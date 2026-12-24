@@ -4,7 +4,6 @@
 use crate::policy::budget::{
     PoolCapInputs, PoolFixedInputs, PoolFixedTerms, PoolTokenTerms, pool_cap_tokens,
 };
-use crate::pool::plan::auto_pool_tokens;
 use crate::utils::error::{StoreError, StoreResult};
 
 /// engine 上报的 boot 容量事实（只含机器/模型/配置实测与声明，不含容量策略）。
@@ -394,181 +393,67 @@ pub fn plan_boot_pool(f: BootPoolFacts) -> StoreResult<BootPoolPlan> {
     })
 }
 
-/// **boot 工作集/准入地板派生事实**（engine 只报配置与池实况）。
-#[derive(Clone, Copy, Debug)]
-pub struct BootWorkspaceFacts {
-    /// `[kvmem].workspace_per_req`（token）。
-    pub workspace_tokens: usize,
-    /// verify 视图 token 上限（0 = 跟随工作集）。
-    pub verify_view_tokens: usize,
-    /// 保底 sink 块数。
-    pub select_sink: usize,
-    /// 保底 recent 块数。
-    pub select_recent: usize,
-    /// sink token 配置（>0 时按页宽换算成块数）。
-    pub select_sink_tokens: usize,
-    /// recent token 配置。
-    pub select_recent_tokens: usize,
-    /// 分层抽样块数。
-    pub select_stratified: usize,
-    /// 诊断采样档（决定视图尾驻留宽度）。
-    pub coverage_probe: bool,
-    /// 召回节奏（chunk 数）。
-    pub recall_every: usize,
-    /// 显式准入地板 MiB（None = 工作集页数）。
-    pub dense_floor_mib: Option<u64>,
-    /// 是否开启 KVMem 虚拟化（非虚拟化档地板恒 Strict）。
-    pub virtualization: bool,
-    /// GDN 活跃并发格数。
-    pub gdn_slots: usize,
-    /// 已分配池页数（事实）。
-    pub pool_pages: usize,
-    /// 池页宽（token/页）。
-    pub pool_page_tokens: usize,
-    /// 实际 KV 单页字节（含 QSA 等实际布局，事实）。
-    pub page_bytes: usize,
-    /// prefill chunk token 数。
-    pub prefill_chunk: usize,
-    /// 池 token 口径值（日志/错误取证）。
-    pub pool_tokens: usize,
-    /// ram pool MiB（日志取证）。
-    pub ram_pool_mib: usize,
-}
-
-/// **boot 工作集/准入地板计划**（store 唯一派生；engine 只消费结果）。
-#[derive(Clone, Copy, Debug)]
-pub struct BootWorkspacePlan {
-    /// 换算后的 sink 块数。
-    pub select_sink: usize,
-    /// 换算后的 recent 块数。
-    pub select_recent: usize,
-    /// 召回预算总块数（含保底）。
-    pub select_blocks: usize,
-    /// 准入地板（页口径）。
-    pub dense_floor: crate::policy::budget::TurnFloor,
-    /// 每 turn 工作集页数。
-    pub workspace_pages: usize,
-    /// 每 turn 工作集字节。
-    pub workspace_bytes: usize,
-}
-
-/// **索引采集节奏（chunk 数；上限 4）**——与工作集驻留/池下限同源。
-pub fn index_cadence(recall_every: usize) -> usize {
-    recall_every.clamp(1, 4)
-}
-
-/// **boot 工作集/地板规划（store 唯一产地）**：把 workspace token/配置派生为
-/// 召回预算、准入地板、池下限校验，并产出可执行配置值；engine 不再计算。
-pub fn plan_boot_workspace(f: BootWorkspaceFacts) -> StoreResult<BootWorkspacePlan> {
-    let page = f.pool_page_tokens.max(1);
-    let ws_pages = f.workspace_tokens.div_ceil(page).max(1);
-    if f.verify_view_tokens > f.workspace_tokens {
-        return Err(StoreError::Budget(format!(
-            "boot: verify_view_tokens={} > workspace_per_req={} —— verify 只能裁剪、不能放大 decode 视图",
-            f.verify_view_tokens, f.workspace_tokens
-        )));
-    }
-    let select_sink = if f.select_sink_tokens > 0 {
-        f.select_sink_tokens.div_ceil(page)
-    } else {
-        f.select_sink
-    };
-    let select_recent = if f.select_recent_tokens > 0 {
-        f.select_recent_tokens.div_ceil(page)
-    } else {
-        f.select_recent
-    };
-    let keep = select_sink
-        .saturating_add(select_recent)
-        .saturating_add(f.select_stratified);
-    if ws_pages < keep {
-        return Err(StoreError::Budget(format!(
-            "boot: 每 turn 工作集不自洽 —— workspace_per_req={} tok = {} 页 < 保底\
-             (sink {} + recent {} + 分层 {} = {} 页);要么调大工作集,要么调小保底",
-            f.workspace_tokens, ws_pages, select_sink, select_recent, f.select_stratified, keep
-        )));
-    }
-    let select_blocks = ws_pages;
-    let page_bytes = f.page_bytes.max(1);
-    let ws_bytes = ws_pages.saturating_mul(page_bytes);
-    let dense_floor = if !f.virtualization {
-        crate::policy::budget::TurnFloor::Strict
-    } else if let Some(mib) = f.dense_floor_mib {
-        let bytes = (mib as usize).saturating_mul(1 << 20);
-        crate::policy::budget::TurnFloor::Pages(bytes.div_ceil(page_bytes))
-    } else {
-        crate::policy::budget::TurnFloor::Pages(ws_pages)
-    };
-    if let crate::policy::budget::TurnFloor::Pages(n) = dense_floor {
-        if n > ws_pages {
-            return Err(StoreError::Budget(format!(
-                "boot: dense_floor={n} 页 > 工作集 {ws_pages} 页 —— 地板/工作集配置自相矛盾；\
-                 调大 [kvmem].workspace_per_req 或调小 [kvmem].dense_floor_mib"
-            )));
+/// **自动池容量（并发感知；唯一产地）**。
+///
+/// 语义（`sessions = max_batch`）：
+/// - `sessions == 1`：池 = 单会话 ctx（逐字节旧行为；不扣瞬态）；
+/// - `sessions > 1`：池 = `min(cap − transient, seq × sessions)`；瞬态余量给
+///   prefill activation / 图 warmup / 内核惰性保留；
+/// - `seq > cap`：仅超卖档允许，池 = `cap − transient`（其余链块下沉）。
+///
+/// 返回 `(pool_tokens, overcommit_path)`。`Err` = 非超卖档连单请求都装不下
+/// （boot 应当响亮拒，不许静默缩 ctx）。
+pub(crate) fn auto_pool_tokens(
+    seq_tokens: usize,
+    sessions: usize,
+    cap_tokens: usize,
+    per_tok_bytes: usize,
+    transient_mb: u64,
+    overcommit: bool,
+) -> std::result::Result<(usize, bool), String> {
+    let sessions = sessions.max(1);
+    let per_tok = per_tok_bytes.max(1);
+    let transient_tok = (((transient_mb as usize) << 20) / per_tok).max(1);
+    if seq_tokens > cap_tokens {
+        if !overcommit {
+            return Err(format!(
+                "[store] 自动池装不下本档:max_context_length={}(+页对齐) > 预算可服务上限 ctx_max={}。\
+                 本档 per_tok={}B。修法:降 [runtime].max_context_length、降 per_tok\
+                 (池 fp8 / 减草稿池)、或开 [kvmem] 超卖(select_decode+select_partial+pool_overcommit)。",
+                seq_tokens, cap_tokens, per_tok_bytes
+            ));
         }
+        return Ok((cap_tokens.saturating_sub(transient_tok).max(1), true));
     }
-    let chunk_pages = f.prefill_chunk.div_ceil(page).max(1);
-    let index_cadence = index_cadence(f.recall_every);
-    let view_tail_pages = if f.coverage_probe {
-        chunk_pages.saturating_mul(f.recall_every.max(1))
-    } else {
-        chunk_pages
-    };
-    let index_tail_pages = chunk_pages.saturating_mul(index_cadence);
-    let resident_tail_pages = view_tail_pages.max(index_tail_pages);
-    let per_turn = ws_pages.max(1).saturating_add(resident_tail_pages);
-    let n_active = f.gdn_slots.max(1);
-    let need = per_turn.saturating_mul(n_active);
-    owl_shared::log_info!(
-        "turn-ws",
-        "每 turn 工作集 = {} tok = {} 页 = {} KiB(页 {} tok / {} KiB)⇒ \
-         常驻 {} 块 = 保底 sink {} + recent {} + 分层 {} + 召回 top-k {};准入地板 = {:?};\
-         池下限 = {} 并发 × (工作集 {} + 驻留尾 {} 页[视图 {} / 索引 {}] = {} 页) = {} 页(池 {} 页){}",
-        f.workspace_tokens, ws_pages, ws_bytes >> 10, f.pool_page_tokens, page_bytes >> 10,
-        ws_pages, select_sink, select_recent,
-        f.select_stratified.min(ws_pages.saturating_sub(select_sink + select_recent)),
-        ws_pages.saturating_sub(select_sink + select_recent + f.select_stratified.min(ws_pages.saturating_sub(select_sink + select_recent))),
-        dense_floor, n_active, ws_pages, resident_tail_pages, view_tail_pages, index_tail_pages,
-        per_turn, need, f.pool_pages,
-        if !f.virtualization { "(非虚拟化档:不做池下限校验)" } else if f.pool_pages >= need { " ✓" } else { " ✗" }
-    );
-    owl_shared::log_info!(
-        "turn-ws",
-        "verify 视图上限 = {} tok(0 = 跟随 workspace;只裁 verify,decode 不动)",
-        if f.verify_view_tokens == 0 { f.workspace_tokens } else { f.verify_view_tokens }
-    );
-    if f.virtualization && f.pool_pages < need {
-        return Err(StoreError::Budget(format!(
-            "boot: 设备池 {} 页装不下 {n_active} 并发 × {per_turn} 页 = {need} 页\
-             (每 turn = workspace_per_req {} tok = {} 页 + chunk {chunk_pages} 页;\
-              其中工作集由 sink {} + recent {} + top-k {} 组成);\
-             pool_tokens={} page={} —— 调大池 / 减工作集 / 降 gdn_slots\
-             (响亮拒:跑起来必 Exhausted)",
-            f.pool_pages, f.workspace_tokens, ws_pages, select_sink, select_recent, select_blocks,
-            f.pool_tokens, f.pool_page_tokens
-        )));
+    if sessions == 1 {
+        // **单会话同样要留瞬态**（2026-11-16）：以前直接返回 seq，池把
+        // cap 里属于 prefill 工作区的那一段也吃了 ⇒ 运行期 free 卡在
+        // reserve 上、工作区被拒发。现在与多会话同式：usable = cap − transient。
+        let usable = cap_tokens.saturating_sub(transient_tok);
+        if seq_tokens > usable {
+            if !overcommit {
+                return Err(format!(
+                    "[store] 自动池装不下单请求:max_context_length={} > cap−瞬态={} (cap={} / 瞬态 {} MiB = {} tok)。\
+                     修法:降 max_context_length、降 prefill_chunk、或开 [kvmem] 超卖。",
+                    seq_tokens, usable, cap_tokens, transient_mb, transient_tok
+                ));
+            }
+            return Ok((usable.max(1), true));
+        }
+        return Ok((seq_tokens, false));
     }
-    if f.virtualization {
-        let usable = f.pool_pages.saturating_mul(f.pool_page_tokens);
-        owl_shared::log_warn!(
-            "boot",
-            "KVMem 虚拟化档:**池 = {} tok / {} 页** vs 上下文 {} tok ⇒ 超卖 {:.2}×;\
-             并发上限 {} × 每 turn {} 页(工作集 {} tok=sink{}+recent{}+top-k{} + chunk {}) = {need} 页;\
-             每页 {} KiB;准入地板 = {:?} / turn;宿主 {} MiB",
-            usable, f.pool_pages, f.workspace_tokens,
-            f.workspace_tokens as f64 / usable.max(1) as f64,
-            n_active, per_turn, f.workspace_tokens, select_sink, select_recent, select_blocks,
-            chunk_pages, page_bytes / 1024, dense_floor, f.ram_pool_mib
-        );
+    let usable = cap_tokens.saturating_sub(transient_tok);
+    let target = seq_tokens.saturating_mul(sessions);
+    let pool = target.min(usable).max(1);
+    if pool < seq_tokens && !overcommit {
+        return Err(format!(
+            "[store] 并发自动池装不下单请求:max_context_length={} > cap−瞬态={} \
+             (cap={} / 瞬态 {} MiB = {} tok)。修法:降 max_context_length、\
+             降 `prefill_chunk`、或开 [kvmem] 超卖。",
+            seq_tokens, usable, cap_tokens, transient_mb, transient_tok
+        ));
     }
-    Ok(BootWorkspacePlan {
-        select_sink,
-        select_recent,
-        select_blocks,
-        dense_floor,
-        workspace_pages: ws_pages,
-        workspace_bytes: ws_bytes,
-    })
+    Ok((pool, false))
 }
 
 #[cfg(test)]
@@ -617,29 +502,6 @@ mod tests {
         }
     }
 
-    fn ws_facts() -> BootWorkspaceFacts {
-        BootWorkspaceFacts {
-            workspace_tokens: 640,
-            verify_view_tokens: 0,
-            select_sink: 2,
-            select_recent: 4,
-            select_sink_tokens: 0,
-            select_recent_tokens: 0,
-            select_stratified: 0,
-            coverage_probe: false,
-            recall_every: 1,
-            dense_floor_mib: None,
-            virtualization: true,
-            gdn_slots: 1,
-            pool_pages: 64,
-            pool_page_tokens: 32,
-            page_bytes: 1 << 20,
-            prefill_chunk: 512,
-            pool_tokens: 2048,
-            ram_pool_mib: 512,
-        }
-    }
-
     #[test]
     fn pool_auto_scales_with_sessions_and_rejects_without_overcommit() {
         let mut f = pool_facts();
@@ -662,26 +524,5 @@ mod tests {
         assert!(p.validate_shared_pages(p.pages()).is_ok());
         assert!(p.validate_shared_pages(p.pages() + 1).is_err());
         assert!(p.validate_shared_pages(0).is_err());
-    }
-
-    #[test]
-    fn workspace_plan_derives_blocks_floor_and_cadence() {
-        let p = plan_boot_workspace(ws_facts()).expect("ws");
-        assert_eq!(p.workspace_pages, 20);
-        assert_eq!(p.select_blocks, 20);
-        assert_eq!(p.dense_floor, crate::policy::budget::TurnFloor::Pages(20));
-        assert_eq!(index_cadence(16), 4);
-        let mut f = ws_facts();
-        f.dense_floor_mib = Some(2);
-        assert_eq!(
-            plan_boot_workspace(f).expect("ws").dense_floor,
-            crate::policy::budget::TurnFloor::Pages(2)
-        );
-        let mut f = ws_facts();
-        f.workspace_tokens = 64;
-        assert!(plan_boot_workspace(f).is_err(), "工作集 < 保底必须拒");
-        let mut f = ws_facts();
-        f.pool_pages = 2;
-        assert!(plan_boot_workspace(f).is_err(), "池下限必须拒");
     }
 }

@@ -1,5 +1,17 @@
 use super::*;
 
+fn pb_all(
+    tokens: &std::collections::HashMap<u64, Vec<u32>>,
+) -> std::collections::HashMap<u64, usize> {
+    tokens.iter().map(|(id, t)| (*id, t.len())).collect()
+}
+
+fn slices(
+    tokens: &std::collections::HashMap<u64, Vec<u32>>,
+) -> std::collections::HashMap<u64, &[u32]> {
+    tokens.iter().map(|(id, t)| (*id, t.as_slice())).collect()
+}
+
 /// T4 结案门(2026-10-15):显式 close 必须双链同还 —— MTP 链曾漏还
 /// (与 evict/burn 不对称,mtp 模式下显式关会话 = 页池泄漏)。
 fn plan(nb: usize, page: usize, mtp: bool, prefix_cache: bool) -> BankPlan {
@@ -96,17 +108,12 @@ fn bank_of(p: BankPlan) -> Store {
         }],
     });
     // 测试用预算:固定池档(池面 = 块字节 × 槽;准入按池墙判)
-    let inputs = crate::BudgetInputs {
-        v_card_bytes: 8 << 30,
-        weights_bytes: 1 << 30,
-        runtime_floor_bytes: 64 << 20,
-        draft_pool_bytes: 0,
-        gdn_row_bytes: 1 << 20,
-        kv_bytes_per_token: (p.block_bytes / p.page.max(1)).max(1),
+    let inputs = crate::StorageCapacity {
         page_tokens: p.page.max(1),
+        kv_bytes_per_token: (p.block_bytes / p.page.max(1)).max(1),
         host_bytes: p.host_bytes,
         disk_bytes: 0,
-        kv_face_bytes: p.nb * p.block_bytes,
+        gdn_row_bytes: 1 << 20,
     };
     let cell = (crate::TierBudget {
         host_bytes: inputs.host_bytes,
@@ -117,7 +124,6 @@ fn bank_of(p: BankPlan) -> Store {
         p,
         inputs,
         4,
-        owl_shared::config::AdmissionOnFullCfg::Reject,
         target,
         mtp,
         cell,
@@ -134,15 +140,10 @@ fn release_turn_table_keeps_history_guard() {
     // / BPE 接缝容差，4-token 短串整段都落在容差窗里，分叉不会被拒。
     let toks = [1u32, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
     let pos: Vec<[i32; 3]> = toks.iter().map(|t| [*t as i32; 3]).collect();
-    s.commit_turn(&toks, &[], &pos).expect("收口历史");
-    bank.release_turn_table(id).expect("释放设备表");
+    s.commit_turn(toks.len(), pos.len()).expect("收口历史");
+    bank.release_turn_table(id, false).expect("释放设备表");
     let s = bank.sessions.session(id).expect("会话仍在");
-    assert!(s.guard(&toks), "历史连续 ⇒ guard 真");
-    assert!(
-        !s.guard(&[1, 9, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]),
-        "历史中段分叉（容差窗外）⇒ guard 假"
-    );
-    assert_eq!(s.tokens.len(), 12, "tokens 历史不得被 release 清掉");
+    assert_eq!(s.history_len, 12, "历史长度不得被 release 清掉");
 }
 
 /// **段边界同步缺会话必须响亮拒**：不能把空槽集当成“该 turn 没有块”。
@@ -190,9 +191,8 @@ fn reset_session_for_rebuild_replaces_account() {
     let (id, s) = bank.sessions.get_or_create(Some(7)).expect("建会话");
     let toks = [1u32, 2, 3, 4];
     let pos: Vec<[i32; 3]> = toks.iter().map(|t| [*t as i32; 3]).collect();
-    s.commit_turn(&toks, &[], &pos).expect("收口历史");
+    s.commit_turn(toks.len(), pos.len()).expect("收口历史");
     s.tail_snap = Some(crate::SnapKey::at_boundary(crate::ChainHash::new(0x77)));
-    s.position_epoch = 3;
     bank.core
         .kv_blocks
         .ensure_for_len(&mut s.block_table, 24)
@@ -203,12 +203,10 @@ fn reset_session_for_rebuild_replaces_account() {
 
     let s = bank.sessions.session(id).expect("会话 id 保留");
     assert_eq!(s.id, id);
-    assert!(s.tokens.is_empty(), "旧历史必须销毁");
-    assert!(s.positions.is_empty(), "旧位置账必须销毁");
+    assert_eq!(s.history_len, 0, "旧历史长度必须清零");
     assert!(s.tail_snap.is_none(), "旧 L1 资产必须销毁");
     assert!(s.block_table.is_empty(), "新账从空设备表起步");
     assert!(s.mtp_block_table.is_empty(), "MTP 表同清");
-    assert_eq!(s.position_epoch, 4, "重建代数递增");
     assert_eq!(
         bank.core.kv_blocks.slots_free(),
         tgt_before,
@@ -227,14 +225,13 @@ fn release_turn_table_drops_ephemeral_mtp_chain_only() {
 
     // ① 临时会话（客户端没给会话 id）
     let (eid, s) = bank.sessions.get_or_create(None).expect("建临时会话");
-    assert!(s.ephemeral, "None ⇒ 临时会话");
     bank.core
         .kv_blocks
         .ensure_for_len(&mut s.block_table, 24)
         .expect("target 块");
     bank.sessions.ensure_mtp_for_len(eid, 9).expect("mtp 块");
     assert!(bank.sessions.mtp_free_slots() < mtp_before, "mtp 已占用");
-    bank.release_turn_table(eid).expect("turn 末归还");
+    bank.release_turn_table(eid, true).expect("turn 末归还");
     assert_eq!(
         bank.sessions.mtp_free_slots(),
         mtp_before,
@@ -251,7 +248,6 @@ fn release_turn_table_drops_ephemeral_mtp_chain_only() {
 
     // ② 显式会话（真对话）：草稿链跨 turn 保留（下一轮续写要用）
     let (sid, s) = bank.sessions.get_or_create(Some(7)).expect("建会话");
-    assert!(!s.ephemeral, "Some(id) ⇒ 非临时");
     bank.core
         .kv_blocks
         .ensure_for_len(&mut s.block_table, 24)
@@ -259,7 +255,7 @@ fn release_turn_table_drops_ephemeral_mtp_chain_only() {
     bank.sessions.ensure_mtp_for_len(sid, 9).expect("mtp 块");
     let used = bank.sessions.mtp_free_slots();
     assert!(used < mtp_before, "mtp 已占用");
-    bank.release_turn_table(sid).expect("turn 末归还");
+    bank.release_turn_table(sid, false).expect("turn 末归还");
     assert_eq!(
         bank.sessions.mtp_free_slots(),
         used,
@@ -280,7 +276,6 @@ fn release_turn_table_drops_ephemeral_mtp_chain_only() {
     let mut reuse = bank_of(plan(64, 8, true, true));
     let before = reuse.sessions.mtp_free_slots();
     let (rid, s) = reuse.sessions.get_or_create(None).expect("建临时会话");
-    assert!(s.ephemeral);
     reuse
         .core
         .kv_blocks
@@ -289,7 +284,7 @@ fn release_turn_table_drops_ephemeral_mtp_chain_only() {
     reuse.sessions.ensure_mtp_for_len(rid, 9).expect("mtp 块");
     let used = reuse.sessions.mtp_free_slots();
     assert!(used < before);
-    reuse.release_turn_table(rid).expect("turn 末归还");
+    reuse.release_turn_table(rid, true).expect("turn 末归还");
     assert_eq!(
         reuse.sessions.mtp_free_slots(),
         used,
@@ -375,13 +370,14 @@ fn match_prefix_requires_full_coverage_of_the_shorter_side() {
     let mut st = SessionTable::new();
     let a_toks: Vec<u32> = (0..40).collect();
     let b_toks: Vec<u32> = (0..40).chain(100..140).collect();
+    let mut toks = std::collections::HashMap::new();
+    toks.insert(1, a_toks.clone());
+    toks.insert(2, b_toks.clone());
     {
         let (_, a) = st.get_or_create(Some(1)).expect("A");
-        a.tokens = a_toks.clone();
-        a.prompt_boundary = a_toks.len();
+        a.history_len = a_toks.len();
         let (_, b) = st.get_or_create(Some(2)).expect("B");
-        b.tokens = b_toks.clone();
-        b.prompt_boundary = b_toks.len();
+        b.history_len = b_toks.len();
     }
     let busy = std::collections::HashSet::new();
 
@@ -389,7 +385,7 @@ fn match_prefix_requires_full_coverage_of_the_shorter_side() {
     // B 只覆盖到第 40 个（prompt 52 > 40 + 容差）⇒ 不构成完整覆盖 ⇒ 不参与。
     let mut p = a_toks.clone();
     p.extend(7..19);
-    assert_eq!(st.match_prefix(&p, 32, &busy), Some((1, 40)));
+    assert_eq!(st.match_prefix(&p, 32, &busy, &pb_all(&toks), &slices(&toks)), Some((1, 40)));
 
     // **接缝容差**：BPE 会在"会话账末尾 + 新消息"的接缝处重合并（末尾
     // 几个 token 变号）⇒ 允许末尾 `MATCH_TAIL_TOLERANCE` 个对不上。
@@ -398,7 +394,7 @@ fn match_prefix_requires_full_coverage_of_the_shorter_side() {
     seam[n - 2] = 999;
     seam[n - 1] = 998;
     let (seam_id, seam_n) = st
-        .match_prefix(&seam, 32, &busy)
+        .match_prefix(&seam, 32, &busy, &pb_all(&toks), &slices(&toks))
         .expect("接缝容差：2 个 token 变号仍应认到会话");
     assert_eq!(seam_n, 38, "命中长度 = 分歧点（38）");
     assert!(
@@ -409,21 +405,22 @@ fn match_prefix_requires_full_coverage_of_the_shorter_side() {
     // B 的续写：B（80）完整覆盖，A（40）也覆盖但短 ⇒ 取更长 / 更具体。
     let mut pb = b_toks.clone();
     pb.extend([9]);
-    assert_eq!(st.match_prefix(&pb, 32, &busy), Some((2, 80)));
+    assert_eq!(st.match_prefix(&pb, 32, &busy, &pb_all(&toks), &slices(&toks)), Some((2, 80)));
 
     // 全新对话（只有 4 token 公共前缀）⇒ 不完整覆盖 ⇒ None。
-    assert_eq!(st.match_prefix(&[0, 1, 2, 3, 99], 32, &busy), None);
+    assert_eq!(st.match_prefix(&[0, 1, 2, 3, 99], 32, &busy, &pb_all(&toks), &slices(&toks)), None);
     // 空 prompt ⇒ None（没有身份证据）。
-    assert_eq!(st.match_prefix(&[], 32, &busy), None);
+    assert_eq!(st.match_prefix(&[], 32, &busy, &pb_all(&toks), &slices(&toks)), None);
     // **模板前缀撞车**：C 与 prompt 只共享 A 那 40 个 token（= 系统提示），
     // 之后各自展开 40 个不同 token ⇒ 不算同一条对话（C 出局），
     // 而 A 账（40）被 prompt 完整覆盖 ⇒ 命中 A（截短续写）。
     let mut p2: Vec<u32> = a_toks.clone();
     p2.extend(700..740);
+    let c_toks: Vec<u32> = a_toks.iter().copied().chain(500..540).collect();
     let (_, c) = st.get_or_create(Some(3)).expect("C");
-    c.tokens = a_toks.iter().copied().chain(500..540).collect();
-    c.prompt_boundary = c.tokens.len();
-    assert_eq!(st.match_prefix(&p2, 32, &busy), Some((1, 40)));
+    c.history_len = c_toks.len();
+    toks.insert(3, c_toks);
+    assert_eq!(st.match_prefix(&p2, 32, &busy, &pb_all(&toks), &slices(&toks)), Some((1, 40)));
 }
 
 /// 忙会话不参与匹配（尾账正在写，是未来态）。
@@ -434,10 +431,11 @@ fn match_prefix_accepts_divergence_at_image_span() {
     let mut old: Vec<u32> = (0..40).collect();
     old.extend(500..510);
     old.extend(40..50);
+    let mut toks = std::collections::HashMap::new();
+    toks.insert(11, old.clone());
     {
         let (_, s) = st.get_or_create(Some(11)).expect("建会话");
-        s.tokens = old.clone();
-        s.prompt_boundary = old.len();
+        s.history_len = old.len();
         s.img_spans = vec![ImgSpan {
             start: 40,
             end: 50,
@@ -457,7 +455,7 @@ fn match_prefix_accepts_divergence_at_image_span() {
     changed_image.extend(600..610);
     changed_image.extend(40..50);
     assert_eq!(
-        st.match_prefix(&changed_image, 32, &busy),
+        st.match_prefix(&changed_image, 32, &busy, &pb_all(&toks), &slices(&toks)),
         Some((11, 40)),
         "图像段内分叉应保留会话身份"
     );
@@ -467,7 +465,7 @@ fn match_prefix_accepts_divergence_at_image_span() {
     changed_text.extend(700..720);
     changed_text.extend(600..610);
     changed_text.extend(40..50);
-    assert_eq!(st.match_prefix(&changed_text, 32, &busy), None);
+    assert_eq!(st.match_prefix(&changed_text, 32, &busy, &pb_all(&toks), &slices(&toks)), None);
 }
 
 #[test]
@@ -478,10 +476,11 @@ fn match_prefix_accepts_long_prefix_with_evictable_image() {
     const N: usize = 32 * 1024 + 100;
     let mut old: Vec<u32> = (0..N as u32).collect();
     old.extend(900..1000);
+    let mut toks = std::collections::HashMap::new();
+    toks.insert(12, old.clone());
     {
         let (_, s) = st.get_or_create(Some(12)).expect("建会话");
-        s.tokens = old.clone();
-        s.prompt_boundary = old.len();
+        s.history_len = old.len();
         s.img_spans = vec![ImgSpan {
             start: 10,
             end: 20,
@@ -497,43 +496,46 @@ fn match_prefix_accepts_long_prefix_with_evictable_image() {
     let busy = std::collections::HashSet::new();
     let mut prompt: Vec<u32> = (0..N as u32).collect();
     prompt.extend(800..1000);
-    assert_eq!(st.match_prefix(&prompt, 32, &busy), Some((12, N)));
+    assert_eq!(st.match_prefix(&prompt, 32, &busy, &pb_all(&toks), &slices(&toks)), Some((12, N)));
 }
 
 #[test]
 fn match_prefix_skips_busy_sessions() {
     let mut st = SessionTable::new();
     let toks: Vec<u32> = (0..64).collect();
+    let mut map = std::collections::HashMap::new();
+    map.insert(5, toks.clone());
     {
         let (_, s) = st.get_or_create(Some(5)).expect("建会话");
-        s.tokens = toks.clone();
-        s.prompt_boundary = toks.len();
+        s.history_len = toks.len();
     }
     let mut busy = std::collections::HashSet::new();
     busy.insert(5u64);
-    assert_eq!(st.match_prefix(&toks, 32, &busy), None, "忙会话不得被匹配");
+    assert_eq!(st.match_prefix(&toks, 32, &busy, &pb_all(&map), &slices(&map)), None, "忙会话不得被匹配");
     busy.clear();
-    assert_eq!(st.match_prefix(&toks, 32, &busy), Some((5, 64)));
+    assert_eq!(st.match_prefix(&toks, 32, &busy, &pb_all(&map), &slices(&map)), Some((5, 64)));
 }
 
 /// 图像 pad 不算身份：会话账是 padded 序列，客户端 prompt 是原文。
 #[test]
 fn match_prefix_compares_visible_tokens_only() {
     let mut st = SessionTable::new();
+    let toks_vec = vec![1, 2, 3, 900, 901, 4, 5];
+    let mut toks = std::collections::HashMap::new();
+    toks.insert(1, toks_vec.clone());
     {
         let (_, s) = st.get_or_create(Some(1)).expect("建会话");
         // 可见 = [1,2,3,4,5]；[900,901] 是图像 pad 块。
-        s.tokens = vec![1, 2, 3, 900, 901, 4, 5];
+        s.history_len = toks_vec.len();
         s.pads = vec![(3, 5)];
-        s.prompt_boundary = s.tokens.len();
     }
     let busy = std::collections::HashSet::new();
     // 可见账 = [1..5]（5 tok）被 prompt 完整覆盖 ⇒ 命中。
-    assert_eq!(st.match_prefix(&[1, 2, 3, 4, 5, 6], 3, &busy), Some((1, 5)));
+    assert_eq!(st.match_prefix(&[1, 2, 3, 4, 5, 6], 3, &busy, &pb_all(&toks), &slices(&toks)), Some((1, 5)));
     // 坏 pad 账（越界）不得拼接出假命中：公共前缀止于 pad 之前（3 tok）
     // ⇒ 盖不住"短的一方"（5）⇒ None（宁可不认，也不认错）。
     st.session_mut(1).expect("会话").pads = vec![(3, 99)];
-    assert_eq!(st.match_prefix(&[1, 2, 3, 4, 5, 6], 3, &busy), None);
+    assert_eq!(st.match_prefix(&[1, 2, 3, 4, 5, 6], 3, &busy, &pb_all(&toks), &slices(&toks)), None);
 }
 
 /// **生成段不参与身份**（真机定谳 2026-11-16）：会话账 = 上一轮 prompt +
@@ -544,28 +546,34 @@ fn match_prefix_ignores_generated_tail() {
     let mut st = SessionTable::new();
     let prompt: Vec<u32> = (0..64).collect();
     let generated: Vec<u32> = (900..924).collect(); // 模型产物（客户端回填后不同）
+    let full1: Vec<u32> = prompt.iter().copied().chain(generated).collect();
+    let full2: Vec<u32> = (0..64).collect();
+    let mut toks = std::collections::HashMap::new();
+    toks.insert(1, full1.clone());
+    toks.insert(2, full2.clone());
     {
         let (_, s) = st.get_or_create(Some(1)).expect("建会话");
-        s.tokens = prompt.iter().copied().chain(generated).collect();
-        s.prompt_boundary = prompt.len();
+        s.history_len = full1.len();
     }
     let busy = std::collections::HashSet::new();
+    let mut pbs = std::collections::HashMap::new();
+    pbs.insert(1u64, prompt.len());
+    pbs.insert(2u64, 0usize);
     // 续写：上一轮 prompt + 新的用户消息（客户端重渲染 ⇒ 生成段不出现）
     let mut next = prompt.clone();
     next.extend([700, 701, 702]);
     assert_eq!(
-        st.match_prefix(&next, 32, &busy),
+        st.match_prefix(&next, 32, &busy, &pbs, &slices(&toks)),
         Some((1, 64)),
         "覆盖到 prompt 边界即算同一条会话"
     );
     // 未收口的会话（prompt_boundary = 0）不得参与匹配
     {
         let (_, s) = st.get_or_create(Some(2)).expect("建会话");
-        s.tokens = (0..64).collect();
-        s.prompt_boundary = 0;
+        s.history_len = full2.len();
     }
     assert_eq!(
-        st.match_prefix(&next, 32, &busy),
+        st.match_prefix(&next, 32, &busy, &pbs, &slices(&toks)),
         Some((1, 64)),
         "未收口会话出局，仍命中已收口的那条"
     );
@@ -583,17 +591,14 @@ fn reset_preserves_l1_assets_but_rebase_clears_them() {
     s.msg_snaps = vec![32, 64];
     s.msg_snap_roles = vec![crate::SnapRole::History, crate::SnapRole::Tail];
     s.msg_snap_keys = vec![Some(k), None];
-    s.local_chain = true;
 
     s.reset();
     assert_eq!(s.tail_snap, Some(k), "命中续写不得丢 tail 归属");
     assert_eq!(s.tail_at, Some(64), "命中续写不得丢 tail offset");
     assert_eq!(s.msg_snaps, vec![32, 64], "命中续写不得丢布局点");
     assert_eq!(s.msg_snap_keys, vec![Some(k), None], "键沿用不得断");
-    assert!(s.local_chain, "命中续写仍持 gapped 链");
 
     let s = s.clone().rebase();
-    assert!(!s.local_chain, "真换链必须解除 gapped 表保留");
     assert!(s.tail_snap.is_none(), "真换链清 tail");
     assert!(s.tail_at.is_none(), "真换链清 tail offset");
     assert!(s.msg_snaps.is_empty(), "真换链清布局点");
@@ -652,10 +657,11 @@ fn match_prefix_text_only_accepts_image_content_change() {
     old.extend(40..60);
     old.extend(910..920);
     old.extend(60..80);
+    let mut toks = std::collections::HashMap::new();
+    toks.insert(1, old.clone());
     {
         let (_, s) = st.get_or_create(Some(1)).expect("建会话");
-        s.tokens = old;
-        s.prompt_boundary = s.tokens.len();
+        s.history_len = old.len();
         s.img_spans = vec![img_span(40, 50), img_span(70, 80)];
     }
     let busy = std::collections::HashSet::new();
@@ -666,10 +672,10 @@ fn match_prefix_text_only_accepts_image_content_change() {
     next.extend(810..820);
     next.extend(60..80);
     // 现有 `at_image` 快路只认到图像起点（40 tok）；投影必须能给出完整文本骨架。
-    assert_eq!(st.match_prefix(&next, 32, &busy), Some((1, 40)));
+    assert_eq!(st.match_prefix(&next, 32, &busy, &pb_all(&toks), &slices(&toks)), Some((1, 40)));
     let projected: Vec<u32> = (0..80).collect();
     assert_eq!(
-        st.match_prefix_text_only(&projected, 32, &busy),
+        st.match_prefix_text_only(&projected, 32, &busy, &pb_all(&toks), &slices(&toks)),
         Some((1, 80)),
         "文本投影完整覆盖 ⇒ 同一会话"
     );
@@ -682,16 +688,17 @@ fn match_prefix_text_only_rejects_diverged_text_after_image() {
     let mut old: Vec<u32> = (0..40).collect();
     old.extend(900..910);
     old.extend(40..60);
+    let mut toks = std::collections::HashMap::new();
+    toks.insert(2, old.clone());
     {
         let (_, s) = st.get_or_create(Some(2)).expect("建会话");
-        s.tokens = old;
-        s.prompt_boundary = s.tokens.len();
+        s.history_len = old.len();
         s.img_spans = vec![img_span(40, 50)];
     }
     let busy = std::collections::HashSet::new();
     let mut projected: Vec<u32> = (0..40).collect();
     projected.extend(700..720);
-    assert_eq!(st.match_prefix_text_only(&projected, 32, &busy), None);
+    assert_eq!(st.match_prefix_text_only(&projected, 32, &busy, &pb_all(&toks), &slices(&toks)), None);
 }
 
 /// D1 回归：生产 capture 落账必须登记**会话级** holder（分支账已删除）。
@@ -741,16 +748,17 @@ fn match_prefix_text_only_accepts_oldest_image_deletion() {
     old.extend(20..40);
     old.extend(910..920);
     old.extend(40..60);
+    let mut toks = std::collections::HashMap::new();
+    toks.insert(3, old.clone());
     {
         let (_, s) = st.get_or_create(Some(3)).expect("建会话");
-        s.tokens = old;
-        s.prompt_boundary = s.tokens.len();
+        s.history_len = old.len();
         s.img_spans = vec![img_span(20, 30), img_span(50, 60)];
     }
     let busy = std::collections::HashSet::new();
     let projected: Vec<u32> = (0..60).collect();
     assert_eq!(
-        st.match_prefix_text_only(&projected, 32, &busy),
+        st.match_prefix_text_only(&projected, 32, &busy, &pb_all(&toks), &slices(&toks)),
         Some((3, 60))
     );
 }
@@ -871,11 +879,12 @@ fn mtp_release_idle_frees_only_idle_chains() {
     // 语义 = "空闲页要 ≥ want"（与 `evict_cold_sessions` 同尺）。要 61 页：
     // 先放最老的 B（2 页）就够，A（忙）一根不动。
     let busy: std::collections::HashSet<u64> = [a].into_iter().collect();
-    let freed = bank
+    let (freed, victims) = bank
         .sessions
         .mtp_release_idle(free0 - 3, &busy)
         .expect("腾位");
     assert_eq!(freed, 2, "只该放掉空闲的 B");
+    assert_eq!(victims, vec![b], "victim 列表应声明白空闲链释放");
     assert_eq!(bank.sessions.mtp_free_slots(), free0 - 3);
     assert!(
         bank.sessions
@@ -922,7 +931,7 @@ fn turn_snap_layout_keeps_reuse_anchor_without_offset_carry() {
         s.msg_snap_keys = vec![Some(key)];
         s.tail_at = Some(96);
         s.tail_snap = Some(key);
-        s.tokens = (0..128).map(|i| i as u32).collect();
+        s.history_len = 128;
     }
     let out = bank
         .plan_turn_snap_layout(
@@ -938,6 +947,7 @@ fn turn_snap_layout_keeps_reuse_anchor_without_offset_carry() {
                 // leave-gap：坐标不可映射 ⇒ 不 carry、不 drop
                 offset_carry: false,
                 carry_until: 128,
+                protected_snaps: &[],
             },
         )
         .expect("布局");
@@ -972,7 +982,7 @@ fn turn_snap_layout_plan_is_pure_and_commit_reclassifies() {
         s.msg_snap_keys = vec![Some(key)];
         s.tail_at = Some(96);
         s.tail_snap = Some(key);
-        s.tokens = (0..96).map(|i| i as u32).collect();
+        s.history_len = 96;
     }
     let mut out = bank
         .plan_turn_snap_layout(
@@ -987,6 +997,7 @@ fn turn_snap_layout_plan_is_pure_and_commit_reclassifies() {
                 reuse_anchor: None,
                 offset_carry: true,
                 carry_until: 0,
+                protected_snaps: &[],
             },
         )
         .expect("布局");
@@ -1024,11 +1035,6 @@ fn cold_reclaim_plan_is_pure_and_selects_tail_trim() {
     let (sid, _) = bank.sessions.get_or_create(Some(1)).expect("建会话");
     let blocks = 8usize;
     let tokens: Vec<u32> = (0..(blocks * page) as u32).collect();
-    let positions: Vec<[i32; 3]> = tokens
-        .iter()
-        .enumerate()
-        .map(|(i, _)| [i as i32, i as i32, i as i32])
-        .collect();
     let mut table = Vec::new();
     bank.core
         .kv_blocks
@@ -1045,8 +1051,7 @@ fn cold_reclaim_plan_is_pure_and_selects_tail_trim() {
         .expect("链尾");
     {
         let s = bank.sessions.session_mut(sid).expect("会话");
-        s.tokens = tokens.clone();
-        s.positions = positions;
+        s.history_len = tokens.len();
         s.block_hashes = Vec::new();
         s.block_table = table.clone();
         s.last_use = 1;
@@ -1059,11 +1064,11 @@ fn cold_reclaim_plan_is_pure_and_selects_tail_trim() {
         let s = bank.sessions.session_mut(sid).expect("会话");
         s.block_hashes = hashes;
     }
-    bank.release_turn_table(sid).expect("归还设备表");
+    bank.release_turn_table(sid, false).expect("归还设备表");
     let free = bank.slots_free();
     let want = free + 2;
     let step = bank
-        .plan_cold_reclaim_step(want, 0, page, &[], &[])
+        .plan_cold_reclaim_step(want, 0, page, &[], &[], &[], &[])
         .expect("回收计划");
     let ColdReclaimStep::ReclaimSession(plan) = step else {
         panic!("host 关 ⇒ 不应出 OffloadIdleTail: {step:?}");
@@ -1132,13 +1137,11 @@ fn leave_gap_prefix_plan_counts_reused_suffix_and_protects_only_reused() {
     }
     {
         let s = bank.sessions.session_mut(sid).expect("会话");
-        s.tokens = tokens.clone();
-        s.positions = positions.clone();
+        s.history_len = tokens.len();
         s.img_spans.clear();
         s.block_hashes = hashes.clone();
         s.block_table = table.clone();
-        s.local_chain = true;
-        s.tail_snap = Some(SnapKey::at_boundary(hashes[old_blocks - 1]));
+            s.tail_snap = Some(SnapKey::at_boundary(hashes[old_blocks - 1]));
         s.tail_at = Some(tokens.len());
     }
     // 删除第 2..4 页（整页），新 prompt = 幸存页拼接 + 新 tail token（同页对齐）
@@ -1155,64 +1158,35 @@ fn leave_gap_prefix_plan_counts_reused_suffix_and_protects_only_reused() {
         .enumerate()
         .map(|(i, _)| [i as i32, i as i32, i as i32])
         .collect();
-    let plan = bank
-        .plan_request_prefix(
-            page,
-            true,
-            Some(sid),
-            &new_prompt,
-            &[],
-            &new_positions,
-            false,
-            true,
-            Some(del.a),
-            &[del],
-            false,
-        )
-        .expect("plan_request_prefix");
+    let reuse = bank
+        .plan_leave_gap_reuse(sid, &tokens, &new_prompt, &[del], page, |k| {
+            bank.snapshot_view(k).tier.is_some()
+        })
+        .expect("leave-gap 页映射");
     assert_eq!(
-        plan.resident_cached,
+        reuse.resident_cached,
         6 * page,
         "复用前缀+幸存 suffix 都应计 resident"
     );
-    assert_eq!(plan.cached, 6 * page, "cached 不得虚高到把删掉的页也算进来");
-
-    let qplan = bank
-        .plan_queued_prefix(
-            page,
-            true,
-            Some(sid),
-            &new_prompt,
-            &[],
-            &new_positions,
-            false,
-            true,
-            Some(del.a),
-            &[del],
-        )
-        .expect("plan_queued_prefix")
-        .expect("删图轮也必须可刷新（不得返回 None）");
-    assert_eq!(qplan.resident_cached, 6 * page);
-    assert_eq!(qplan.cached, 6 * page);
+    assert_eq!(reuse.cached_tokens, 6 * page, "cached 不得虚高到把删掉的页也算进来");
 
     let turn = 4242;
-    bank.note_turn_queued(
+    let tags = ImgSpan::block_tags_pos(new_prompt.len(), page, &[], &new_positions);
+    let fact = crate::QueuedTurnAssetFacts {
         turn,
-        sid,
-        page,
-        &new_prompt,
-        &[],
-        &new_positions,
-        false,
-        Some(del.a),
-        &[del],
-        &[],
-        &[],
-        &[],
-    )
-    .expect("note_turn_queued");
+        session: sid,
+        prompt_ids: &new_prompt,
+        session_common_tokens: 0,
+        protect_leave_gap_chains: &reuse.hashes,
+        protect_leave_gap_snap: reuse.restore_snap,
+        tags: &tags,
+        positions_gap: false,
+        deletion_first_a: Some(del.a),
+        deletion_ranges: &[del],
+        msg_snap_keys: &[],
+    };
     let protect = bank
-        .protect_admission(page, true, turn)
+        .protect_admission(page, true, turn, &[], &[fact])
         .expect("protect_admission");
     let mut expect_hashes: Vec<ChainHash> = Vec::new();
     for b in [0usize, 1, 4, 5, 6, 7] {
@@ -1267,7 +1241,7 @@ fn leave_gap_plan_clamps_to_hashed_blocks_when_generated_tail_crosses_page() {
     let tail = SnapKey::at_boundary(hashes[hashed_blocks - 1]);
     {
         let s = bank.sessions.session_mut(sid).expect("会话");
-        s.tokens = tokens.clone();
+        s.history_len = tokens.len();
         s.block_hashes = hashes.clone();
         s.tail_snap = Some(tail);
         s.tail_at = Some(hashed_blocks * page);
@@ -1281,7 +1255,7 @@ fn leave_gap_plan_clamps_to_hashed_blocks_when_generated_tail_crosses_page() {
     let mut new_prompt: Vec<u32> = tokens[..del.a].to_vec();
     new_prompt.extend_from_slice(&tokens[del.b..]);
     let plan = bank
-        .plan_leave_gap_reuse(sid, &new_prompt, &[del], page, |k| k == tail)
+        .plan_leave_gap_reuse(sid, &tokens, &new_prompt, &[del], page, |k| k == tail)
         .expect("生成尾跨页也必须能吸收删图");
     assert_eq!(plan.old_blocks, hashed_blocks, "只复用已 hash 的整页");
     assert_eq!(plan.cached_tokens, 6 * page, "0,1 + 4,5,6,7 共 6 页");
@@ -1311,12 +1285,11 @@ fn truncate_prefix_never_cuts_inside_image_span() {
     assert_eq!(super::clamp_prefix_outside_images(&spans, &pads, 60), 48);
 
     let mut s = AgentSession::new(1, 0);
-    s.tokens = (0..64).collect();
-    s.positions = (0..64).map(|i| [i as i32; 3]).collect();
+    s.history_len = 64;
     s.block_hashes = vec![crate::ChainHash::new(1); 4];
     s.img_spans = vec![img_span(16, 48)];
     s.truncate_prefix(32, 16).expect("截前缀");
-    assert_eq!(s.tokens.len(), 16, "必须退到图像段起点，不留下半张图");
+    assert_eq!(s.history_len, 16, "必须退到图像段起点，不留下半张图");
     assert!(s.img_spans.is_empty(), "被截掉的图像 span 不得残留");
     assert_eq!(s.block_hashes.len(), 1);
 }
@@ -1342,145 +1315,34 @@ fn commit_written_prefix_clamps_and_filters_in_store() {
     };
     let k0 = crate::SnapKey::at_boundary(crate::ChainHash::new(0xA0));
     let k1 = crate::SnapKey::at_boundary(crate::ChainHash::new(0xA1));
-    let turn = 77;
-    bank.note_turn_queued(
-        turn,
-        sid,
-        32,
-        &prompt,
-        &[],
-        &positions,
-        false,
-        None,
-        &[],
-        &[0, 32, 48, 64],
-        &[
-            crate::SnapRole::History,
-            crate::SnapRole::Tail,
-            crate::SnapRole::Tail,
-            crate::SnapRole::Tail,
-        ],
-        &[Some(k0), Some(k1), None, None],
-    )
-    .expect("queued 布局");
-    bank.note_turn_active(turn, sid, None, 0)
-        .expect("活跃化");
+    let snaps = [0, 32, 48, 64];
+    let roles = [
+        crate::SnapRole::History,
+        crate::SnapRole::Tail,
+        crate::SnapRole::Tail,
+        crate::SnapRole::Tail,
+    ];
+    let keys = [Some(k0), Some(k1), None, None];
     let written = bank
         .commit_written_prefix(
             sid,
             WrittenPrefixCommit {
-                turn,
                 prompt_ids: &prompt,
                 requested_written: 48, // 落在图像段 [32,64) 内部
                 positions: &positions,
+                msg_snaps: &snaps,
+                msg_snap_roles: &roles,
+                msg_snap_keys: &keys,
                 img_spans: vec![span],
                 img_pads: Vec::new(),
             },
         )
         .expect("中断落账");
-    bank.note_turn_finished(turn);
     assert_eq!(written, 32, "store 必须把切点退到图像段起点");
-    assert_eq!(bank.session_tokens(sid).expect("tokens").len(), 32);
-    assert_eq!(bank.session_positions(sid).expect("pos").len(), 32);
+    assert_eq!(bank.sessions.session(sid).expect("会话").history_len, 32);
     assert!(bank.session_img_spans(sid).expect("spans").is_empty());
     assert_eq!(bank.session_msg_snaps(sid).expect("snaps"), &[0, 32]);
     assert_eq!(bank.session_tail(sid).expect("tail"), Some((32, k1)));
-}
-
-/// **turn_gate 自持 queued/active 快照布局**：engine 不再保存镜像数组，
-/// 所有读写都经 store 动词；非法布局更新必须响亮拒且不污染旧账。
-#[test]
-fn turn_gate_owns_queued_and_active_snapshot_layout() {
-    let mut bank = bank_of(plan(8, 32, false, false));
-    let sid = bank.get_or_create(Some(1)).expect("建会话");
-    let prompt: Vec<u32> = (0..64).collect();
-    let positions: Vec<[i32; 3]> = (0..64).map(|i| [i, i, i]).collect();
-    let k0 = crate::SnapKey::at_boundary(crate::ChainHash::new(0xB0));
-    let k1 = crate::SnapKey::at_boundary(crate::ChainHash::new(0xB1));
-
-    bank.note_turn_queued(
-        9,
-        sid,
-        32,
-        &prompt,
-        &[],
-        &positions,
-        false,
-        None,
-        &[],
-        &[0, 32],
-        &[crate::SnapRole::Tail, crate::SnapRole::History],
-        &[Some(k0), None],
-    )
-    .expect("queued 布局登记");
-    assert_eq!(bank.queued_turn_snap_points(9), Some(&[0usize, 32][..]));
-
-    // 非法（非升序）queued 更新：响亮拒且不得替换旧布局。
-    assert!(bank
-        .note_turn_queued(
-            9,
-            sid,
-            32,
-            &prompt,
-            &[],
-            &positions,
-            false,
-            None,
-            &[],
-            &[0, 64, 32],
-            &[crate::SnapRole::Tail; 3],
-            &[None; 3],
-        )
-        .is_err());
-    assert_eq!(
-        bank.queued_turn_snap_points(9),
-        Some(&[0usize, 32][..]),
-        "失败更新不得污染已入队布局"
-    );
-
-    // queued → active：布局原样迁移，起跑恢复点同时成为 last/reuse 锚点。
-    bank.note_turn_active(9, sid, Some(k0), 32)
-        .expect("queued → active");
-    assert_eq!(bank.queued_turn_snap_points(9), None);
-    assert_eq!(bank.active_turn_snap_points(9), Some(&[0usize, 32][..]));
-    assert_eq!(
-        bank.active_turn_snap_role(9, 32),
-        Some(crate::SnapRole::History)
-    );
-    assert_eq!(bank.active_turn_last_snap(9), Some((32, k0)));
-    assert_eq!(bank.active_turn_reuse_anchor(9), Some((32, k0)));
-
-    // 运行中更新（capture / L1 回填）只走 store 动词。
-    bank.note_turn_active_snap_point(9, 64)
-        .expect("追加布局点");
-    bank.note_turn_active_snap_key(9, 32, k1)
-        .expect("回填布局键");
-    bank.note_turn_active_last_snap(9, k1, 64)
-        .expect("更新 last_snap");
-    let layout = bank.active_turn_snap_layout(9).expect("活跃布局");
-    assert_eq!(layout.points, vec![0, 32, 64]);
-    assert_eq!(layout.keys, vec![Some(k0), Some(k1), None]);
-    assert_eq!(bank.active_turn_last_snap(9), Some((64, k1)));
-
-    // 三列不等长的收口布局：校验失败不得改旧账。
-    assert!(bank
-        .commit_active_turn_snap_layout(
-            9,
-            &[0, 48],
-            &[crate::SnapRole::Tail],
-            &[None, None],
-            None,
-            None,
-        )
-        .is_err());
-    let unchanged = bank.active_turn_snap_layout(9).expect("活跃布局仍在");
-    assert_eq!(unchanged.points, layout.points);
-    assert_eq!(unchanged.roles, layout.roles);
-    assert_eq!(unchanged.keys, layout.keys);
-
-    bank.note_turn_finished(9);
-    assert_eq!(bank.active_turn_snap_points(9), None);
-    assert_eq!(bank.active_turn_last_snap(9), None);
 }
 
 /// **会话 0 是合法首会话 id**：强制重建最后兜底不能因 `session == 0` 跳过；
@@ -1490,9 +1352,22 @@ fn force_rebuild_accepts_session_zero_and_resets() {
     let mut bank = bank_of(plan(64, 8, true, false));
     let (id, _) = bank.sessions.get_or_create(None).expect("建会话");
     assert_eq!(id, 0, "自动分配首会话 = 0");
-    let p = bank.plan_force_rebuild_step(0).expect("session 0 必须可强制重建");
+    let p = bank
+        .plan_force_rebuild_step(0, &[])
+        .expect("session 0 必须可强制重建");
     assert!(!p.try_offload, "最后兜底必须直接重建，不能只下沉后提前返回");
     use crate::ColdReclaimOp;
-    assert!(p.fallback.iter().any(|op| matches!(op, ColdReclaimOp::ResetForRebuild)));
-    assert!(p.fallback.iter().any(|op| matches!(op, ColdReclaimOp::PruneAll)));
+    assert!(p
+        .fallback
+        .iter()
+        .any(|op| matches!(op, ColdReclaimOp::ResetForRebuild)));
+    assert!(p
+        .fallback
+        .iter()
+        .any(|op| matches!(op, ColdReclaimOp::PruneAll)));
+    assert!(
+        bank.plan_force_rebuild_step(0, &[0]).is_none(),
+        "活跃 turn 的会话不得强制重建"
+    );
 }
+

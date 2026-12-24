@@ -6,11 +6,11 @@ use super::*;
 
 /// 跨批 swap 的一批：Out 已完成、In 待发（或反之）。
 struct SwapBatch {
-    plan: owl_store::SwapKvPlan,
+    plan: owl_store::protocol::SwapKvPlan,
     /// A 的临时宿主内容（Out 的目标）。
-    out_table: owl_store::SlotTable,
+    out_table: owl_store::protocol::SlotTable,
     /// B 的原宿主缓冲（In 的来源）。
-    in_table: owl_store::SlotTable,
+    in_table: owl_store::protocol::SlotTable,
 }
 
 /// 回收循环的目标口径（engine 只报目标类型/参数，策略在 store）。
@@ -20,7 +20,7 @@ enum ReclaimGoal {
     Absolute(usize),
     /// 准入兜底：目标由 store 按 floor / ctx / reserved 计算。
     Admission {
-        facts: owl_store::AdmissionTurnFacts,
+        facts: crate::turn_admission::AdmissionTurnFacts,
     },
 }
 
@@ -138,23 +138,15 @@ impl<D: DeviceClient> Engine<D> {
     ) -> Result<usize> {
         const SWAP_BATCH_BLOCKS: usize = 16;
         let target = limit.unwrap_or(usize::MAX);
-        let mut skip_out: std::collections::HashSet<owl_store::ChainHash> =
-            std::collections::HashSet::new();
         let mut swapped = 0usize;
+        self.store.swap_cursor_start();
 
         // 第一批只做 Out；随后 In(k) 与 Out(k+1) 并行。
-        let Some(mut prev) = self.prepare_swap_batch(
-            out_candidates,
-            protect,
-            &skip_out,
-            target.min(SWAP_BATCH_BLOCKS),
-        )?
+        let Some(mut prev) =
+            self.prepare_swap_batch(out_candidates, protect, target.min(SWAP_BATCH_BLOCKS))?
         else {
             return Ok(0);
         };
-        for (h, _) in &prev.plan.out {
-            skip_out.insert(*h);
-        }
         self.run_swap_out(&mut prev).await?;
         swapped += prev.plan.out.len();
 
@@ -163,14 +155,9 @@ impl<D: DeviceClient> Engine<D> {
                 break;
             }
             let remaining = (target - swapped).min(SWAP_BATCH_BLOCKS);
-            let Some(mut next) =
-                self.prepare_swap_batch(out_candidates, protect, &skip_out, remaining)?
-            else {
+            let Some(mut next) = self.prepare_swap_batch(out_candidates, protect, remaining)? else {
                 break;
             };
-            for (h, _) in &next.plan.out {
-                skip_out.insert(*h);
-            }
             // In(prev) 与 Out(next) 在同一 rank 上并行；rank 间顺序执行。
             self.run_swap_pair(&mut next, &mut prev).await?;
             swapped += prev.plan.out.len();
@@ -196,31 +183,12 @@ impl<D: DeviceClient> Engine<D> {
         &mut self,
         out_candidates: &[owl_store::ChainHash],
         protect: &[owl_store::ChainHash],
-        skip_out: &std::collections::HashSet<owl_store::ChainHash>,
         limit: usize,
     ) -> Result<Option<SwapBatch>> {
-        let out: Vec<owl_store::ChainHash> = out_candidates
-            .iter()
-            .copied()
-            .filter(|h| {
-                !skip_out.contains(h)
-                    && matches!(self.store.carrier_of(*h), Ok(owl_store::Carrier::Device(_)))
-            })
-            .collect();
-        let incoming: Vec<owl_store::ChainHash> = protect
-            .iter()
-            .copied()
-            .filter(|h| self.store.kv_host_contains(*h))
-            .collect();
-        let n = out.len().min(incoming.len()).min(limit);
-        if n == 0 {
+        let Some(plan) = self.store.swap_cursor_next_plan(out_candidates, protect, limit)? else {
             return Ok(None);
-        }
-        let plan = self.store.plan_swap_kv(&out[..n], &incoming[..n])?;
+        };
         let n = plan.out.len();
-        if n == 0 {
-            return Ok(None);
-        }
         let mut b_bufs = Vec::with_capacity(n);
         for (hash, _) in &plan.incoming {
             match self.store.host_take(*hash) {
@@ -236,18 +204,18 @@ impl<D: DeviceClient> Engine<D> {
             }
         }
         let slot_bytes = self.store.store_facts()?.slot_bytes;
-        let scratch: Vec<owl_store::HostBlock> = (0..n)
-            .map(|_| owl_store::HostBlock::zeroed(slot_bytes))
+        let scratch: Vec<owl_store::protocol::HostBlock> = (0..n)
+            .map(|_| owl_store::protocol::HostBlock::zeroed(slot_bytes))
             .collect();
         Ok(Some(SwapBatch {
             plan,
-            out_table: owl_store::SlotTable::new(scratch),
-            in_table: owl_store::SlotTable::new(b_bufs),
+            out_table: owl_store::protocol::SlotTable::new(scratch),
+            in_table: owl_store::protocol::SlotTable::new(b_bufs),
         }))
     }
 
     async fn run_swap_out(&mut self, batch: &mut SwapBatch) -> Result<()> {
-        let table = std::mem::replace(&mut batch.out_table, owl_store::SlotTable::new(Vec::new()));
+        let table = std::mem::replace(&mut batch.out_table, owl_store::protocol::SlotTable::new(Vec::new()));
         batch.out_table = self
             .device
             .swap_all_ranks(
@@ -261,7 +229,7 @@ impl<D: DeviceClient> Engine<D> {
     }
 
     async fn run_swap_in(&mut self, batch: &mut SwapBatch) -> Result<()> {
-        let table = std::mem::replace(&mut batch.in_table, owl_store::SlotTable::new(Vec::new()));
+        let table = std::mem::replace(&mut batch.in_table, owl_store::protocol::SlotTable::new(Vec::new()));
         batch.in_table = self
             .device
             .swap_all_ranks(
@@ -280,7 +248,7 @@ impl<D: DeviceClient> Engine<D> {
         if !self.device.supports_swap_begin() {
             // CPU/mock 面没有分离式 swap：回退顺序 Out 再 In，语义不变。
             let out_table =
-                std::mem::replace(&mut next.out_table, owl_store::SlotTable::new(Vec::new()));
+                std::mem::replace(&mut next.out_table, owl_store::protocol::SlotTable::new(Vec::new()));
             next.out_table = self
                 .device
                 .swap_all_ranks(
@@ -291,7 +259,7 @@ impl<D: DeviceClient> Engine<D> {
                 )
                 .await?;
             let in_table =
-                std::mem::replace(&mut prev.in_table, owl_store::SlotTable::new(Vec::new()));
+                std::mem::replace(&mut prev.in_table, owl_store::protocol::SlotTable::new(Vec::new()));
             prev.in_table = self
                 .device
                 .swap_all_ranks(
@@ -304,9 +272,9 @@ impl<D: DeviceClient> Engine<D> {
             return Ok(());
         }
         let mut out_table =
-            std::mem::replace(&mut next.out_table, owl_store::SlotTable::new(Vec::new()));
+            std::mem::replace(&mut next.out_table, owl_store::protocol::SlotTable::new(Vec::new()));
         let mut in_table =
-            std::mem::replace(&mut prev.in_table, owl_store::SlotTable::new(Vec::new()));
+            std::mem::replace(&mut prev.in_table, owl_store::protocol::SlotTable::new(Vec::new()));
         for rank in 0..world {
             let wo = self.device.swap_rank_begin(
                 rank,
@@ -321,8 +289,8 @@ impl<D: DeviceClient> Engine<D> {
                 in_table,
             )?;
             let (ro, ri) = tokio::join!(wo, wi);
-            out_table = owl_store::SlotTable::reclaim(ro?)?;
-            in_table = owl_store::SlotTable::reclaim(ri?)?;
+            out_table = owl_store::protocol::SlotTable::reclaim(ro?)?;
+            in_table = owl_store::protocol::SlotTable::reclaim(ri?)?;
         }
         next.out_table = out_table;
         prev.in_table = in_table;
@@ -371,15 +339,28 @@ impl<D: DeviceClient> Engine<D> {
             }
             _ => hashes,
         };
-        // 保护链由 store 按自持 turn 事实生成；engine 不枚举/固定 block。
-        let protect_eff = self.store.protected_chains_for_turns(protect, &[]);
+        // 保护链由 store 按 turn 资产事实生成；engine 不枚举/固定 block。
+        let active = self.ingress.active_asset_facts();
+        let queued = self.ingress.queued_asset_facts();
+        let protect_eff = self
+            .store
+            .protected_chains_for_turns(protect, &[], &active, &queued);
         let protect = protect_eff.as_slice();
         // 宿主满时先落盘，别让 plan 的 Exhausted 兜底把冷 KV 直接 drop。
         let _ = self
             .spill_host_kv_for_offload(hashes.len(), &hashes)
             .await?;
-        let plan = match self.store.begin_kv_offload_blocks(&hashes, protect) {
-            Ok(p) => p,
+        let plan = match self.store.offload_step(
+            &hashes,
+            protect,
+            owl_store::protocol::OffloadFeedback::Start,
+        ) {
+            Ok(owl_store::protocol::OffloadStep::Copy { plan }) => plan,
+            Ok(owl_store::protocol::OffloadStep::Done { .. }) => {
+                return Err(ModelError::EngineInvariant {
+                    what: "offload_step(Start) 返回 Done".into(),
+                });
+            }
             Err(owl_store::StoreError::Exhausted(why)) => {
                 // **swap 语义**：宿主只剩请求 B 的前缀时，不能 drop B。
                 // A 设备 ↔ B 宿主按批换绑；engine 用临时宿主块破环。
@@ -423,13 +404,34 @@ impl<D: DeviceClient> Engine<D> {
         {
             Ok(t) => t,
             Err(e) => {
-                if let Err(ae) = self.store.finish_offload(&blocks, None) {
+                if let Err(ae) = self.store.offload_step(
+                    &[],
+                    &[],
+                    owl_store::protocol::OffloadFeedback::SwapDone {
+                        blocks,
+                        outcome: None,
+                    },
+                ) {
                     owl_shared::log_error!("store-rollback", "回滚再失败(原错误仍上抛):{ae}");
                 }
                 return Err(e);
             }
         };
-        let n = self.store.finish_offload(&blocks, Some(table))?;
+        let n = match self.store.offload_step(
+            &[],
+            &[],
+            owl_store::protocol::OffloadFeedback::SwapDone {
+                blocks,
+                outcome: Some(table),
+            },
+        )? {
+            owl_store::protocol::OffloadStep::Done { n } => n,
+            _ => {
+                return Err(ModelError::EngineInvariant {
+                    what: "offload_step(SwapDone) 未返回 Done".into(),
+                });
+            }
+        };
         self.sync_pool_account()?;
         // 下沉后对账：树上 slot=None 的条目必须真有 Host 或 Disk 内容。
         // 清理幽灵，避免下一次召回才炸在 `回灌前置`。
@@ -472,7 +474,11 @@ impl<D: DeviceClient> Engine<D> {
         session_id: u64,
     ) -> Result<(usize, usize)> {
         let page = self.device.dev.pool.geom.page.max(1);
-        let Some(plan) = self.store.plan_force_rebuild_step(session_id) else {
+        let active_sessions = self.ingress.active_sessions();
+        let Some(plan) = self
+            .store
+            .plan_force_rebuild_step(session_id, &active_sessions)
+        else {
             return Ok((0, 0));
         };
         let free_before = self.store.store_facts()?.slots_free;
@@ -492,7 +498,7 @@ impl<D: DeviceClient> Engine<D> {
         for key in keys {
             match self.store.snapshot_view(key).tier {
                 Some(owl_store::Tier::Gpu) => {
-                    if self.store.snapshot_view(key).durability == Some(owl_store::SnapDurability::Transient)
+                    if self.store.snapshot_view(key).durability == Some(owl_store::protocol::SnapDurability::Transient)
                     {
                         self.release_snap_for_session(session_id, key)?;
                         owl_shared::metrics::with_metrics_store(|m| {
@@ -575,19 +581,31 @@ impl<D: DeviceClient> Engine<D> {
             return Ok(());
         }
         let page = self.device.dev.pool.geom.page.max(1);
-        let mut tried: Vec<u64> = Vec::new();
-        while let Some(plan) = self.store.plan_idle_reconcile_step(page, &tried) {
-            tried.push(plan.session);
+        let mut feedback = owl_store::protocol::ColdReclaimFeedback::Start;
+        loop {
+            let step = {
+                let active_sessions = self.ingress.active_sessions();
+                let queued_sessions = self.ingress.queued_sessions();
+                self.store.idle_reconcile_step(
+                    page,
+                    &active_sessions,
+                    &queued_sessions,
+                    feedback,
+                )
+            };
+            let Some(plan) = step else { break };
+            let session = plan.session;
             match self.execute_cold_reclaim_plan(&plan, page).await {
                 Ok(_) => {}
                 Err(e) => {
                     owl_shared::log_warn!(
                         "store",
                         "idle 配对协调会话 {:#x} 失败（继续下一位）：{e}",
-                        plan.session
+                        session
                     );
                 }
             }
+            feedback = owl_store::protocol::ColdReclaimFeedback::ReclaimDone { session };
         }
         self.sync_pool_account()?;
         Ok(())
@@ -613,17 +631,29 @@ impl<D: DeviceClient> Engine<D> {
         protect_session: u64,
     ) -> Result<usize> {
         let page = self.device.dev.pool.geom.page.max(1);
-        let mut tried: Vec<u64> = Vec::new();
         let mut moved = 0usize;
-        while let Some(owl_store::ColdReclaimStep::OffloadIdleTail {
-            session,
-            max_blocks,
-            protect_chains,
-        }) = self
-            .store
-            .plan_idle_tail_offload_step(want_free, protect_session, page, &tried)
-        {
-            tried.push(session);
+        let mut feedback = owl_store::protocol::ColdReclaimFeedback::Start;
+        loop {
+            let step = {
+                let active_sessions = self.ingress.active_sessions();
+                let queued_sessions = self.ingress.queued_sessions();
+                self.store.idle_tail_offload_step(
+                    want_free,
+                    protect_session,
+                    page,
+                    &active_sessions,
+                    &queued_sessions,
+                    feedback,
+                )
+            };
+            let Some(owl_store::protocol::ColdReclaimStep::OffloadIdleTail {
+                session,
+                max_blocks,
+                protect_chains,
+            }) = step
+            else {
+                break;
+            };
             match self
                 .offload_idle_session_prefix(session, Some(max_blocks), &protect_chains)
                 .await
@@ -634,13 +664,14 @@ impl<D: DeviceClient> Engine<D> {
                     "idle 尾段下沉失败(session={session:#x},继续下一位): {e}"
                 ),
             }
+            feedback = owl_store::protocol::ColdReclaimFeedback::OffloadDone { session };
         }
         Ok(moved)
     }
 
     pub(crate) async fn evict_cold_sessions_for_admission(
         &mut self,
-        facts: owl_store::AdmissionTurnFacts,
+        facts: crate::turn_admission::AdmissionTurnFacts,
     ) -> Result<bool> {
         let protect_session = facts.session;
         let (evicted, pages, changed) = self
@@ -693,31 +724,32 @@ impl<D: DeviceClient> Engine<D> {
         let free0 = self.store.store_facts()?.slots_free;
         let mut evicted = 0usize;
         let mut changed = false;
-        let mut offload_tried: Vec<u64> = Vec::new();
-        let mut reclaim_tried: Vec<u64> = Vec::new();
+        let mut feedback = owl_store::protocol::ColdReclaimFeedback::Start;
         loop {
             let step = match goal {
-                ReclaimGoal::Absolute(want_free) => self.store.plan_cold_reclaim_step(
-                    want_free,
-                    protect_session,
-                    page,
-                    &offload_tried,
-                    &reclaim_tried,
-                ),
-                ReclaimGoal::Admission { facts } => self.store.plan_turn_admission_reclaim_step(
-                    facts,
-                    &offload_tried,
-                    &reclaim_tried,
-                )?,
+                ReclaimGoal::Absolute(want_free) => {
+                    let active_sessions = self.ingress.active_sessions();
+                    let queued_sessions = self.ingress.queued_sessions();
+                    self.store.cold_reclaim_step_absolute(
+                        want_free,
+                        protect_session,
+                        page,
+                        &active_sessions,
+                        &queued_sessions,
+                        feedback,
+                    )
+                }
+                ReclaimGoal::Admission { facts } => {
+                    self.admission_reclaim_step(facts, feedback)?
+                }
             };
             let Some(step) = step else { break };
             match step {
-                owl_store::ColdReclaimStep::OffloadIdleTail {
+                owl_store::protocol::ColdReclaimStep::OffloadIdleTail {
                     session,
                     max_blocks,
                     protect_chains,
                 } => {
-                    offload_tried.push(session);
                     match self
                         .offload_idle_session_prefix(session, Some(max_blocks), &protect_chains)
                         .await
@@ -738,9 +770,9 @@ impl<D: DeviceClient> Engine<D> {
                             "压力缓解:idle 尾段下沉失败（继续下一位；session={session:#x}）: {e}"
                         ),
                     }
+                    feedback = owl_store::protocol::ColdReclaimFeedback::OffloadDone { session };
                 }
-                owl_store::ColdReclaimStep::ReclaimSession(plan) => {
-                    reclaim_tried.push(plan.session);
+                owl_store::protocol::ColdReclaimStep::ReclaimSession(plan) => {
                     let before = self.store.store_facts()?.slots_free;
                     match self.execute_cold_reclaim_plan(&plan, page).await {
                         Ok(true) => {
@@ -764,6 +796,7 @@ impl<D: DeviceClient> Engine<D> {
                             plan.session
                         ),
                     }
+                    feedback = owl_store::protocol::ColdReclaimFeedback::ReclaimDone { session: plan.session };
                 }
             }
         }
@@ -777,7 +810,7 @@ impl<D: DeviceClient> Engine<D> {
     /// **执行 store 给出的会话回收计划**：只做 I/O/落账，不做取舍。
     pub(crate) async fn execute_cold_reclaim_plan(
         &mut self,
-        plan: &owl_store::ColdSessionReclaimPlan,
+        plan: &owl_store::protocol::ColdSessionReclaimPlan,
         page: usize,
     ) -> Result<bool> {
         let sid = plan.session;
@@ -796,40 +829,71 @@ impl<D: DeviceClient> Engine<D> {
         let mut changed = false;
         for op in &plan.fallback {
             match op {
-                owl_store::ColdReclaimOp::DropSnaps { after_tokens } => {
-                    let keys = self.store.plan_session_snap_drop_keys(sid, *after_tokens);
+                owl_store::protocol::ColdReclaimOp::DropSnaps { after_tokens } => {
+                    let active = self.ingress.active_asset_facts();
+                    let queued = self.ingress.queued_asset_facts();
+                    let keys = self.store.plan_session_snap_drop_keys(
+                        sid,
+                        *after_tokens,
+                        &active,
+                        &queued,
+                    );
                     for key in keys {
                         self.release_snap_for_session(sid, key)?;
                         changed = true;
                     }
                 }
-                owl_store::ColdReclaimOp::TruncateTail { keep_tokens, tail } => {
-                    let dropped =
-                        self.store
-                            .truncate_session_tail(sid, *keep_tokens, page, *tail)?;
+                owl_store::protocol::ColdReclaimOp::TruncateTail { keep_tokens, tail } => {
+                    let positions_len = self.session_runtime.positions(sid).len();
+                    let (dropped, remaining_tokens) = self.store.truncate_session_tail(
+                        sid,
+                        *keep_tokens,
+                        page,
+                        *tail,
+                        positions_len,
+                    )?;
                     if dropped > 0 {
+                        self.session_runtime.bump_position_epoch(sid);
+                        self.session_runtime.clear_local_chain(sid);
+                        self.session_runtime.truncate_tokens(sid, remaining_tokens);
+                        self.session_runtime.truncate_positions(sid, remaining_tokens);
+                        let max_pos = crate::session_state::max_pos_of(
+                            self.session_runtime.positions(sid),
+                        );
+                        self.session_runtime.set_max_pos(sid, max_pos);
+                        let old_boundary = self.session_runtime.prompt_boundary(sid);
+                        self.session_runtime
+                            .set_prompt_boundary(sid, old_boundary.min(remaining_tokens));
                         changed = true;
                     }
                 }
-                owl_store::ColdReclaimOp::PruneToDepth { keep_blocks } => {
+                owl_store::protocol::ColdReclaimOp::PruneToDepth { keep_blocks } => {
                     self.store
                         .prune_session_to_depth(sid, *keep_blocks, usize::MAX)?;
                     changed = true;
                 }
-                owl_store::ColdReclaimOp::ResetForRebuild => {
+                owl_store::protocol::ColdReclaimOp::ResetForRebuild => {
                     self.store.reset_session_for_rebuild(sid)?;
+                    self.session_runtime.bump_position_epoch(sid);
+                    self.session_runtime.clear_local_chain(sid);
+                    self.session_runtime.set_max_pos(sid, 0);
+                    self.session_runtime.set_prompt_boundary(sid, 0);
+                    self.session_runtime.clear_tokens(sid);
+                    self.session_runtime.clear_positions(sid);
                     changed = true;
                 }
-                owl_store::ColdReclaimOp::PruneAll => {
+                owl_store::protocol::ColdReclaimOp::PruneAll => {
                     self.store.prune_session(sid, usize::MAX)?;
                     changed = true;
                 }
-                owl_store::ColdReclaimOp::Close => {
+                owl_store::protocol::ColdReclaimOp::Close => {
                     self.close_session(sid)?;
                     changed = true;
                 }
-                owl_store::ColdReclaimOp::FinishTailReclaim => {
-                    let cleanup = self.store.plan_session_tail_cleanup(sid);
+                owl_store::protocol::ColdReclaimOp::FinishTailReclaim => {
+                    let active = self.ingress.active_asset_facts();
+                    let queued = self.ingress.queued_asset_facts();
+                    let cleanup = self.store.plan_session_tail_cleanup(sid, &active, &queued);
                     for key in cleanup.drop_snaps {
                         self.release_snap_for_session(sid, key)?;
                         changed = true;

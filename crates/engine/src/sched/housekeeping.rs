@@ -45,7 +45,7 @@ pub(crate) struct Housekeeping {
     /// 待落盘 KV 的 `(session, tokens, 逐块图像指纹)`。
     /// 指纹必须**随令牌一起**带过来:落盘时会话可能已出表,而盘上内容的身份
     /// 必须与缓存树同源(含图像内容),否则重启 adopted 回来的含图链对不上。
-    pending_kv_checkpoint: Option<(u64, Vec<u32>, Vec<owl_store::BlockTag>)>,
+    pending_kv_checkpoint: Option<(u64, Vec<u32>, Vec<owl_store::protocol::BlockTag>)>,
 }
 
 impl Housekeeping {
@@ -88,7 +88,7 @@ impl Housekeeping {
         &mut self,
         sid: u64,
         tokens: Vec<u32>,
-        tags: Vec<owl_store::BlockTag>,
+        tags: Vec<owl_store::protocol::BlockTag>,
     ) {
         self.pending_kv_checkpoint = Some((sid, tokens, tags));
     }
@@ -96,7 +96,7 @@ impl Housekeeping {
     /// 取走待落盘(空转拍调;一次一拍,不排队 —— 同会话只留最新)。
     pub(crate) fn take_kv_checkpoint(
         &mut self,
-    ) -> Option<(u64, Vec<u32>, Vec<owl_store::BlockTag>)> {
+    ) -> Option<(u64, Vec<u32>, Vec<owl_store::protocol::BlockTag>)> {
         self.pending_kv_checkpoint.take()
     }
 

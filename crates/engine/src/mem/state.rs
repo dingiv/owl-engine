@@ -499,11 +499,11 @@ impl QsaBank {
     }
 
     /// store 的块布局片：每 QSA 层一个压缩平面，步长 = 每主块压缩行字节。
-    pub(crate) fn pool_pieces(&self) -> Vec<owl_store::PieceSpec> {
+    pub(crate) fn pool_pieces(&self) -> Vec<owl_store::protocol::PieceSpec> {
         let stride = self.plan.states_per_block * self.plan.idx_dim * elem_bytes(self.plan.dtype);
         self.compressed
             .iter()
-            .map(|c| owl_store::PieceSpec {
+            .map(|c| owl_store::protocol::PieceSpec {
                 buf: c.0.clone(),
                 stride_bytes: stride,
             })
@@ -1727,23 +1727,23 @@ impl StatePool {
 
     /// **主池布局**(engine 注册给 store 的 id 级描述;设计卷 §10.3 推论 A)。
     /// 每层 k/v 各一项;`stride_bytes` = 每页字节(槽步长)。
-    pub(crate) fn pool_layout(&self, epoch: u64) -> owl_store::PoolLayout {
+    pub(crate) fn pool_layout(&self, epoch: u64) -> owl_store::protocol::PoolLayout {
         let mut pieces = Vec::with_capacity(self.kv.kvs.len() * 4);
         for kv in &self.kv.kvs {
-            pieces.push(owl_store::PieceSpec {
+            pieces.push(owl_store::protocol::PieceSpec {
                 buf: kv.k_cache.0.clone(),
                 stride_bytes: self.per_page_bytes(kv.k_cache.0.dtype, kv.k_cache.1),
             });
-            pieces.push(owl_store::PieceSpec {
+            pieces.push(owl_store::protocol::PieceSpec {
                 buf: kv.v_cache.0.clone(),
                 stride_bytes: self.per_page_bytes(kv.v_cache.0.dtype, kv.v_cache.1),
             });
             if let Some(s) = kv.int8.as_ref() {
-                pieces.push(owl_store::PieceSpec {
+                pieces.push(owl_store::protocol::PieceSpec {
                     buf: s.k_scale.0.clone(),
                     stride_bytes: self.per_page_bytes(s.k_scale.0.dtype, s.k_scale.1),
                 });
-                pieces.push(owl_store::PieceSpec {
+                pieces.push(owl_store::protocol::PieceSpec {
                     buf: s.v_scale.0.clone(),
                     stride_bytes: self.per_page_bytes(s.v_scale.0.dtype, s.v_scale.1),
                 });
@@ -1752,25 +1752,25 @@ impl StatePool {
         if let Some(q) = &self.qsa {
             pieces.extend(q.pool_pieces());
         }
-        owl_store::PoolLayout {
-            class: owl_store::BlockClass::KvPage,
+        owl_store::protocol::PoolLayout {
+            class: owl_store::protocol::BlockClass::KvPage,
             epoch,
             pieces,
         }
     }
 
     /// **MTP 草稿链池布局**(独立页池;1 层 × k/v)。未开 = None。
-    pub(crate) fn mtp_pool_layout(&self, epoch: u64) -> Option<owl_store::PoolLayout> {
+    pub(crate) fn mtp_pool_layout(&self, epoch: u64) -> Option<owl_store::protocol::PoolLayout> {
         let kv = self.draft.mtp_kvs.as_ref()?;
-        Some(owl_store::PoolLayout {
-            class: owl_store::BlockClass::KvPage,
+        Some(owl_store::protocol::PoolLayout {
+            class: owl_store::protocol::BlockClass::KvPage,
             epoch,
             pieces: vec![
-                owl_store::PieceSpec {
+                owl_store::protocol::PieceSpec {
                     buf: kv.k_cache.0.clone(),
                     stride_bytes: self.mtp_page_bytes(kv.k_cache.0.dtype, kv.k_cache.1),
                 },
-                owl_store::PieceSpec {
+                owl_store::protocol::PieceSpec {
                     buf: kv.v_cache.0.clone(),
                     stride_bytes: self.mtp_page_bytes(kv.v_cache.0.dtype, kv.v_cache.1),
                 },
@@ -1807,7 +1807,7 @@ impl StatePool {
     // ⚠️ **门必须是 `any(test, feature = "e2e")`**（2026-10-18 W5 修）：`tests.rs` 在
     // `feature = "e2e"` 下也会编进 lib（无 cfg(test)）⇒ 只写 `#[cfg(test)]` 会让
     // **e2e 目标整体编不过**（`engine.e2e.rs` 恒 build 失败 = 那条门从未跑起来）。
-    /// **GDN 行字节 / 每活跃 turn**(`owl_store::BudgetInputs::gdn_row_bytes` 真源)。
+    /// **GDN 行字节 / 每活跃 turn**(`crate::admission_budget::BudgetInputs::gdn_row_bytes` 真源)。
     ///
     /// 口径:每层四件(conv_q/conv_k/conv_v/rec)的分配宽 = `gdn_slots × 单槽宽`
     /// (`StatePool::alloc` 里显式乘过)⇒ **行字节 = 池总字节 ÷ gdn_slots**。
@@ -1874,7 +1874,7 @@ impl StatePool {
 
     /// **草稿池字节**(MTP 链 / DFlash2 ring;关 = 0)。DFlash2 自 2026-10-22
     /// 起按 **window+block 的 ring** 分配(不再等于第二个主池);MTP 链仍按
-    /// `pool_tokens` 线性(`BudgetInputs::draft_pool_bytes`)。
+    /// `pool_tokens` 线性(`crate::admission_budget::BudgetInputs::draft_pool_bytes`)。
     // 调用约束:**池已装配之后**才可读(准入预算组装 `assemble_budget` / 预算探针);
     // 生产热路径不调。原 `#[cfg(any(test, feature = "e2e"))]` 门对前者过严(2026-10-19 合并)。
     pub(crate) fn draft_pool_bytes(&self) -> usize {
@@ -2210,7 +2210,7 @@ impl StatePool {
         for (r, table) in rows.iter().enumerate() {
             if let Some(i) = table
                 .iter()
-                .position(|x| owl_store::is_host_placeholder(*x))
+                .position(|x| owl_store::protocol::is_host_placeholder(*x))
             {
                 return Err(ModelError::Msg(format!(
                     "write_bt_batch:行 {r} 第 {i} 项是宿主占位符 —— 不得写设备块表"
@@ -2609,14 +2609,14 @@ impl StatePool {
 
     /// 片规格(逐 (层,quad);槽内偏移由 store 的 `plan_snap_*` 按
     /// `dev_off = 槽 × 行宽` 算 —— 布局本身与槽无关)。
-    pub(crate) fn snap_pieces_at(&self, _slot: u32) -> Vec<owl_store::PieceSpec> {
-        let mut pieces: Vec<owl_store::PieceSpec> = self
+    pub(crate) fn snap_pieces_at(&self, _slot: u32) -> Vec<owl_store::protocol::PieceSpec> {
+        let mut pieces: Vec<owl_store::protocol::PieceSpec> = self
             .gdn
             .snaps
             .bufs
             .iter()
             .zip(&self.gdn.snaps.row_bytes)
-            .map(|(b, rb)| owl_store::PieceSpec {
+            .map(|(b, rb)| owl_store::protocol::PieceSpec {
                 buf: b.0.clone(),
                 stride_bytes: *rb,
             })
@@ -2627,7 +2627,7 @@ impl StatePool {
             pieces.extend(
                 ple.snap_pieces()
                     .into_iter()
-                    .map(|(b, rb)| owl_store::PieceSpec {
+                    .map(|(b, rb)| owl_store::protocol::PieceSpec {
                         buf: b.0.clone(),
                         stride_bytes: rb,
                     }),
@@ -2638,9 +2638,9 @@ impl StatePool {
 
     /// **状态快照域设备布局**(boot 注册给 store;§25.2):快照 = 一种"块"
     /// (槽 × 片),片 = 每 (层,quad) 一行宽。
-    pub(crate) fn snap_pool_layout(&self, epoch: u64) -> owl_store::PoolLayout {
-        owl_store::PoolLayout {
-            class: owl_store::BlockClass::GdnRow,
+    pub(crate) fn snap_pool_layout(&self, epoch: u64) -> owl_store::protocol::PoolLayout {
+        owl_store::protocol::PoolLayout {
+            class: owl_store::protocol::BlockClass::GdnRow,
             epoch,
             pieces: self.snap_pieces_at(0),
         }
@@ -3114,7 +3114,7 @@ impl StatePool {
         // 段边界回灌,或改用视图路径)。
         if let Some(i) = table
             .iter()
-            .position(|b| owl_store::is_host_placeholder(*b))
+            .position(|b| owl_store::protocol::is_host_placeholder(*b))
         {
             return Err(ModelError::Msg(format!(
                 "write_bt:块表第 {i} 项是宿主占位符(部分驻留的链洞)—— 不得写设备块表;                 请先回灌(段边界)或走视图页表"
@@ -3194,7 +3194,7 @@ impl StatePool {
 /// (原实现里 `nb`/`page`/`paged` 在多处重复推导,新增一档就要同步多处)。
 struct AllocCtx<'a> {
     plan: &'a PoolPlan,
-    capacity: owl_store::BootPoolPlan,
+    capacity: owl_store::protocol::BootPoolPlan,
     geom: PoolGeom,
     /// KV 池元素 dtype(量化枚举的单一映射)
     kv_dt: Dtype,
@@ -3240,7 +3240,7 @@ impl<'a> AllocCtx<'a> {
             "boot",
             "StatePool::alloc 进入(n_full={n_full} kv_dtype={kv_dt:?})"
         );
-        let capacity = owl_store::plan_boot_pool(boot_pool_facts(
+        let capacity = owl_store::protocol::plan_boot_pool(boot_pool_facts(
             dims,
             layer_types,
             layer_windows,
@@ -3286,7 +3286,7 @@ fn boot_pool_facts(
     layer_windows: &[usize],
     plan: &PoolPlan,
     prefill_chunk: usize,
-) -> owl_store::BootPoolFacts {
+) -> owl_store::protocol::BootPoolFacts {
     let kv_dt = owl_models::kernel::kv_pool_dtype(plan.kv, dims.dtype);
     let pol = kv_paged_policy(dims.dtype);
     let paged = pol.is_some();
@@ -3304,7 +3304,7 @@ fn boot_pool_facts(
     } else {
         0
     };
-    owl_store::BootPoolFacts {
+    owl_store::protocol::BootPoolFacts {
         seq_tokens: plan.seq_tokens,
         sessions: plan.pool_sessions.max(1),
         manual_pool_tokens: if plan.pool_auto {

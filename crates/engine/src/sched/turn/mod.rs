@@ -112,7 +112,7 @@ pub struct TurnOpts {
     /// 语义 = 对 KVMem 式损失的耐受度:`Strict` = 全量 dense 驻留(禁选择层)。
     /// **本刀只实做 `Strict`** —— 非 `Strict` 在提交边界**响亮拒**(选择层
     /// B 轴未落地,地板语义无从兼现,§23.5)。
-    pub dense_floor: Option<owl_store::TurnFloor>,
+    pub dense_floor: Option<owl_store::protocol::TurnFloor>,
     /// **VLM 图像输入**(2026-10-20 视觉接线;2026-10-23 多图):空 = 纯文本
     /// (逐字节旧行为)。**单请求可多图**(按内容序);`VlmImage` 是服务面
     /// 预处理的输出契约;`evict` = 客户端声明「这张图将来可能被删」
@@ -419,6 +419,20 @@ pub(crate) struct Turn {
     pub(crate) resident_cached: usize,
     /// **提交时刻**(单调毫秒;排队时长/`/debug/vram → queued[]` 的真源)
     pub(crate) submitted_ms: u64,
+    /// 与当前会话 token 账的公共前缀 token 数（保护面事实）。
+    pub(crate) session_common_tokens: usize,
+    /// 删图轮保护面预计算：leave-gap 真正会复用的旧链身份。
+    pub(crate) protect_leave_gap_chains: Vec<owl_store::ChainHash>,
+    /// 删图轮保护面预计算：GDN 恢复点快照。
+    pub(crate) protect_leave_gap_snap: Option<owl_store::SnapKey>,
+    /// 按页折叠后的块内容指纹。
+    pub(crate) tags: Vec<owl_store::protocol::BlockTag>,
+    /// 排队快照布局点。
+    pub(crate) msg_snaps: Vec<usize>,
+    /// 与布局点同序的角色。
+    pub(crate) msg_snap_roles: Vec<owl_store::protocol::SnapRole>,
+    /// 与布局点同序的键。
+    pub(crate) msg_snap_keys: Vec<Option<owl_store::SnapKey>>,
 }
 
 /// 活跃 turn(占用执行位的完整运行态)
@@ -496,6 +510,20 @@ pub(crate) struct ActiveTurn {
     pub(crate) img_spans: Vec<crate::vision::ImgSpan>,
     /// 本轮 prompt 的 pad 区间(收口与 `img_spans` 一起写回)
     pub(crate) img_pads: Vec<(usize, usize)>,
+    /// 活跃快照布局点。
+    pub(crate) msg_snaps: Vec<usize>,
+    /// 与布局点同序的角色。
+    pub(crate) msg_snap_roles: Vec<owl_store::protocol::SnapRole>,
+    /// 与布局点同序的键。
+    pub(crate) msg_snap_keys: Vec<Option<owl_store::SnapKey>>,
+    /// 本 turn 最新边界快照。
+    pub(crate) last_snap: Option<owl_store::SnapKey>,
+    /// 最新边界快照 offset。
+    pub(crate) last_snap_at: Option<usize>,
+    /// 本 turn 起跑复用锚点快照。
+    pub(crate) reuse_snap: Option<owl_store::SnapKey>,
+    /// 复用锚点 offset。
+    pub(crate) reuse_snap_at: Option<usize>,
     /// rank0 / rank1 的 VLM 备料(TP2 各备一份;merged 是本 rank 设备块)
     pub(crate) vlm: Option<crate::vision::VlmPrepared>,
     pub(crate) vlm_peer: Option<crate::vision::VlmPrepared>,
@@ -640,6 +668,152 @@ impl TurnLedger {
             return false;
         };
         a.ttft_warned = true;
+        true
+    }
+
+    /// 活跃 turn 的资产归属事实（Store 保护/回收策略输入）。
+    pub(crate) fn active_asset_facts(
+        &self,
+    ) -> Vec<owl_store::protocol::ActiveTurnAssetFacts<'_>> {
+        self.active
+            .iter()
+            .map(|a| owl_store::protocol::ActiveTurnAssetFacts {
+                turn: a.id,
+                session: a.session_id,
+                msg_snap_keys: &a.msg_snap_keys,
+                last_snap: a.last_snap,
+                reuse_snap: a.reuse_snap,
+            })
+            .collect()
+    }
+
+    /// 排队 turn 的资产归属事实（Store 保护/回收策略输入）。
+    pub(crate) fn queued_asset_facts(
+        &self,
+    ) -> Vec<owl_store::protocol::QueuedTurnAssetFacts<'_>> {
+        self.queue
+            .iter()
+            .map(|t| owl_store::protocol::QueuedTurnAssetFacts {
+                turn: t.id,
+                session: t.session_id,
+                prompt_ids: &t.prompt_ids,
+                session_common_tokens: t.session_common_tokens,
+                protect_leave_gap_chains: &t.protect_leave_gap_chains,
+                protect_leave_gap_snap: t.protect_leave_gap_snap,
+                tags: &t.tags,
+                positions_gap: t.positions_gap,
+                deletion_first_a: t.deletion.as_ref().and_then(|p| p.first()).map(|f| f.a),
+                deletion_ranges: t
+                    .deletion
+                    .as_ref()
+                    .map(|p| p.ranges.as_slice())
+                    .unwrap_or(&[]),
+                msg_snap_keys: &t.msg_snap_keys,
+            })
+            .collect()
+    }
+
+    pub(crate) fn active_sessions(&self) -> Vec<u64> {
+        self.active.iter().map(|a| a.session_id).collect()
+    }
+
+    pub(crate) fn queued_sessions(&self) -> Vec<u64> {
+        self.queue.iter().map(|t| t.session_id).collect()
+    }
+
+    pub(crate) fn active_mut_by_id(&mut self, id: u64) -> Option<&mut ActiveTurn> {
+        self.active.iter_mut().find(|a| a.id == id)
+    }
+
+    pub(crate) fn queued_mut_by_id(&mut self, id: u64) -> Option<&mut Turn> {
+        self.queue.iter_mut().find(|t| t.id == id)
+    }
+
+    pub(crate) fn active_snap_points(&self, turn: u64) -> Option<&[usize]> {
+        self.active_by_id(turn).map(|a| a.msg_snaps.as_slice())
+    }
+
+    pub(crate) fn active_snap_role(&self, turn: u64, at: usize) -> Option<owl_store::protocol::SnapRole> {
+        let a = self.active_by_id(turn)?;
+        let i = a.msg_snaps.binary_search(&at).ok()?;
+        a.msg_snap_roles.get(i).copied()
+    }
+
+    pub(crate) fn active_last_snap(&self, turn: u64) -> Option<(usize, owl_store::SnapKey)> {
+        let a = self.active_by_id(turn)?;
+        a.last_snap_at.zip(a.last_snap)
+    }
+
+    pub(crate) fn note_active_snap_point(&mut self, turn: u64, at: usize) -> bool {
+        if at == 0 {
+            return true;
+        }
+        let Some(a) = self.active_mut_by_id(turn) else {
+            return false;
+        };
+        if let Err(pos) = a.msg_snaps.binary_search(&at) {
+            a.msg_snaps.insert(pos, at);
+            a.msg_snap_roles.insert(pos, owl_store::protocol::SnapRole::Tail);
+            a.msg_snap_keys.insert(pos, None);
+        }
+        true
+    }
+
+    pub(crate) fn note_active_snap_key(
+        &mut self,
+        turn: u64,
+        at: usize,
+        key: owl_store::SnapKey,
+    ) -> bool {
+        let Some(a) = self.active_mut_by_id(turn) else {
+            return false;
+        };
+        if let Ok(i) = a.msg_snaps.binary_search(&at) {
+            a.msg_snap_keys[i] = Some(key);
+        }
+        true
+    }
+
+    pub(crate) fn note_active_last_snap(
+        &mut self,
+        turn: u64,
+        key: owl_store::SnapKey,
+        at: usize,
+    ) -> bool {
+        let Some(a) = self.active_mut_by_id(turn) else {
+            return false;
+        };
+        a.last_snap = Some(key);
+        a.last_snap_at = Some(at);
+        true
+    }
+
+    pub(crate) fn clear_active_last_snap(&mut self, turn: u64) -> bool {
+        let Some(a) = self.active_mut_by_id(turn) else {
+            return false;
+        };
+        a.last_snap = None;
+        a.last_snap_at = None;
+        true
+    }
+
+    pub(crate) fn commit_active_snap_layout(
+        &mut self,
+        turn: u64,
+        points: &[usize],
+        roles: &[owl_store::protocol::SnapRole],
+        keys: &[Option<owl_store::SnapKey>],
+        last_snap: Option<owl_store::SnapKey>,
+        last_snap_at: Option<usize>,
+    ) -> bool {
+        let Some(a) = self.active_mut_by_id(turn) else {
+            return false;
+        };
+        a.msg_snaps = points.to_vec();
+        a.msg_snap_roles = roles.to_vec();
+        a.msg_snap_keys = keys.to_vec();
+        a.last_snap = last_snap;
+        a.last_snap_at = last_snap_at;
         true
     }
 

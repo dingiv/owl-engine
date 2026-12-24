@@ -202,6 +202,18 @@ pub struct Engine<D: DeviceClient> {
     pub ingress: TurnLedger,
     /// 会话/块/快照账房（原 `memory.bank`；直接作为 Engine 字段）。
     pub store: Store,
+    /// **KVMem 选择层 Mean-K 索引**（B 轴；engine 私有，字节事实上报 Store）。
+    pub(crate) kvmem_index: Option<crate::kvmem::MeanKIndex>,
+    /// **MoE 专家驻留账 + 换页审计**（engine 私有；不再住 Store）。
+    pub(crate) moe_state: crate::mem::MoeState,
+    /// **Session 运行态账**（Phase 1.3：tokens/positions/guard/turn_gate 逐步迁入）。
+    pub(crate) session_runtime: crate::session_state::SessionRuntimeStore,
+    /// **整卡显存计划**（Phase 1.4：自 Store pool/plan 迁回；boot 唯一事实源）。
+    pub(crate) memory_plan: Option<crate::memory_plan::MemoryPlan>,
+    /// **整卡预算分解与准入判据**（Phase 1.4：自 Store policy/budget 迁回）。
+    pub(crate) vram_budget: crate::admission_budget::VramBudget,
+    /// **准入门控状态机**（Phase 1.4：会话守卫 / 槽位 / 退避）。
+    pub(crate) admission_gate: crate::admission_gate::AdmissionGate,
     /// 草稿 ring 沿用标签账。
     pub(crate) draft_ring: crate::spec::DraftRuntime,
     /// 在飞的下沉命令（原 `memory.host.pending_out`）。

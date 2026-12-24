@@ -55,30 +55,14 @@ fn report_host_used_includes_kv_block_host_blocks() {
     assert_eq!(rep.tiers.gpu_used, 0, "GPU 预留面语义不因 host 行走样");
 }
 
-/// **B-0 门(store 侧)**:索引几何注册 + 登记入账(host/Index 行)+ 出账平衡。
+/// **B-0 门(store 侧)**:索引归 engine，只按引擎上报的字节事实入容量账/报告。
 #[test]
-fn index_registers_into_the_ledger_and_balances() {
+fn external_index_bytes_report_into_ledger_and_balance() {
     let mut r = core(2);
-    r.attach_index(2, 1, 2).expect("注册几何");
-    assert_eq!(r.index_bytes(), 0);
-    let b = ChainHash::new(42);
-    let entries = vec![
-        crate::kvmem::MeanKEntry {
-            layer: 0,
-            kv_head: 0,
-            k_bar: vec![0, 0],
-        },
-        crate::kvmem::MeanKEntry {
-            layer: 0,
-            kv_head: 1,
-            k_bar: vec![0, 0],
-        },
-    ];
-    r.index_register(b, entries.clone()).expect("登记");
     let per_block = 2 * 2 * 2; // 条目 × dim × f16
-    assert_eq!(r.index_bytes(), per_block);
+    r.report_index_bytes(per_block).expect("上报索引字节");
     let rep = r.report().expect("报告");
-    assert_eq!(rep.tiers.host_used, per_block, "索引进 host 层账");
+    assert_eq!(rep.tiers.host_used, per_block, "索引字节进 host 层账");
     assert!(
         rep.tiers
             .cells
@@ -87,17 +71,14 @@ fn index_registers_into_the_ledger_and_balances() {
         "报告应有 Index cell 行:{:?}",
         rep.tiers.cells
     );
-    // 形状错 = 响亮拒(不进账)
-    assert!(r
-        .index_register(ChainHash::new(43), vec![entries[0].clone()])
-        .is_err());
-    assert_eq!(r.index_bytes(), per_block, "拒后账不动");
+    // 幂等覆盖：同量不重复入账
+    r.report_index_bytes(per_block).expect("幂等上报");
+    assert_eq!(r.report().expect("报告").tiers.host_used, per_block);
     // 出账
-    r.index_drop(b).expect("出账");
-    assert_eq!(r.index_bytes(), 0);
+    r.report_index_bytes(0).expect("索引清零");
     assert_eq!(
         r.report().expect("报告").tiers.host_used,
         0,
-        "出账后 host 层归零"
+        "清零后 host 层归零"
     );
 }

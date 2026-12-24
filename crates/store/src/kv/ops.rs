@@ -589,3 +589,113 @@ impl StoreCore {
         Ok((kv_dropped, snap_freed))
     }
 }
+
+impl Store {
+    /// 宿主层 KV 空闲槽数。
+    pub(crate) fn host_free_slots(&self) -> crate::StoreResult<usize> {
+        self.core.kv_blocks.host_free_slots()
+    }
+
+    /// 宿主满时的溢写计划（快照先、KV 后）。
+    pub fn plan_host_spill(
+        &self,
+        need: usize,
+        protect: &[crate::ChainHash],
+    ) -> crate::StoreResult<crate::pool::HostSpillPlan> {
+        self.core.plan_host_spill(need, protect)
+    }
+
+    /// 取宿主块内容（用于 swap/回灌）。
+    pub fn host_take(&mut self, hash: crate::ChainHash) -> crate::StoreResult<crate::HostBlock> {
+        self.core.kv_blocks.host_take(hash)
+    }
+
+    /// 放回宿主块内容（失败回滚/回填）。
+    pub fn host_put(
+        &mut self,
+        hash: crate::ChainHash,
+        buf: crate::HostBlock,
+    ) -> crate::StoreResult<()> {
+        self.core.kv_blocks.host_put(hash, buf)
+    }
+
+    /// swap 落账。
+    pub fn commit_swap(
+        &mut self,
+        out: &[(crate::ChainHash, u32)],
+        incoming: &[crate::ChainHash],
+        out_host: crate::SlotTable,
+        in_host: crate::SlotTable,
+    ) -> crate::StoreResult<()> {
+        self.core
+            .kv_blocks
+            .commit_swap(out, incoming, out_host, in_host)
+    }
+
+    /// 链尾设备驻留块（从叶往根，最多 max_blocks）。
+    pub fn tail_device_blocks(
+        &self,
+        tail: crate::ChainHash,
+        max_blocks: usize,
+    ) -> Vec<crate::ChainHash> {
+        self.core.kv_blocks.tail_device_blocks(tail, max_blocks)
+    }
+
+    /// 链上全部块身份（root → tail）。
+    pub fn chain_blocks(&self, tail: crate::ChainHash) -> Vec<crate::ChainHash> {
+        self.core.kv_blocks.chain_blocks(tail)
+    }
+
+    /// 整会话分支塌缩（保留前缀）。
+    pub fn prune_session_to_depth(
+        &mut self,
+        session: u64,
+        keep_blocks: usize,
+        max_blocks: usize,
+    ) -> crate::StoreResult<usize> {
+        self.core
+            .kv_blocks
+            .prune_session_to_depth(session, keep_blocks, max_blocks)
+    }
+
+    /// 整会话分支塌缩（不保留前缀）。
+    pub fn prune_session(&mut self, session: u64, max_blocks: usize) -> crate::StoreResult<usize> {
+        self.core.kv_blocks.prune_session(session, max_blocks)
+    }
+
+    /// 单链尾删。
+    pub fn prune_branch(
+        &mut self,
+        tail: crate::ChainHash,
+        max_blocks: usize,
+    ) -> crate::StoreResult<usize> {
+        self.core.kv_blocks.prune_branch(tail, max_blocks)
+    }
+
+    /// 宿主让位计数。
+    pub fn host_relief_blocks(&self) -> u64 {
+        self.core.kv_blocks.host_relief_blocks()
+    }
+
+    /// 离树盘孤儿结算。
+    pub fn settle_disk_orphans(&mut self) -> crate::StoreResult<usize> {
+        self.core.settle_disk_orphans()
+    }
+
+    /// 取出待删盘文件路径。
+    pub fn take_disk_unlinks(&mut self) -> Vec<std::path::PathBuf> {
+        self.core.disk.take_unlinks()
+    }
+}
+
+impl Store {
+    /// 召回信号（attention-aware 驱逐策略的 keep-score 输入）。
+    pub fn note_recall(&self, selected: &[crate::ChainHash]) -> crate::StoreResult<()> {
+        self.core.gate.note_recall(selected)
+    }
+
+    /// 前缀复用成功后的链 LRU 触达（存储资产账操作）。
+    pub fn touch_chains(&mut self, hashes: &[crate::ChainHash]) {
+        self.core.kv_blocks.touch_chains(hashes);
+    }
+}

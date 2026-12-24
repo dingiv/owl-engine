@@ -6,6 +6,23 @@ use super::*;
 use owl_models::Dtype;
 
 impl<D: DeviceClient> Engine<D> {
+    /// 登记一块扁平索引并把总字节事实报给 Store（容量账/报告面）。
+    fn register_index_flat_checked(
+        &mut self,
+        hash: owl_store::ChainHash,
+        flat: Vec<u16>,
+    ) -> Result<()> {
+        let ix = self.kvmem_index.as_mut().ok_or_else(|| {
+            owl_iface::contract::ModelError::Msg(
+                "选择层索引未注册(engine 应在 boot 挂接索引)".into(),
+            )
+        })?;
+        ix.register_flat(hash, flat)?;
+        let bytes = ix.bytes();
+        self.store.report_index_bytes(bytes)?;
+        Ok(())
+    }
+
     /// **B-0 索引采集(批版)**(回读形态;§8.1 路 A;2026-10-20 批化+并行):
     /// 块边界新增的 N 块**一次 D2H** + **多线程 host 解码**,再逐块登记。
     ///
@@ -24,7 +41,7 @@ impl<D: DeviceClient> Engine<D> {
         if items.is_empty() {
             return Ok(());
         }
-        let Some(ix_geom) = self.store.index_geometry() else {
+        let Some(ix_geom) = self.kvmem_index.as_ref().map(|i| i.geometry()) else {
             return Ok(()); // 索引未注册(未开采集)
         };
         let (dim, layers, kv_heads) = ix_geom;
@@ -42,7 +59,7 @@ impl<D: DeviceClient> Engine<D> {
         let k_scale_bytes = k_scale_elems * std::mem::size_of::<u16>();
         let todo: Vec<&(owl_store::ChainHash, usize, usize)> = items
             .iter()
-            .filter(|(h, _, _)| !self.store.index_contains(*h))
+            .filter(|(h, _, _)| !self.kvmem_index.as_ref().is_some_and(|i| i.contains(*h)))
             .collect();
         if todo.is_empty() {
             return Ok(());
@@ -128,7 +145,7 @@ impl<D: DeviceClient> Engine<D> {
                             }
                             let kbuf = &all[i * per_block_bytes..(i + 1) * per_block_bytes];
                             let mut collector =
-                                owl_store::MeanKCollector::new(dim, layers, kv_heads)?;
+                                crate::kvmem::MeanKCollector::new(dim, layers, kv_heads)?;
                             let mut row = vec![0.0f32; hd];
                             for li in 0..layers {
                                 let lb = &kbuf[li * page_bytes..(li + 1) * page_bytes];
@@ -184,7 +201,7 @@ impl<D: DeviceClient> Engine<D> {
         }
         for (i, entries) in by_idx.into_iter().enumerate() {
             let (hash, _, _) = todo[i];
-            self.store.index_register_flat(
+            self.register_index_flat_checked(
                 *hash,
                 entries.ok_or_else(|| {
                     owl_iface::contract::ModelError::Msg(format!("索引采集漏块:第 {i} 块无条目"))
@@ -382,7 +399,7 @@ impl<D: DeviceClient> Engine<D> {
                 .chunks_exact(2)
                 .map(|c| u16::from_le_bytes([c[0], c[1]]))
                 .collect();
-            self.store.index_register_flat(*hash, flat)?;
+            self.register_index_flat_checked(*hash, flat)?;
             off = end;
         }
         let el = t_index.elapsed().as_secs_f64() * 1000.0;

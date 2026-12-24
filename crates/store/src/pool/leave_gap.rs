@@ -5,7 +5,7 @@
 //! 与保护面必须对「删图轮到底能复用哪些旧页」用**同一把尺子**，所以下沉到这里。
 //! engine 侧 `img_evict` 原路径做 re-export，行为不变。
 //!
-//! 附加的 [`Store::leave_gap_reuse_plan`] 只读会话账/块账/快照账，返回：
+//! 附加的 [`Store::plan_leave_gap_reuse`] 只读会话账/块账/快照账，返回：
 //! - 真会复用的旧页哈希（保护面只保护这些，不再整条旧链全保护）；
 //! - 其中设备驻留的 token 数（准入 `resident_cached` 扣减；否则旧链和新链
 //!   双算会把池判成 `hardware_capacity`）；
@@ -219,17 +219,6 @@ pub struct LeaveGapReusePlan {
 }
 
 impl Store {
-    /// store 视角的「快照物理在场」（设备层的槽归属由 engine 保证；这里按
-    /// 层账 + 宿主/盘内容判定；缺失就是不可用，不猜）。
-    fn leave_gap_snap_present(&self, key: SnapKey) -> bool {
-        match self.core.snapshot.state.locate(key) {
-            Some(Tier::Gpu) => true,
-            Some(Tier::Host) => self.snap_host_contains(key),
-            Some(Tier::Disk) => self.snap_disk_contains(key),
-            None => false,
-        }
-    }
-
     /// **删图轮留坑（leave-gap）计划**：store 出唯一页映射/复用面，
     /// engine 只按计划执行 I/O。
     ///
@@ -238,6 +227,7 @@ impl Store {
     pub fn plan_leave_gap_reuse(
         &self,
         session: u64,
+        session_tokens: &[u32],
         prompt_ids: &[u32],
         ranges: &[TextDelete],
         page: usize,
@@ -250,7 +240,7 @@ impl Store {
         // 可复用的旧页只到 `block_hashes`（链身份只在前缀 prefill 边界推进；
         // 生成尾跨页后 `tokens` 会比 hash 账多出整页，旧实现直接整条拒绝
         // leave-gap）。删点落在未 hash 尾页内仍由下方 `r.b > old_len` 拒绝。
-        let old_blocks = s.block_hashes.len().min(s.tokens.len() / page);
+        let old_blocks = s.block_hashes.len().min(session_tokens.len() / page);
         if old_blocks == 0 {
             return None;
         }
@@ -269,7 +259,7 @@ impl Store {
             return None;
         }
         let first = ranges.first()?;
-        if first.a > prompt_ids.len() || s.tokens[..first.a] != prompt_ids[..first.a] {
+        if first.a > prompt_ids.len() || session_tokens[..first.a] != prompt_ids[..first.a] {
             return None;
         }
         // 旧链每个块必须有载体（engine full_chain_slots 同判据：Unknown ⇒ 整条不吸收）。
@@ -302,7 +292,7 @@ impl Store {
             let mut k = 0usize;
             while k < page
                 && prompt_pos + k < prompt_ids.len()
-                && s.tokens[lo + k] == prompt_ids[prompt_pos + k]
+                && session_tokens[lo + k] == prompt_ids[prompt_pos + k]
             {
                 k += 1;
             }
@@ -334,7 +324,7 @@ impl Store {
         let resident_cached = resident_pages
             .saturating_mul(page)
             .min(prompt_ids.len())
-            .min(s.tokens.len());
+            .min(session_tokens.len());
         let cached_tokens = used.saturating_mul(page).min(prompt_ids.len());
         let restore_snap = match layout.restore {
             GapRestore::TailSnapshot => tail_key,
@@ -358,16 +348,4 @@ impl Store {
         })
     }
 
-    /// **删图轮留坑（leave-gap）复用估算**（store 内部路径：按层账判定快照在场）。
-    pub(crate) fn leave_gap_reuse_plan(
-        &self,
-        session: u64,
-        prompt_ids: &[u32],
-        ranges: &[TextDelete],
-        page: usize,
-    ) -> Option<LeaveGapReusePlan> {
-        self.plan_leave_gap_reuse(session, prompt_ids, ranges, page, |k| {
-            self.leave_gap_snap_present(k)
-        })
-    }
 }

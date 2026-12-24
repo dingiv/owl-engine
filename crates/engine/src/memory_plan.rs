@@ -5,7 +5,7 @@
 //! ```text
 //! CardPlan    = total / free_at_boot / reserve
 //! Fixed[]     = 权重 / GDN 格 / 快照 / 图 slab / warmup / 草稿池 ...
-//! PoolPlan    = 主 KV 池的页/token/字节几何
+//! MemoryPoolPlan    = 主 KV 池的页/token/字节几何
 //! TierPlan    = host / disk 分片
 //! MemoryPlan  = 上述四件的组合 + 卡面闭合校验
 //! ```
@@ -21,8 +21,8 @@
 //! - `Σfixed + pool + reserve` 超出卡面 ⇒ [`MemoryPlan::check_card`] 响亮报出
 //!   (是否拒启由 boot 策略决定,本模块不静默吞掉)。
 
-use crate::utils::error::{StoreError, StoreResult};
-use crate::tier::{Owner, Tier};
+use owl_iface::handle::Owner;
+use owl_store::{StoreError, StoreResult, Tier};
 
 /// 固定项身份(新增项必须显式命名;禁止 `Other("...")` 兜底)。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -172,7 +172,7 @@ pub struct CardPlan {
 
 /// 主 KV 池几何。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PoolPlan {
+pub struct MemoryPoolPlan {
     /// 管理面页数。
     pub pages: usize,
     /// 页宽(token/页)。
@@ -191,7 +191,7 @@ pub struct PoolPlan {
     pub gdn_row_bytes: usize,
 }
 
-impl PoolPlan {
+impl MemoryPoolPlan {
     /// 池是否已预分配(固定池档)。
     pub fn fixed(&self) -> bool {
         self.bytes > 0
@@ -280,7 +280,7 @@ pub struct MemoryPlan {
     /// 固定项(权重/GDN/快照/图/warmup/草稿池)。
     pub fixed: Vec<MemComponent>,
     /// 主 KV 池。
-    pub pool: PoolPlan,
+    pub pool: MemoryPoolPlan,
     /// 中层分片。
     pub tiers: TierPlan,
     /// 策略选择。
@@ -291,7 +291,7 @@ pub struct MemoryPlan {
 ///
 /// 所有字段都是来自 boot 的显式事实：卡面、权重、池几何、各固定项字节。
 /// `MemoryPlan::from_boot` 是唯一装配入口；engine 不再拼装 `CardPlan` /
-/// `PoolPlan` / `TierPlan` / `PlanPolicy` / `MemComponent`。
+/// `MemoryPoolPlan` / `TierPlan` / `PlanPolicy` / `MemComponent`。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MemoryPlanBoot {
     /// 卡标称 total（字节）。
@@ -338,10 +338,8 @@ impl MemoryPlan {
     /// 只接收 engine 报来的实测/配置事实；组件表、池几何、层级预算与策略
     /// 全在这里构造并校验。
     pub fn from_boot(boot: MemoryPlanBoot) -> StoreResult<Self> {
-        let tier_budget = crate::TierBudget::from_pool_sizes(
-            boot.ram_pool_size_mb,
-            boot.disk_pool_size_mb,
-        );
+        let host_bytes = boot.ram_pool_size_mb << 20;
+        let disk_bytes = boot.disk_pool_size_mb << 20;
         let page = boot.page_tokens.max(1);
         let pool_bytes = boot.pool_pages.saturating_mul(boot.block_bytes);
         let per_token_bytes = (boot.block_bytes / page).max(1);
@@ -434,7 +432,7 @@ impl MemoryPlan {
                 reserve_bytes: boot.reserve_bytes,
             },
             fixed,
-            PoolPlan {
+            MemoryPoolPlan {
                 pages: boot.pool_pages,
                 page_tokens: boot.page_tokens,
                 tokens: boot.pool_pages.saturating_mul(boot.page_tokens),
@@ -445,8 +443,8 @@ impl MemoryPlan {
                 gdn_row_bytes: boot.gdn_row_bytes,
             },
             TierPlan {
-                host_bytes: tier_budget.host_bytes,
-                disk_bytes: tier_budget.disk_bytes,
+                host_bytes,
+                disk_bytes,
             },
             PlanPolicy {
                 fixed_pool: pool_bytes > 0,
@@ -484,7 +482,7 @@ impl MemoryPlan {
         epoch: u64,
         card: CardPlan,
         fixed: Vec<MemComponent>,
-        pool: PoolPlan,
+        pool: MemoryPoolPlan,
         tiers: TierPlan,
         policy: PlanPolicy,
     ) -> StoreResult<Self> {
@@ -682,7 +680,7 @@ impl MemoryPlan {
     /// `runtime_floor` = 固定项中除权重、GDN 格、草稿池之外的部分
     /// (快照池 + 图 slab + warmup/杂项)。这样与 `VramBudget::v_avail`
     /// 的减法项一一对应,不会把同一批字节算两遍。
-    pub fn to_budget_inputs(&self) -> StoreResult<crate::policy::budget::BudgetInputs> {
+    pub(crate) fn to_budget_inputs(&self) -> StoreResult<crate::admission_budget::BudgetInputs> {
         // **权重 = 目标 + 草稿**(2026-11-16):草稿权重原先漏在 plan 外,
         // `free_at_boot` 又是在它装载之前取的 ⇒ 准入式少减 0.8G/rank。
         // 这里合成一个预算项;报告面仍用两个 `ComponentId` 分开显示。
@@ -703,7 +701,7 @@ impl MemoryPlan {
                      gdn_grid={gdn_grid}, draft={draft})"
                 ))
             })?;
-        Ok(crate::policy::budget::BudgetInputs {
+        Ok(crate::admission_budget::BudgetInputs {
             v_card_bytes: self.card.free_at_boot_bytes,
             weights_bytes: weights,
             runtime_floor_bytes: runtime_floor,
@@ -750,89 +748,7 @@ impl MemoryPlan {
     }
 }
 
-impl PoolPlan {
-    /// **自动池 token 预算**（对象入口；返回 `(pool_tokens, overcommit_path)`）。
-    pub fn auto_tokens(
-        seq_tokens: usize,
-        sessions: usize,
-        cap_tokens: usize,
-        per_tok_bytes: usize,
-        transient_mb: u64,
-        overcommit: bool,
-    ) -> std::result::Result<(usize, bool), String> {
-        auto_pool_tokens(
-            seq_tokens,
-            sessions,
-            cap_tokens,
-            per_tok_bytes,
-            transient_mb,
-            overcommit,
-        )
-    }
-}
 
-/// **自动池容量（并发感知；唯一产地）**。
-///
-/// 语义（`sessions = max_batch`）：
-/// - `sessions == 1`：池 = 单会话 ctx（逐字节旧行为；不扣瞬态）；
-/// - `sessions > 1`：池 = `min(cap − transient, seq × sessions)`；瞬态余量给
-///   prefill activation / 图 warmup / 内核惰性保留；
-/// - `seq > cap`：仅超卖档允许，池 = `cap − transient`（其余链块下沉）。
-///
-/// 返回 `(pool_tokens, overcommit_path)`。`Err` = 非超卖档连单请求都装不下
-/// （boot 应当响亮拒，不许静默缩 ctx）。
-pub(crate) fn auto_pool_tokens(
-    seq_tokens: usize,
-    sessions: usize,
-    cap_tokens: usize,
-    per_tok_bytes: usize,
-    transient_mb: u64,
-    overcommit: bool,
-) -> std::result::Result<(usize, bool), String> {
-    let sessions = sessions.max(1);
-    let per_tok = per_tok_bytes.max(1);
-    let transient_tok = (((transient_mb as usize) << 20) / per_tok).max(1);
-    if seq_tokens > cap_tokens {
-        if !overcommit {
-            return Err(format!(
-                "[store] 自动池装不下本档:max_context_length={}(+页对齐) > 预算可服务上限 ctx_max={}。\
-                 本档 per_tok={}B。修法:降 [runtime].max_context_length、降 per_tok\
-                 (池 fp8 / 减草稿池)、或开 [kvmem] 超卖(select_decode+select_partial+pool_overcommit)。",
-                seq_tokens, cap_tokens, per_tok_bytes
-            ));
-        }
-        return Ok((cap_tokens.saturating_sub(transient_tok).max(1), true));
-    }
-    if sessions == 1 {
-        // **单会话同样要留瞬态**（2026-11-16）：以前直接返回 seq，池把
-        // cap 里属于 prefill 工作区的那一段也吃了 ⇒ 运行期 free 卡在
-        // reserve 上、工作区被拒发。现在与多会话同式：usable = cap − transient。
-        let usable = cap_tokens.saturating_sub(transient_tok);
-        if seq_tokens > usable {
-            if !overcommit {
-                return Err(format!(
-                    "[store] 自动池装不下单请求:max_context_length={} > cap−瞬态={} (cap={} / 瞬态 {} MiB = {} tok)。\
-                     修法:降 max_context_length、降 prefill_chunk、或开 [kvmem] 超卖。",
-                    seq_tokens, usable, cap_tokens, transient_mb, transient_tok
-                ));
-            }
-            return Ok((usable.max(1), true));
-        }
-        return Ok((seq_tokens, false));
-    }
-    let usable = cap_tokens.saturating_sub(transient_tok);
-    let target = seq_tokens.saturating_mul(sessions);
-    let pool = target.min(usable).max(1);
-    if pool < seq_tokens && !overcommit {
-        return Err(format!(
-            "[store] 并发自动池装不下单请求:max_context_length={} > cap−瞬态={} \
-             (cap={} / 瞬态 {} MiB = {} tok)。修法:降 max_context_length、\
-             降 `prefill_chunk`、或开 [kvmem] 超卖。",
-            seq_tokens, usable, cap_tokens, transient_mb, transient_tok
-        ));
-    }
-    Ok((pool, false))
-}
 
 #[cfg(test)]
 mod tests {
@@ -846,8 +762,8 @@ mod tests {
         }
     }
 
-    fn pool() -> PoolPlan {
-        PoolPlan {
+    fn pool() -> MemoryPoolPlan {
+        MemoryPoolPlan {
             pages: 4,
             page_tokens: 32,
             tokens: 128,
@@ -1042,7 +958,7 @@ mod vram_closure_tests {
                 MemComponent::new(id, b, PlanSource::Measured, Tier::Gpu, Owner::System)
             })
             .collect();
-        let pool = PoolPlan {
+        let pool = MemoryPoolPlan {
             pages: 1,
             page_tokens: 32,
             tokens: 32,

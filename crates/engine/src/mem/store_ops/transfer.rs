@@ -28,14 +28,21 @@ impl<D: DeviceClient> Engine<D> {
                 line!(),
             );
         });
-        let mut table: Option<owl_store::SlotTable> = None;
+        let mut table: Option<owl_store::protocol::SlotTable> = None;
         for w in p.waiters {
             match w.await {
-                Ok(conn) => table = Some(owl_store::SlotTable::reclaim(conn)?),
+                Ok(conn) => table = Some(owl_store::protocol::SlotTable::reclaim(conn)?),
                 Err(e) => {
                     let pairs: Vec<(owl_store::ChainHash, u32)> =
                         p.blocks.iter().map(|(_, h, s)| (*h, *s)).collect();
-                    if let Err(ae) = self.store.finish_offload(&pairs, None) {
+                    if let Err(ae) = self.store.offload_step(
+                        &[],
+                        &[],
+                        owl_store::protocol::OffloadFeedback::SwapDone {
+                            blocks: pairs.clone(),
+                            outcome: None,
+                        },
+                    ) {
                         owl_shared::log_error!("store-rollback", "回滚再失败(原错误仍上抛):{ae}");
                     }
                     let patches: Vec<(usize, owl_store::ChainHash, u32)> =
@@ -57,7 +64,21 @@ impl<D: DeviceClient> Engine<D> {
         let Some(t) = table else { return Ok(()) };
         let pairs: Vec<(owl_store::ChainHash, u32)> =
             p.blocks.iter().map(|(_, h, s)| (*h, *s)).collect();
-        let n = self.store.finish_offload(&pairs, Some(t))?;
+        let n = match self.store.offload_step(
+            &[],
+            &[],
+            owl_store::protocol::OffloadFeedback::SwapDone {
+                blocks: pairs,
+                outcome: Some(t),
+            },
+        )? {
+            owl_store::protocol::OffloadStep::Done { n } => n,
+            _ => {
+                return Err(owl_iface::contract::ModelError::EngineInvariant {
+                    what: "offload_step(SwapDone) 未返回 Done".into(),
+                });
+            }
+        };
         owl_shared::metrics::with_metrics_store(|m| {
             m.counter_add("select.rec.out_committed", n as u64, file!(), line!());
         });

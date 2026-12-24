@@ -300,8 +300,8 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             } else {
                 for (b, &pg) in v.blocks.iter().zip(v.pages.iter()) {
                     match self.store.carrier_of(*b) {
-                        Ok(owl_store::Carrier::Device(slot)) if slot == pg => {}
-                        Ok(owl_store::Carrier::Device(slot)) => owl_shared::log_error!(
+                        Ok(owl_store::protocol::Carrier::Device(slot)) if slot == pg => {}
+                        Ok(owl_store::protocol::Carrier::Device(slot)) => owl_shared::log_error!(
                             "view-diag",
                             "视图页失守:block={b:?} 视图页={pg} 现槽={slot} pos={pos}"
                         ),

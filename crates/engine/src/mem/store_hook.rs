@@ -36,7 +36,8 @@
 //! 准入走 `StoreCore::plan_admission → commit_admission`，增长复用 `ActiveTurn.grant`。
 //! `Capacity` 只做保洁/腾位，不碰票。
 
-use owl_store::{Applied, ChainHash, Need, Protected, SnapDurability, SnapKey};
+use owl_store::{ChainHash, SnapKey};
+use owl_store::protocol::{Applied, Need, Protected, SnapDurability};
 
 /// 顶层三钩子。
 #[derive(Clone, Debug)]
@@ -264,8 +265,8 @@ impl StoreHook {
     pub(crate) fn label(&self) -> &'static str {
         match self {
             Self::Acquire(Acquire::Capacity { need, .. }) => match need.why() {
-                owl_store::NeedWhy::Admit => "acquire.admit",
-                owl_store::NeedWhy::Grow => "acquire.grow",
+                owl_store::protocol::NeedWhy::Admit => "acquire.admit",
+                owl_store::protocol::NeedWhy::Grow => "acquire.grow",
                 _ => "acquire.invalid",
             },
             Self::Acquire(Acquire::State(StateAcquire::Slot { .. })) => "acquire.state.slot",
@@ -288,7 +289,7 @@ impl StoreHook {
 #[cfg(test)]
 mod label_tests {
     use super::*;
-    use owl_store::NeedWhy;
+    use owl_store::protocol::NeedWhy;
 
     /// 指标名是外部观测契约；改名 = 看板断链，故用纯单测钉住。
     #[test]

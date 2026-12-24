@@ -102,11 +102,6 @@ impl SessionStore {
         self.table.len()
     }
 
-    /// 是否为空。
-    pub(crate) fn is_empty(&self) -> bool {
-        self.table.is_empty()
-    }
-
     /// 最近会话整链（Idle 保护面）。
     pub(crate) fn recent_session_chain(&self) -> Vec<crate::ChainHash> {
         self.table.recent_session_chain()
@@ -125,26 +120,6 @@ impl SessionStore {
     /// 指定会话最后一个可复用快照边界（过期锚点；取 msg_snap/Tail 更新者）。
     pub(crate) fn latest_reusable_snap_at(&self, id: u64) -> Option<(usize, crate::SnapKey)> {
         self.session(id).ok()?.latest_reusable_snap_at()
-    }
-
-    /// 会话前缀匹配（只读）。
-    pub(crate) fn match_prefix(
-        &self,
-        prompt: &[u32],
-        min_tokens: usize,
-        busy: &std::collections::HashSet<u64>,
-    ) -> Option<(u64, usize)> {
-        self.table.match_prefix(prompt, min_tokens, busy)
-    }
-
-    /// 图像内容变化时的会话身份（文本投影）。
-    pub(crate) fn match_prefix_text_only(
-        &self,
-        prompt: &[u32],
-        min_tokens: usize,
-        busy: &std::collections::HashSet<u64>,
-    ) -> Option<(u64, usize)> {
-        self.table.match_prefix_text_only(prompt, min_tokens, busy)
     }
 
     /// 会话资产投影。
@@ -286,10 +261,11 @@ impl SessionStore {
         &mut self,
         need_free: usize,
         busy: &std::collections::HashSet<u64>,
-    ) -> Result<usize> {
+    ) -> Result<(usize, Vec<u64>)> {
         let mut freed = 0usize;
+        let mut victims_released = Vec::new();
         if self.mtp_free_slots() >= need_free {
-            return Ok(0);
+            return Ok((0, victims_released));
         }
         let mut victims: Vec<(u64, u64)> = self
             .table
@@ -308,10 +284,7 @@ impl SessionStore {
             };
             let n = table.len();
             self.mtp_release_table(&mut table)?;
-            // 链没了 ⇒ "继承页数"事实也归零（否则 extend 会以为还借着一份）。
-            if let Ok(s) = self.table.session_mut(id) {
-                s.mtp_inherited_pages = 0;
-            }
+            victims_released.push(id);
             freed += n;
         }
         if freed > 0 {
@@ -321,7 +294,7 @@ impl SessionStore {
                 self.mtp_free_slots()
             );
         }
-        Ok(freed)
+        Ok((freed, victims_released))
     }
 
     /// 替换 MTP 表（先还旧表，失败恢复旧表）。

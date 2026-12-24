@@ -416,7 +416,7 @@ fn plan_kv_offload_relieves_host_before_lending_slots() {
     cfg.host_bytes = BLOCK_BYTES;
     let mut r = StoreCore::open(
         i,
-        AdmissionPolicy::new(2, QueuePolicy::Reject),
+        2,
         cfg,
         cell_for(&i),
     )
@@ -490,7 +490,7 @@ fn plan_kv_offload_blocks_relieves_host_before_lending_slots() {
     cfg.host_bytes = BLOCK_BYTES;
     let mut r = StoreCore::open(
         i,
-        AdmissionPolicy::new(2, QueuePolicy::Reject),
+        2,
         cfg,
         cell_for(&i),
     )
@@ -559,7 +559,7 @@ fn cold_deep_branch_collapses_in_one_planning_round() {
     cfg.host_bytes = 0; // 两个账域的宿主预算必须一致(装配期交叉校验)
     let mut r = StoreCore::open(
         i,
-        AdmissionPolicy::new(4, QueuePolicy::Reject),
+        4,
         cfg,
         cell_for(&i),
     )
@@ -837,7 +837,7 @@ fn swap_kv_works_when_host_is_exactly_full() {
     cfg.host_bytes = 0;
     let mut r = StoreCore::open(
         i,
-        AdmissionPolicy::new(2, QueuePolicy::Reject),
+        2,
         cfg,
         cell_for(&i),
     )
@@ -1000,7 +1000,7 @@ fn partially_hosted_device_prefix_goes_to_host_not_drop() {
     cfg.host_bytes = 64 << 20;
     let mut r = StoreCore::open(
         i,
-        AdmissionPolicy::new(2, QueuePolicy::Reject),
+        2,
         cfg,
         cell_for(&i),
     )

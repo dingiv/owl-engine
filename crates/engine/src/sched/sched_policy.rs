@@ -26,8 +26,8 @@
 //!
 //! # 不变式
 //!
-//! ## 准入（门控已下沉 store）
-//! - **A1 单一放行口**：引擎先问 store 的准入门控（`admission_gate_check`：
+//! ## 准入（门控在 engine，容量计划在 store）
+//! - **A1 单一放行口**：引擎先问本地准入门控（`admission_gate`：
 //!   槽位/同会话/退避），再问 store `plan_admission`（完整预算/腾位）；两边都
 //!   `Admit` 才启动。其它路径不得自行判定"容量够"。
 //! - **A2 内存口径归 store**：租约/地板/腾位计划由 `plan_admission` /
@@ -52,7 +52,7 @@
 //!
 //! ```text
 //! schedule:
-//!   store.admission_gate_check(...)             // 先判槽位/会话/退避
+//!   admission_gate.decide(...)                  // 先判槽位/会话/退避
 //!   store.plan_admission(floor, ctx, ...)       // 再纯 dry-run，判完整预算/腾位
 //!     ├ Admit    -> store.commit_admission(实际值) -> start
 //!     ├ EvictThen-> engine 执行 plan_need/swap -> 重新 plan

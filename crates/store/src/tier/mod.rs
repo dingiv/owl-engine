@@ -12,9 +12,7 @@ pub(crate) mod host;
 mod reclaim;
 pub(crate) mod shared_budget;
 
-pub use reclaim::{
-    AdmissionRecoveryStage, ColdReclaimOp, ColdReclaimStep, ColdSessionReclaimPlan,
-};
+pub use reclaim::{ColdReclaimOp, ColdReclaimStep, ColdSessionReclaimPlan};
 
 use crate::utils::error::{StoreError, StoreResult};
 
@@ -135,7 +133,7 @@ impl TierBudget {
 }
 
 /// **中层预算的唯一算式**(2026-10-19):boot 造账(`Engine::on`)与准入预算入参
-/// (`BudgetInputs.host_bytes`)必须**同源** —— 两处各算一遍必然漂,而漂了之后
+/// (`StorageCapacity.host_bytes`)必须**同源** —— 两处各算一遍必然漂,而漂了之后
 /// `StoreCore::open` 的交叉校验会把启动拒掉(好过静默两把尺)。
 ///
 /// 口径(2026-11-18 用户裁决):`ram_pool_size` / `disk_pool_size` 是**一层一个总池**，

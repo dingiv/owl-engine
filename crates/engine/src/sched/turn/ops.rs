@@ -33,7 +33,7 @@ impl<D: DeviceClient> Engine<D> {
     // **Phase 2**:生成相位的目标必须覆盖**本 pump 内 spec 轮的 propose**,
     // 不能只算 verify 的 `pos+depth+1`;否则 ⑦ 轮末 propose 的 `ensure_for_len`
     // 会在纯分配处撞墙。
-    pub(super) fn step_need(&mut self) -> Result<Option<owl_store::Need>> {
+    pub(super) fn step_need(&mut self) -> Result<Option<owl_store::protocol::Need>> {
         let page = self.device.page1();
         // ① 待准入(队列 front)且无活跃:准入即覆盖整个 prompt。
         if self.ingress.active_is_empty() {
@@ -44,12 +44,17 @@ impl<D: DeviceClient> Engine<D> {
                     t.img_spans.clone(),
                     t.positions.clone(),
                 );
+                let tags = crate::vision::block_tags_pos(
+                    prompt_ids.len(),
+                    page,
+                    &img_spans,
+                    &positions,
+                );
                 return Ok(Some(self.store.step_admit_need(
                     page,
                     sid,
                     &prompt_ids,
-                    &img_spans,
-                    &positions,
+                    &tags,
                 )?));
             }
             return Ok(None);
@@ -57,9 +62,9 @@ impl<D: DeviceClient> Engine<D> {
         // ② 活跃集:逐 turn 求目标 token(引擎相位/投机事实),缺口由 store 算。
         let mut targets: Vec<(u64, usize)> = Vec::with_capacity(self.ingress.active_len());
         for act in self.ingress.actives() {
-            let snap_points = self.store.active_turn_snap_points(act.id).ok_or_else(|| {
+            let snap_points = self.ingress.active_snap_points(act.id).ok_or_else(|| {
                 ModelError::EngineInvariant {
-                    what: format!("活跃 turn {} 的快照布局不在 store 账", act.id),
+                    what: format!("活跃 turn {} 的快照布局不在 engine 账", act.id),
                 }
             })?;
             let target = match prefill_step_chunk_msg(

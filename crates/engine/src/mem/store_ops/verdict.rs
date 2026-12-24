@@ -13,16 +13,16 @@ impl<D: DeviceClient> Engine<D> {
     /// - `Drop` 是纯 host(store 直接删条目),无需 face。
     pub(crate) async fn apply_verdict(
         &mut self,
-        verdict: &owl_store::Verdict,
-    ) -> Result<owl_store::Applied> {
+        verdict: &owl_store::protocol::Verdict,
+    ) -> Result<owl_store::protocol::Applied> {
         let active_sessions = self.ingress.active_session_ids();
-        use owl_store::Sink;
+        use owl_store::protocol::Sink;
         let ledger0 = self.store.kv_ledger_brief();
-        let mut a = owl_store::Applied::default();
+        let mut a = owl_store::protocol::Applied::default();
         // ① 换出/驱逐(**两个账域同单**:KV 链/叶 + GDN 快照;§30)
         for item in &verdict.out {
             match item {
-                owl_store::EvictOut::Kv { chain, sink, span } => match sink {
+                owl_store::protocol::EvictOut::Kv { chain, sink, span } => match sink {
                     Sink::Host => {
                         let relief0 = self.store.host_relief_blocks();
                         // **尾段 Host 票**（2026-11-29 §32.5）：计划面已把 span
@@ -37,9 +37,17 @@ impl<D: DeviceClient> Engine<D> {
                         // 也**绝不**回退到整链口。
                         // 宿主满时先把冷宿主 KV 落盘（内容不丢），再下沉。
                         let _ = self.spill_host_kv_for_offload(want, &tail).await?;
-                        let plan = self.store
-                            .begin_kv_offload_blocks(&tail, &[])
-                            .map(|p| (p.blocks, p.pieces, p.table));
+                        let plan = self
+                            .store
+                            .offload_step(&tail, &[], owl_store::protocol::OffloadFeedback::Start)
+                            .map(|step| match step {
+                                owl_store::protocol::OffloadStep::Copy { plan } => {
+                                    (plan.blocks, plan.pieces, plan.table)
+                                }
+                                owl_store::protocol::OffloadStep::Done { .. } => {
+                                    (Vec::new(), Vec::new(), owl_store::protocol::SlotTable::new(Vec::new()))
+                                }
+                            });
                         let (blocks, pieces, table) = match plan {
                             Ok(p) => p,
                             Err(owl_store::StoreError::Busy(_)) => {
@@ -72,7 +80,14 @@ impl<D: DeviceClient> Engine<D> {
                         {
                             Ok(t) => t,
                             Err(e) => {
-                                if let Err(ae) = self.store.finish_offload(&blocks, None) {
+                                if let Err(ae) = self.store.offload_step(
+                                    &[],
+                                    &[],
+                                    owl_store::protocol::OffloadFeedback::SwapDone {
+                                        blocks,
+                                        outcome: None,
+                                    },
+                                ) {
                                     owl_shared::log_error!(
                                         "store-rollback",
                                         "回滚再失败(原错误仍上抛):{ae}"
@@ -81,7 +96,22 @@ impl<D: DeviceClient> Engine<D> {
                                 return Err(e);
                             }
                         };
-                        a.offloaded += self.store.finish_offload(&blocks, Some(table))?;
+                        let n = match self.store.offload_step(
+                            &[],
+                            &[],
+                            owl_store::protocol::OffloadFeedback::SwapDone {
+                                blocks,
+                                outcome: Some(table),
+                            },
+                        )? {
+                            owl_store::protocol::OffloadStep::Done { n } => n,
+                            _ => {
+                                return Err(ModelError::EngineInvariant {
+                                    what: "offload_step(SwapDone) 未返回 Done".into(),
+                                });
+                            }
+                        };
+                        a.offloaded += n;
                     }
                     // **整枝塌缩**:一张票可带 `span` 块(叶→根,到分叉点为止);
                     // 逐块校验引用(活跃面停),丢掉的块数如实记账。
@@ -120,7 +150,7 @@ impl<D: DeviceClient> Engine<D> {
                         }
                     }
                 },
-                owl_store::EvictOut::Snap { key, sink } => match sink {
+                owl_store::protocol::EvictOut::Snap { key, sink } => match sink {
                     Sink::Host => {
                         // 不在设备槽 = 判与搬之间已被移走/已在宿主 ⇒ 跳过(幂等)
                         let Some(slot) = self.device.dev.pool.snap_slot_of(*key) else {
@@ -182,10 +212,23 @@ impl<D: DeviceClient> Engine<D> {
         let mut moved_blocks = 0usize;
         let mut moved_bytes = 0usize;
         for chain in &verdict.in_ {
-            let (cs, slots, pieces, table) = {
-                match self.store.begin_onload(std::slice::from_ref(chain)) {
-                    Ok(p) => (p.chains, p.slots, p.pieces, p.table),
-                    Err(e) => return Err(e.into()),
+            let chain_slice = std::slice::from_ref(chain);
+            let (cs, pieces, table) = {
+                match self
+                    .store
+                    .onload_step(chain_slice, owl_store::protocol::OnloadFeedback::Start)?
+                {
+                    owl_store::protocol::OnloadStep::Copy { plan } => {
+                        (plan.chains, plan.pieces, plan.table)
+                    }
+                    owl_store::protocol::OnloadStep::Recover => {
+                        return Err(ModelError::Msg("verdict onload: 槽位不足需要恢复".into()));
+                    }
+                    owl_store::protocol::OnloadStep::Done { .. } => {
+                        return Err(ModelError::EngineInvariant {
+                            what: "onload_step(Start) 返回 Done".into(),
+                        });
+                    }
                 }
             };
             let table = match self.device
@@ -199,13 +242,21 @@ impl<D: DeviceClient> Engine<D> {
             {
                 Ok(t) => t,
                 Err(e) => {
-                    if let Err(ae) = self.store.finish_onload(&cs, &slots, None) {
+                    if let Err(ae) = self.store.onload_step(
+                        chain_slice,
+                        owl_store::protocol::OnloadFeedback::SwapDone { outcome: None },
+                    ) {
                         owl_shared::log_error!("store-rollback", "回滚再失败(原错误仍上抛):{ae}");
                     }
                     return Err(e);
                 }
             };
-            let _ = self.store.finish_onload(&cs, &slots, Some(table))?;
+            let _ = self.store.onload_step(
+                chain_slice,
+                owl_store::protocol::OnloadFeedback::SwapDone {
+                    outcome: Some(table),
+                },
+            )?;
             moved_blocks += cs.len();
             moved_bytes += cs.len() * self.device.block_bytes();
             a.onloaded += 1;
@@ -242,7 +293,8 @@ impl<D: DeviceClient> Engine<D> {
                 self.store.kv_ledger_brief()
             );
         }
-        match self.store.reconcile_snapshot_layers(false) {
+        let active = self.ingress.active_asset_facts();
+        match self.store.reconcile_snapshot_layers(false, &active) {
             Ok((snap_repaired, snap_fixed)) if snap_repaired + snap_fixed > 0 => {
                 owl_shared::log_warn!(
                     "store",

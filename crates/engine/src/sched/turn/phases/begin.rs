@@ -104,7 +104,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         // 写出"看似稠密"的错页。
         let write_bt = match table
             .iter()
-            .position(|x| owl_store::is_host_placeholder(*x))
+            .position(|x| owl_store::protocol::is_host_placeholder(*x))
         {
             None => true,
             Some(i) => {

@@ -351,27 +351,31 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             return Ok(());
         }
         let id = self.ingress.active()?.id;
-        self.store.note_turn_active_snap_point(id, at)?;
+        if !self.ingress.note_active_snap_point(id, at) {
+            return Err(owl_iface::contract::ModelError::EngineInvariant {
+                what: format!("活跃 turn {id} 不在账，不能追加快照点"),
+            });
+        }
         Ok(())
     }
 
     /// prefill 边界的快照角色：prompt 末页 / 消息边界按 store 布局角色；
     /// 可删图锚点与普通 chunk 边界都落 History。
-    pub(crate) fn prefill_snap_role(&self, fed: usize) -> owl_store::SnapRole {
+    pub(crate) fn prefill_snap_role(&self, fed: usize) -> owl_store::protocol::SnapRole {
         let Ok(act) = self.ingress.active() else {
-            return owl_store::SnapRole::History;
+            return owl_store::protocol::SnapRole::History;
         };
         if fed >= act.prompt_ids.len() {
-            return owl_store::SnapRole::Tail;
+            return owl_store::protocol::SnapRole::Tail;
         }
         // 布局角色优先：消息边界点可能同时是可删图锚点，但它在
         // store 布局里被标成 Tail/History，不能按图锚点降成 History。
-        if let Some(role) = self.store.active_turn_snap_role(act.id, fed) {
+        if let Some(role) = self.ingress.active_snap_role(act.id, fed) {
             return role;
         }
         if act.evict_snaps.binary_search(&fed).is_ok() {
-            return owl_store::SnapRole::History;
+            return owl_store::protocol::SnapRole::History;
         }
-        owl_store::SnapRole::History
+        owl_store::protocol::SnapRole::History
     }
 }

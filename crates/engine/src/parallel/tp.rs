@@ -310,7 +310,7 @@ pub(crate) struct TpRank<D: DeviceClient> {
 /// [`TpEngine::assemble_with_caps`](显式能力事实:测试与自定义后端)。
 pub struct TpEngine<D: DeviceClient> {
     /// **共享账本单元**(两 rank 合流到同一本;`Engine` 侧 store 用它)
-    ledger: owl_store::SharedLedger,
+    ledger: owl_store::protocol::SharedLedger,
     /// 两 rank 束(**face 类型 = `DeviceHandle<D>`**:D 是内核后端客户端的类型,
     /// 对上层签名保持 `TpEngine<GpuClient>` 不变)
     ranks: Vec<TpRank<DeviceHandle<D>>>,
@@ -715,7 +715,7 @@ impl TpEngine<GpuClient> {
         // 未按纪律构造的调用方在这里**响亮拒**。
         face1.set_dev_rank(1);
         face1
-            .adopt_ledger(owl_store::ledger_entry(&cell0))
+            .adopt_ledger(owl_store::protocol::ledger_entry(&cell0))
             .map_err(|e| {
                 ModelError::Msg(format!(
                     "TP rank1 事件账合流失败:{e}\n  ⇒ 修法:rank1 必须**装载前**用 \
@@ -794,7 +794,7 @@ impl TpEngine<GpuClient> {
         let mut face0 = face0;
         face1.set_dev_rank(1);
         face1
-            .adopt_ledger(owl_store::ledger_entry(&cell0))
+            .adopt_ledger(owl_store::protocol::ledger_entry(&cell0))
             .map_err(|e| {
                 ModelError::Msg(format!(
                     "同卡档 rank1 事件账合流失败:{e}\n  ⇒ 修法:rank1 必须**装载前**用 \

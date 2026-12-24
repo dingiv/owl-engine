@@ -267,13 +267,13 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                 let first = crate::sched::turn::first_generation_boundary(fed, prompt_len, page);
                 let (durability, role) = if first {
                     (
-                        owl_store::SnapDurability::Durable,
-                        owl_store::SnapRole::Tail,
+                        owl_store::protocol::SnapDurability::Durable,
+                        owl_store::protocol::SnapRole::Tail,
                     )
                 } else {
                     (
-                        owl_store::SnapDurability::Transient,
-                        owl_store::SnapRole::History,
+                        owl_store::protocol::SnapDurability::Transient,
+                        owl_store::protocol::SnapRole::History,
                     )
                 };
                 self.capture_gdn_snap_tail(r.session_id, fed, &[], durability, true, true, role)

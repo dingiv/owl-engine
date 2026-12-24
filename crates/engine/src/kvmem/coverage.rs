@@ -245,7 +245,7 @@ pub(crate) fn scheme_compare(
             let sgn = if delta < 0 { 1.0f32 } else { -1.0f32 };
             for i in 0..half {
                 let (x, y) = (dst[i], dst[i + half]);
-                let (nx, ny) = owl_store::QueryFace::derope_pair(x, y, c[i], s[i] * sgn);
+                let (nx, ny) = crate::kvmem::QueryFace::derope_pair(x, y, c[i], s[i] * sgn);
                 dst[i] = nx;
                 dst[i + half] = ny;
             }
@@ -697,7 +697,7 @@ pub(crate) fn plan_prefill_window(
     pages.extend_from_slice(&chain[recent_page..=last_page]);
     if let Some(i) = pages
         .iter()
-        .position(|p| owl_store::is_host_placeholder(*p))
+        .position(|p| owl_store::protocol::is_host_placeholder(*p))
     {
         return Err(ModelError::EngineInvariant {
             what: format!(
@@ -902,7 +902,7 @@ mod view_tests {
     #[test]
     fn prefill_window_rejects_host_hole() {
         let mut chain: Vec<u32> = (0..11).collect();
-        chain[8] = owl_store::HOST_PLACEHOLDER;
+        chain[8] = owl_store::protocol::HOST_PLACEHOLDER;
         assert!(plan_prefill_window(&chain, 32, 320, 32, 128, 64).is_err());
     }
 

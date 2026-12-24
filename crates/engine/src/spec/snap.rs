@@ -80,7 +80,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             sid,
             fed,
             &[],
-            owl_store::SnapDurability::Durable,
+            owl_store::protocol::SnapDurability::Durable,
             snap_keep,
             index_now,
             role,
@@ -91,7 +91,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
     /// 同上,但 `tail` = 最后几个**已提交尚未入 `act.out`** 的 token
     /// (spec 轮内边界快照:提交在 emit 之前,`out` 还差本轮那几枚;
     /// 位置 = `out` 尾的下一枚起 —— `out` 不变式:`out.len() = fed - prompt_len + 1`)、
-    /// `durability` = 重要性档(生成段逐页边界 = [`Transient`](owl_store::SnapDurability::Transient):
+    /// `durability` = 重要性档(生成段逐页边界 = [`Transient`](owl_store::protocol::SnapDurability::Transient):
     /// 链一往前就被取代 ⇒ 逐出即丢,不下沉宿主)。
     // 结构性豁免：参数就是 capture_gdn_snap_tail 的调用面，拆结构体会在热路径多一层装箱。
     #[allow(clippy::too_many_arguments)]
@@ -100,10 +100,10 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         sid: u64,
         fed: usize,
         tail: &[u32],
-        durability: owl_store::SnapDurability,
+        durability: owl_store::protocol::SnapDurability,
         snap_keep: bool,
         index_now: bool,
-        role: owl_store::SnapRole,
+        role: owl_store::protocol::SnapRole,
     ) -> Result<()> {
         // 快照面开关(只门住第 ④ 步;前三步照走)。
         //
@@ -145,7 +145,15 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         // 逐块**图像指纹**必须在块外取(下面要 `get_mut` 会话账);来源 = 会话
         // spans(已在 submit 侧按像素盖章)⇒ 游标 / 重放 / 增量登记三处同源。
         let mut tags =
-            crate::vision::turn_block_tags_with_tail(&self.ingress, &self.store, sid, page, tail);
+            crate::vision::turn_block_tags_with_tail(
+                &self.ingress,
+                &self.store,
+                sid,
+                self.session_runtime.tokens(sid).len(),
+                page,
+                self.session_runtime.positions(sid),
+                tail,
+            );
         // `tail`（spec 轮内已提交未入 out 的 token）也是链的一部分；
         // `turn_block_tags_with_tail` 已按 `next_rope_pos` 补齐位置签名。
         // 仍不足整块 = 结构账未齐，补零避免 advance 因长度拒；纯文本链
@@ -167,6 +175,8 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             &tags,
             self.boot.cfg.knobs.prefix_cache,
             active_publish,
+            self.session_runtime.local_chain(sid),
+            self.session_runtime.prompt_boundary(sid),
         )?;
         let key = advance.key;
         let per_block = advance.per_block;
@@ -195,7 +205,11 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         // 不在 `msg_snaps` 里,`binary_search` 失败即忽略。
         if captured {
             let turn = self.ingress.active_turn()?.id;
-            self.store.note_turn_active_snap_key(turn, fed, key)?;
+            if !self.ingress.note_active_snap_key(turn, fed, key) {
+                return Err(ModelError::EngineInvariant {
+                    what: format!("活跃 turn {turn} 不在账，不能回填快照键"),
+                });
+            }
         }
         // **B 轴 B-0:同一处顺手采索引**(同一"块边界 + 链尾身份"事件 ⇒
         // 一次算身份、一次推进游标;索引与 GDN 快照共享边界身份)。
@@ -215,7 +229,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                 // **占位块跳过**(部分驻留档:内容在宿主 ⇒ 没有设备页可回读)。
                 // 索引是**内容身份**键控的 ⇒ 该块在沉走之前就已采过(幂等早退也会挡),
                 // 拿占位符当页号算 dtoh 偏移 = 越界读(27B Stage2 实测踩出)。
-                if owl_store::is_host_placeholder(phys) {
+                if owl_store::protocol::is_host_placeholder(phys) {
                     mcnt("store.index.skip.host", 1);
                     continue;
                 }

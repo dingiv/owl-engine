@@ -1216,3 +1216,268 @@ impl StoreCore {
         self.snap_plan
     }
 }
+
+impl Store {
+    /// **快照只读视图**：一次返回 tier/durability/holder/层在场事实。
+    pub fn snapshot_view(&self, key: crate::SnapKey) -> crate::gdn::SnapshotView {
+        let state = &self.core.snapshot.state;
+        let (session, depth) = state.snap_session(key).unwrap_or((0, 0));
+        crate::gdn::SnapshotView {
+            tier: state.locate(key),
+            durability: state.snap_durability(key),
+            holder_count: state.snap_holder_count(key).unwrap_or(0),
+            has_any_turn_holder: state.snap_has_any_turn_holder(key),
+            host_present: self.core.snapshot.host.contains(key),
+            disk_present: self.core.disk.snap_disk_contains(key),
+            session,
+            depth,
+            bytes: state.snap_bytes(key).unwrap_or(0),
+        }
+    }
+
+    /// 快照当前层账（None = 不在账）。
+    pub(crate) fn snap_locate(&self, key: crate::SnapKey) -> Option<crate::Tier> {
+        self.core.snapshot.state.locate(key)
+    }
+
+    /// 快照是否还有其他 holder（crate 内部；engine 用下面两个语义口）。
+    pub(crate) fn snap_has_other_holders(
+        &self,
+        key: crate::SnapKey,
+        holder: crate::SnapHolder,
+    ) -> bool {
+        self.core.snapshot.state.snap_has_other_holders(key, holder)
+    }
+
+    /// 除该 turn 外，是否还有其他 holder。
+    pub fn snap_has_other_turn_holders(&self, key: crate::SnapKey, turn: u64) -> bool {
+        self.snap_has_other_holders(key, crate::SnapHolder::Turn(turn))
+    }
+
+    /// 除该会话外，是否还有其他 holder。
+    pub fn snap_has_other_session_holders(&self, key: crate::SnapKey, session: u64) -> bool {
+        self.snap_has_other_holders(key, crate::SnapHolder::Session(session))
+    }
+
+    /// **释放 turn 名下全部快照 holder**（A5 槽/账预检 + 幂等未知收口一次完成）。
+    pub fn release_turn_snaps(
+        &mut self,
+        turn: u64,
+        gpu_slot_keys: &[crate::SnapKey],
+    ) -> crate::StoreResult<crate::TurnSnapRelease> {
+        self.core.release_turn_snaps(turn, gpu_slot_keys)
+    }
+
+    /// 全部快照的层账列表。
+    pub fn snapshot_tiers(&self) -> Vec<(crate::SnapKey, crate::Tier)> {
+        self.core.snapshot.state.snapshot_tiers()
+    }
+
+    /// 快照孤儿（内容与层账不一致的条目；在飞 turn 的未发布边界不算孤儿）。
+    pub fn snap_orphans(
+        &self,
+        active: &[crate::ActiveTurnAssetFacts<'_>],
+    ) -> Vec<(crate::SnapKey, crate::Tier)> {
+        let live = self.live_turn_snap_keys(active);
+        self.core
+            .snap_orphans()
+            .into_iter()
+            .filter(|(key, _)| !live.contains(key))
+            .collect()
+    }
+
+    /// 快照三层账不变量检查（空 = 干净；跳过在飞 turn 未发布的边界配对）。
+    pub fn check_snapshot_invariants(
+        &self,
+        active: &[crate::ActiveTurnAssetFacts<'_>],
+    ) -> Vec<String> {
+        let live = self.live_turn_snap_keys(active);
+        self.core.check_snapshot_invariants_except(&live)
+    }
+
+    /// 给 turn 加快照 holder。
+    pub fn pin_snap_for_turn(
+        &mut self,
+        turn: u64,
+        key: crate::SnapKey,
+    ) -> crate::StoreResult<bool> {
+        self.core.pin_snap_for_turn(turn, key)
+    }
+
+    /// 释放 turn 的快照 holder。
+    pub fn release_snap_for_turn(
+        &mut self,
+        turn: u64,
+        key: crate::SnapKey,
+    ) -> crate::StoreResult<crate::SnapRelease> {
+        self.core.release_snap_for_turn(turn, key)
+    }
+
+    /// 释放 session 的快照 holder。
+    pub fn release_snap_for_session(
+        &mut self,
+        session: u64,
+        key: crate::SnapKey,
+    ) -> crate::StoreResult<crate::SnapRelease> {
+        self.core.release_snap_for_session(session, key)
+    }
+
+    /// **快照丢弃（准入/替换用）**：计划、设备槽事实校验与强制重试一次收口。
+    ///
+    /// 调用方只报设备槽是否在场；是否因槽丢失而强制出账由 store 决定。
+    /// `Ok(Missing)` = 账上已无此键（幂等）；`Ok(Dropped)` = 已出账。
+    pub fn drop_snap_asset_for_admit(
+        &mut self,
+        key: crate::SnapKey,
+        force: bool,
+        dev_slot_present: bool,
+    ) -> crate::StoreResult<crate::SnapDropOutcome> {
+        let planned = if force {
+            self.core.plan_drop_snap_forced(key)
+        } else {
+            self.core.plan_drop_snap(key)
+        };
+        let plan = match planned {
+            Ok(p) => p,
+            Err(crate::StoreError::Unknown(_)) => return Ok(crate::SnapDropOutcome::Missing),
+            Err(e) => return Err(e),
+        };
+        if plan.tier == crate::Tier::Gpu && !dev_slot_present {
+            let forced = match self.core.plan_drop_snap_forced(key) {
+                Ok(p) => p,
+                Err(crate::StoreError::Unknown(_)) => {
+                    return Ok(crate::SnapDropOutcome::Missing);
+                }
+                Err(e) => return Err(e),
+            };
+            let drop = self.core.commit_drop_snap(&forced)?;
+            return Ok(crate::SnapDropOutcome::Dropped {
+                drop,
+                slot_lost: true,
+            });
+        }
+        let drop = self.core.commit_drop_snap(&plan)?;
+        Ok(crate::SnapDropOutcome::Dropped {
+            drop,
+            slot_lost: false,
+        })
+    }
+
+    /// 宿主可下沉的快照候选（按 store 策略排序）。
+    pub fn snap_host_spill_candidates(
+        &self,
+        protect: &[crate::SnapKey],
+        limit: usize,
+    ) -> crate::StoreResult<Vec<crate::SnapKey>> {
+        self.core.snap_host_spill_candidates(protect, limit)
+    }
+
+    /// 宿主层累计逐出字节。
+    pub fn snap_host_evicted_bytes(&self) -> u64 {
+        self.core.snapshot.host.evicted_bytes()
+    }
+
+    /// 宿主层 hint 失败次数。
+    pub fn snap_host_hint_failures(&self) -> usize {
+        self.core.snapshot.host.hint_failures()
+    }
+
+    /// 快照密度/锚点规划配置。
+    pub fn snap_plan_cfg(&self) -> crate::SnapPlanCfg {
+        self.core.snap_plan_cfg()
+    }
+
+}
+
+impl Store {
+    /// 登记一张快照（测试/诊断直入口）。
+    pub fn register_snap(
+        &mut self,
+        key: crate::SnapKey,
+        bytes: usize,
+        tier: crate::Tier,
+        durability: crate::SnapDurability,
+    ) {
+        self.core
+            .snapshot
+            .state
+            .register_snap(key, bytes, tier, durability);
+    }
+
+    /// 快照状态账统计。
+    pub fn snap_stats(&self) -> crate::gdn::StateStats {
+        self.core.snapshot.state.stats()
+    }
+
+    /// 快照淘汰候选（按保护面过滤）。
+    pub fn snap_evict_candidates(&self, protect: &[crate::SnapKey]) -> Vec<crate::EvictCandidate> {
+        self.core.snapshot.state.evict_candidates(protect)
+    }
+
+    /// 放快照内容进宿主层。
+    pub fn snap_host_put(
+        &mut self,
+        key: crate::SnapKey,
+        buf: crate::HostBlock,
+    ) -> crate::StoreResult<()> {
+        self.core.snap_host_put(key, buf)
+    }
+
+    /// 快照宿主层已用字节。
+    pub fn snap_host_used_bytes(&self) -> usize {
+        self.core.snapshot.host.used_bytes()
+    }
+
+    /// GDN 单行字节。
+    pub fn snap_state_row_bytes(&self) -> usize {
+        self.core.snapshot.state.row_bytes()
+    }
+
+    /// 借一行给指定 owner（测试/系统面）。
+    pub fn borrow_row_owner(&mut self, owner: crate::Owner) -> crate::StoreResult<usize> {
+        self.core.snapshot.state.borrow_row(owner)
+    }
+
+    /// 按 token 命中查询（无 tags 版本）。
+    pub fn match_prefix(
+        &mut self,
+        tokens: &[u32],
+    ) -> crate::StoreResult<(crate::ChainHit, crate::RecallHit)> {
+        self.core.match_prefix(tokens)
+    }
+
+    /// 计算 tokens 的链尾内容身份。
+    pub fn tail_hash(&self, tokens: &[u32], full_blocks: usize) -> Option<crate::ChainHash> {
+        self.core.kv_blocks.tail_hash(tokens, full_blocks)
+    }
+
+    /// 块在链上的深度。
+    pub fn depth_of(&self, chain: crate::ChainHash) -> usize {
+        self.core.kv_blocks.depth_of(chain)
+    }
+
+    /// 快照盘层路径。
+    pub fn snap_disk_path_of(&self, key: crate::SnapKey) -> Option<&std::path::Path> {
+        self.core.disk.snap_disk_path_of(key)
+    }
+
+    /// KV 盘层空闲槽。
+    pub fn kv_disk_free_slots(&self) -> crate::StoreResult<usize> {
+        self.core.disk.kv_disk_free_slots()
+    }
+
+    /// 快照盘层空闲槽。
+    pub fn snap_disk_free_slots(&self) -> crate::StoreResult<usize> {
+        self.core.snap_disk_free_slots()
+    }
+
+    /// 快照盘层驻留条数。
+    pub(crate) fn snap_disk_resident_count(&self) -> usize {
+        self.core.disk.snap_disk_resident_count()
+    }
+
+    /// **外部选择层索引字节事实**（engine 上报；Store 只入容量账/报告）。
+    pub fn report_index_bytes(&mut self, bytes: usize) -> crate::StoreResult<()> {
+        self.core.report_index_bytes(bytes)
+    }
+}

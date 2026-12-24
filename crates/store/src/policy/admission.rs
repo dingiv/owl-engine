@@ -1,53 +1,7 @@
 //! 准入 DTO（计划/回执/保护面/归还报告）。
 
-use crate::policy::budget::{AdmissionVerdict, TurnFloor};
 use crate::policy::reservations::Grant;
 use crate::utils::id::{ChainHash, SnapKey};
-
-/// **准入计划（dry-run）**：只读 Store 状态算出的“如果现在放行，会占多少 / 会得到什么判决”。
-///
-/// 判据分两段：
-/// 1. `StoreCore::check(floor, ctx)`：per-turn 地板 / 腾位；
-/// 2. `reserved_slots` 的**完整预算**（非超卖 = ctx + max_new；超卖 = 工作集）
-///    以及超卖溢出是否真有宿主/磁盘可落。
-///
-/// 纪律（2026-11-18 用户裁决）：
-/// - [`StoreCore::plan_admission`] **零状态变更**，可任意次调用；
-/// - 计划结果为 `Admit` 时，engine 才可调 [`StoreCore::commit_admission`]；
-/// - `EvictThen` / `Queue` / `Reject` 都不是可提交态：先执行搬迁/排队/拒绝；
-/// - `commit` 只收**实际完成值**（floor/槽数），是独立的状态修改 API；
-///   没有 open/commit/abort 三态，也没有回滚日志。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AdmissionPlan {
-    /// 待准入 turn。
-    pub turn: u64,
-    /// 本 turn 的显存地板口径。
-    pub floor: TurnFloor,
-    /// 本 turn 的上下文 token 数（含生成长度；调用方已按 cached 前缀扣除）。
-    pub ctx_tokens: usize,
-    /// dry-run 判决（`Admit` 才可 commit）。
-    pub verdict: AdmissionVerdict,
-    /// 准入面批准槽数（超卖档 = 工作集）。
-    pub reserved_slots: usize,
-    /// 分配面可消费槽数（超卖档 = 整条 ctx 的块表上限）。
-    pub alloc_slots: usize,
-}
-
-impl AdmissionPlan {
-    /// 是否可直接提交。
-    pub fn is_admit(&self) -> bool {
-        matches!(self.verdict, AdmissionVerdict::Admit { .. })
-    }
-
-    /// 准入面授予的地板字节（非 `Admit` 为 0）。
-    pub fn floor_bytes(&self) -> usize {
-        match self.verdict {
-            AdmissionVerdict::Admit { floor_bytes } => floor_bytes,
-            AdmissionVerdict::EvictThen { floor_bytes, .. } => floor_bytes,
-            AdmissionVerdict::Queue { .. } | AdmissionVerdict::Reject { .. } => 0,
-        }
-    }
-}
 
 /// **准入提交的结果**：只报告落账后的账，不是事务句柄。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

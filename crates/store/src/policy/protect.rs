@@ -3,8 +3,9 @@
 //! engine 只报 turn / 请求事实；哪些 block/snapshot 被钉住、冷会话按什么
 //! 顺序过期、过期锚点取哪张快照，全部由 store 在这里决定。
 //!
-//! **active/queued turn 快照状态由 store 自持**（`turn_gate`）：`protect_*`
-//! 直接读 store 账，不再由 engine 组装保护事实类型。
+//! **active/queued turn 运行态归 engine**：`protect_*` 接收只读的
+//! [`crate::ActiveTurnAssetFacts`] / [`crate::QueuedTurnAssetFacts`] 事实，
+//! 保护名单、排序与回收策略仍在 store 内决定。
 
 use super::super::*;
 
@@ -36,6 +37,8 @@ impl Store {
         page: usize,
         prefix_cache: bool,
         turn: u64,
+        active: &[crate::session::ActiveTurnAssetFacts<'_>],
+        queued: &[crate::session::QueuedTurnAssetFacts<'_>],
     ) -> crate::StoreResult<crate::Protected> {
         self.plan_protect(
             page,
@@ -46,6 +49,8 @@ impl Store {
             false,
             0,
             None,
+            active,
+            queued,
         )
     }
 
@@ -59,6 +64,8 @@ impl Store {
         need_why: crate::tier::hooks::NeedWhy,
         extra_snaps: &[crate::SnapKey],
         snap_capacity: usize,
+        active: &[crate::session::ActiveTurnAssetFacts<'_>],
+        queued: &[crate::session::QueuedTurnAssetFacts<'_>],
     ) -> crate::StoreResult<crate::Protected> {
         let use_prefix = need_why != crate::tier::hooks::NeedWhy::Idle;
         self.plan_protect(
@@ -70,6 +77,8 @@ impl Store {
             true,
             snap_capacity,
             Some(need_why),
+            active,
+            queued,
         )
     }
 
@@ -78,6 +87,8 @@ impl Store {
         &self,
         extra_chains: &[crate::ChainHash],
         extra_snaps: &[crate::SnapKey],
+        active: &[crate::session::ActiveTurnAssetFacts<'_>],
+        queued: &[crate::session::QueuedTurnAssetFacts<'_>],
     ) -> crate::StoreResult<crate::Protected> {
         self.plan_protect(
             0,
@@ -88,6 +99,8 @@ impl Store {
             false,
             0,
             None,
+            active,
+            queued,
         )
     }
 
@@ -103,13 +116,15 @@ impl Store {
         latest_snaps: bool,
         idle_snap_capacity: usize,
         need_why: Option<crate::tier::hooks::NeedWhy>,
+        active: &[crate::session::ActiveTurnAssetFacts<'_>],
+        queued: &[crate::session::QueuedTurnAssetFacts<'_>],
     ) -> crate::StoreResult<crate::Protected> {
         let mut chains: Vec<crate::ChainHash> = extra_chains;
         let mut snaps: Vec<crate::SnapKey> = extra_snaps;
         let mut active_sessions: Vec<u64> = Vec::new();
 
         // active turn：当前会话链 + 本 turn 自己的快照布局键/last/reuse。
-        for f in &self.turn_gate.active {
+        for f in active {
             active_sessions.push(f.session);
             if let Some(s) = self.sessions.get(f.session) {
                 chains.extend(s.block_hashes.iter().copied());
@@ -119,7 +134,7 @@ impl Store {
             snaps.extend(f.reuse_snap);
         }
         // queued turn：同样按各自当前布局键保护；另外它们都属于 busy 会话。
-        for f in &self.turn_gate.queued {
+        for f in queued {
             active_sessions.push(f.session);
             if need_why == Some(crate::tier::hooks::NeedWhy::Idle) {
                 if let Some(s) = self.sessions.get(f.session) {
@@ -134,40 +149,22 @@ impl Store {
 
         // 当前请求的前缀匹配：store 自己查内容树/会话账（自持 queued 事实）。
         if prefix_cache && page > 0 {
-            if let Some(q) =
-                queued_turn.and_then(|turn| self.turn_gate.queued.iter().find(|q| q.turn == turn))
-            {
+            if let Some(q) = queued_turn.and_then(|turn| queued.iter().find(|q| q.turn == turn)) {
                 if !q.prompt_ids.is_empty() {
                     if q.deletion_first_a.is_some() || !q.deletion_ranges.is_empty() {
                         // 删图轮只保护 leave-gap 真正会复用的旧页（前缀 + 幸存
-                        // suffix）和恢复点快照；否则长上下文必撞 hardware_capacity。
-                        if let Some(plan) = self.leave_gap_reuse_plan(
-                            q.session,
-                            &q.prompt_ids,
-                            &q.deletion_ranges,
-                            page,
-                        ) {
-                            chains.extend(plan.hashes);
-                            snaps.extend(plan.restore_snap);
+                        // suffix）和恢复点快照；保护面在入队时预计算，运行时不再
+                        // 读会话 tokens/positions。
+                        if !q.protect_leave_gap_chains.is_empty() || q.protect_leave_gap_snap.is_some() {
+                            chains.extend(q.protect_leave_gap_chains.iter().copied());
+                            snaps.extend(q.protect_leave_gap_snap);
                         } else if let Some(s) = self.sessions.get(q.session) {
-                            let common = s
-                                .tokens
-                                .iter()
-                                .zip(q.prompt_ids.iter())
-                                .take_while(|(a, b)| a == b)
-                                .count();
-                            let n = s.block_hashes.len().min(common / page);
+                            let n = s.block_hashes.len().min(q.session_common_tokens / page);
                             chains.extend(s.block_hashes[..n].iter().copied());
                         }
                     } else if q.positions_gap {
                         if let Some(s) = self.sessions.get(q.session) {
-                            let common = s
-                                .tokens
-                                .iter()
-                                .zip(q.prompt_ids.iter())
-                                .take_while(|(a, b)| a == b)
-                                .count();
-                            let n = s.block_hashes.len().min(common / page);
+                            let n = s.block_hashes.len().min(q.session_common_tokens / page);
                             chains.extend(s.block_hashes[..n].iter().copied());
                         }
                     } else {
@@ -246,7 +243,7 @@ impl Store {
         let mut idle: Vec<(u64, u64, crate::SnapKey)> = self
             .sessions
             .iter()
-            .filter(|s| !busy.contains(&s.id) && !s.tokens.is_empty())
+            .filter(|s| !busy.contains(&s.id) && s.history_len > 0)
             .filter_map(|s| {
                 self.core
                     .session_persistent_snap_at(s.id)
@@ -264,6 +261,8 @@ impl Store {
         &self,
         extra_snaps: &[crate::SnapKey],
         snap_capacity: usize,
+        active: &[crate::session::ActiveTurnAssetFacts<'_>],
+        queued: &[crate::session::QueuedTurnAssetFacts<'_>],
     ) -> Vec<crate::SnapKey> {
         let mut protect = extra_snaps.to_vec();
         let state = &self.core.snapshot.state;
@@ -272,7 +271,7 @@ impl Store {
         // 前缀 + 1 空闲尾快照」会把最后一张也保护掉 ⇒ 淘汰序为空 ⇒ 新 Tail/History
         // 捕获永久 Skip（实测两路 agent 多轮 cached_tokens 卡死在旧锚点）。
         let mut active_last_on_gpu = 0usize;
-        for f in &self.turn_gate.active {
+        for f in active {
             if let Some(key) = f.last_snap {
                 if state.locate(key) == Some(Tier::Gpu)
                     && !state.snap_has_any_turn_holder(key)
@@ -288,12 +287,10 @@ impl Store {
         let locked_on_gpu = state.snap_locked_in_tier(Tier::Gpu);
         let cap = snap_capacity.saturating_sub(1 + locked_on_gpu + active_last_on_gpu);
         if cap > 0 {
-            let busy: std::collections::HashSet<u64> = self
-                .turn_gate
-                .active
+            let busy: std::collections::HashSet<u64> = active
                 .iter()
                 .map(|f| f.session)
-                .chain(self.turn_gate.queued.iter().map(|f| f.session))
+                .chain(queued.iter().map(|f| f.session))
                 .collect();
             for key in self.idle_persistent_snaps(&busy, cap) {
                 if !protect.contains(&key) {
@@ -309,10 +306,11 @@ impl Store {
         &self,
         key: crate::SnapKey,
         extra_snaps: &[crate::SnapKey],
+        active: &[crate::session::ActiveTurnAssetFacts<'_>],
     ) -> Vec<crate::SnapKey> {
         let mut hard = vec![key];
         hard.extend_from_slice(extra_snaps);
-        for f in &self.turn_gate.active {
+        for f in active {
             if let Some(k) = f.last_snap {
                 if !hard.contains(&k) {
                     hard.push(k);
@@ -338,9 +336,12 @@ impl Store {
     /// capture/restore 早于本 turn 的 KV 链发布：这些键的边界暂时不在树里
     /// 是正常中间态（设计 §3.4），不是配对失守的孤儿；对账/收口必须等
     /// turn 终局（`note_turn_finished` + Release）之后才允许强制作废。
-    pub(crate) fn live_turn_snap_keys(&self) -> std::collections::BTreeSet<crate::SnapKey> {
+    pub(crate) fn live_turn_snap_keys(
+        &self,
+        active: &[crate::session::ActiveTurnAssetFacts<'_>],
+    ) -> std::collections::BTreeSet<crate::SnapKey> {
         let mut out = std::collections::BTreeSet::new();
-        for f in &self.turn_gate.active {
+        for f in active {
             out.extend(f.msg_snap_keys.iter().flatten().copied());
             out.extend(f.last_snap);
             out.extend(f.reuse_snap);
@@ -350,12 +351,14 @@ impl Store {
     }
 
     /// **其它在飞 turn 依赖的快照键**（store 自持 turn 事实）。
-    pub(crate) fn protected_snaps_for_drop(
+    pub fn protected_snaps_for_drop(
         &self,
         victim_session: u64,
+        active: &[crate::session::ActiveTurnAssetFacts<'_>],
+        queued: &[crate::session::QueuedTurnAssetFacts<'_>],
     ) -> std::collections::HashSet<crate::SnapKey> {
         let mut out = std::collections::HashSet::new();
-        for f in &self.turn_gate.active {
+        for f in active {
             if f.session == victim_session {
                 continue;
             }
@@ -363,7 +366,7 @@ impl Store {
             out.extend(f.last_snap);
             out.extend(f.reuse_snap);
         }
-        for f in &self.turn_gate.queued {
+        for f in queued {
             if f.session == victim_session {
                 continue;
             }
@@ -378,12 +381,11 @@ impl Store {
             return None;
         }
         let s = self.sessions.get(session)?;
-        let full = s.tokens.len() / page;
+        let full = s.history_len / page;
         if full == 0 {
             return None;
         }
-        let tags = crate::session::block_tags_pos(s.tokens.len(), page, &s.img_spans, &s.positions);
-        self.tail_hash_tagged(&s.tokens, full, &tags)
+        s.block_hashes.get(full - 1).copied()
     }
 
     /// **冷会话顺序/打分**（store 唯一产地）：返回按 store 分数排好的会话事实。
@@ -398,7 +400,7 @@ impl Store {
                 .iter()
                 .filter(|s| !busy.contains(&s.id) && protect_session != Some(s.id))
                 .map(|s| {
-                    let tail = if page > 0 && s.tokens.len() / page > 0 {
+                    let tail = if page > 0 && s.history_len / page > 0 {
                         self.session_tail_hash(s.id, page)
                     } else {
                         None
@@ -407,7 +409,7 @@ impl Store {
                         session: s.id,
                         last_use: s.last_use,
                         anchor: self.session_evict_anchor(s.id),
-                        tokens_len: s.tokens.len(),
+                        tokens_len: s.history_len,
                         snap_count: self.core.snapshot.state.session_snap_keys(s.id).len(),
                         has_device: s.block_hashes.iter().any(|h| {
                             matches!(self.core.carrier_of(*h), Ok(crate::Carrier::Device(_)))
@@ -429,14 +431,14 @@ impl Store {
         &self,
         extra: &[crate::ChainHash],
         extra_sessions: &[u64],
+        active: &[crate::session::ActiveTurnAssetFacts<'_>],
+        queued: &[crate::session::QueuedTurnAssetFacts<'_>],
     ) -> Vec<crate::ChainHash> {
         let mut out = extra.to_vec();
-        for sid in self
-            .turn_gate
-            .active
+        for sid in active
             .iter()
             .map(|f| f.session)
-            .chain(self.turn_gate.queued.iter().map(|f| f.session))
+            .chain(queued.iter().map(|f| f.session))
             .chain(extra_sessions.iter().copied())
         {
             if let Some(s) = self.sessions.get(sid) {

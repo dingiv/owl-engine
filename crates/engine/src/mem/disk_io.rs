@@ -212,12 +212,12 @@ fn scan_dir_with<K>(dir: &Path, parse_file: fn(&str) -> Option<K>) -> Vec<(K, Pa
 
 /// 同步扫描 KV 内容目录（boot 一次；键解析规则归 store）。
 pub(crate) fn scan_kv_dir_sync(dir: &Path) -> Vec<(owl_store::ChainHash, PathBuf, usize)> {
-    scan_dir_with(dir, owl_store::kv_disk_key_of_file)
+    scan_dir_with(dir, owl_store::protocol::kv_disk_key_of_file)
 }
 
 /// 同步扫描快照内容目录。
 pub(crate) fn scan_snap_dir_sync(dir: &Path) -> Vec<(owl_store::SnapKey, PathBuf, usize)> {
-    scan_dir_with(dir, owl_store::snap_disk_key_of_file)
+    scan_dir_with(dir, owl_store::protocol::snap_disk_key_of_file)
 }
 
 /// 扫一个目录里的 **`.idx` 索引文件**(S6.1;`(键, 路径)`)。名字形状 === `.bin` 的键规则。
@@ -238,7 +238,7 @@ pub(crate) fn scan_index_sync(dir: &Path) -> Vec<(owl_store::ChainHash, PathBuf)
             let _ = std::fs::remove_file(&path); // 崩在 rename 前的残件
             continue;
         }
-        if let Some(k) = owl_store::kv_disk_key_of_file(&format!("{stem}.bin")) {
+        if let Some(k) = owl_store::protocol::kv_disk_key_of_file(&format!("{stem}.bin")) {
             out.push((k, path));
         }
     }

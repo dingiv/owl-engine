@@ -9,7 +9,7 @@ fn reuse_face_state_free_keeps_prefix_without_snapshots() {
     i.gdn_row_bytes = 0;
     let r = StoreCore::open(
         i,
-        AdmissionPolicy::new(1, QueuePolicy::Reject),
+        1,
         kv_cfg(64, 32),
         cell_for(&i),
     )
@@ -43,7 +43,7 @@ fn drop_snap_asset_clears_host_and_state() {
     cfg.host_bytes = 8 << 20;
     let mut r = StoreCore::open(
         i,
-        AdmissionPolicy::new(4, QueuePolicy::Reject),
+        4,
         cfg,
         cell_for(&i),
     )
@@ -88,7 +88,7 @@ fn shared_host_snapshot_rekey_is_rejected_before_moving_content() {
     cfg.host_bytes = 8 << 20;
     let mut r = StoreCore::open(
         i,
-        AdmissionPolicy::new(4, QueuePolicy::Reject),
+        4,
         cfg,
         cell_for(&i),
     )
@@ -142,7 +142,7 @@ fn release_shared_snapshot_keeps_content_until_last_holder() {
     cfg.host_bytes = 8 << 20;
     let mut r = StoreCore::open(
         i,
-        AdmissionPolicy::new(4, QueuePolicy::Reject),
+        4,
         cfg,
         cell_for(&i),
     )
@@ -338,7 +338,7 @@ fn rekey_snap_moves_host_content_without_copy() {
     cfg.host_bytes = 8 << 20;
     let mut r = StoreCore::open(
         i,
-        AdmissionPolicy::new(4, QueuePolicy::Reject),
+        4,
         cfg,
         cell_for(&i),
     )
@@ -400,7 +400,7 @@ fn plan_need_moves_durable_snapshot_to_host_when_room() {
     cfg.host_bytes = 4 << 20;
     let mut r = StoreCore::open(
         i,
-        AdmissionPolicy::new(2, QueuePolicy::Reject),
+        2,
         cfg,
         cell_for(&i),
     )
@@ -452,7 +452,7 @@ fn plan_drop_snap_is_side_effect_free_and_commit_rechecks_holders() {
     cfg.host_bytes = 8 << 20;
     let mut r = StoreCore::open(
         i,
-        AdmissionPolicy::new(4, QueuePolicy::Reject),
+        4,
         cfg,
         cell_for(&i),
     )
@@ -589,7 +589,7 @@ fn soft_held_snapshot_prefers_host_then_drop_without_lower_tier() {
     cfg.host_bytes = 4 << 20;
     let mut r = StoreCore::open(
         i,
-        AdmissionPolicy::new(2, QueuePolicy::Reject),
+        2,
         cfg,
         cell_for(&i),
     )
@@ -680,7 +680,7 @@ fn plan_need_never_offloads_transient_snapshot() {
     cfg.host_bytes = 4 << 20;
     let mut r = StoreCore::open(
         i,
-        AdmissionPolicy::new(2, QueuePolicy::Reject),
+        2,
         cfg,
         cell_for(&i),
     )
@@ -743,7 +743,7 @@ fn snapshot_offload_evicts_kv_host_when_shared_pool_full() {
     cfg.host_bytes = BLOCK_BYTES;
     let mut r = StoreCore::open(
         i,
-        AdmissionPolicy::new(2, QueuePolicy::Reject),
+        2,
         cfg,
         cell_for(&i),
     )
@@ -818,7 +818,7 @@ fn snap_offload_reuses_host_block_near_capacity() {
     cfg.host_bytes = 4 * BLOCK_BYTES;
     let mut r = StoreCore::open(
         i,
-        AdmissionPolicy::new(2, QueuePolicy::Reject),
+        2,
         cfg,
         cell_for(&i),
     )
@@ -891,7 +891,7 @@ fn host_pressure_demotes_disk_backed_snapshot_instead_of_dropping_it() {
     let _ = std::fs::remove_dir_all(&dir);
     let mut r = StoreCore::open(
         i,
-        AdmissionPolicy::new(2, QueuePolicy::Reject),
+        2,
         cfg,
         cell_for(&i),
     )
@@ -1086,7 +1086,7 @@ fn staged_snap_layout_accounts_both_stages() {
     i.host_bytes = 16 << 20;
     let mut r = StoreCore::open(
         i,
-        AdmissionPolicy::new(4, QueuePolicy::Reject),
+        4,
         kv_cfg(64, 32),
         cell_for(&i),
     )

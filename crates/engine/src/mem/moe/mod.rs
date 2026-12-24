@@ -16,7 +16,150 @@
 
 pub(crate) mod audit;
 
-use crate::{StoreError, StoreResult};
+use owl_iface::contract::DeviceClient;
+use owl_store::{StoreError, StoreResult};
+
+use crate::engine::Engine;
+
+/// **MoE 运行态账**（归 engine：专家分布账 + 换页审计）。
+#[derive(Clone, Debug, Default)]
+pub(crate) struct MoeState {
+    residency: Option<MoeResidency>,
+    audit: Option<audit::MoeAudit>,
+}
+
+impl MoeState {
+    /// boot 初始化专家分布账（engine 建完 bank 后如实上报）。
+    pub(crate) fn init(
+        &mut self,
+        layers: usize,
+        experts: usize,
+        slots: usize,
+        expert_bytes: usize,
+        placement: &[Vec<u32>],
+    ) -> StoreResult<MoeCensus> {
+        let geom = MoeGeom {
+            layers,
+            experts,
+            slots,
+            expert_bytes,
+        };
+        let mut m = MoeResidency::new(geom)?;
+        if placement.len() != geom.layers {
+            return Err(StoreError::Invariant(format!(
+                "MoE 账: 放置表 {} 层 ≠ 几何 {} 层",
+                placement.len(),
+                geom.layers
+            )));
+        }
+        for (l, row) in placement.iter().enumerate() {
+            m.admit(l, row)?;
+        }
+        let c = m.census();
+        self.residency = Some(m);
+        Ok(c)
+    }
+
+    pub(crate) fn open_audit(&mut self, cap: usize) {
+        let Some(m) = self.residency.as_ref() else { return };
+        self.audit = Some(audit::MoeAudit::new(m.geom(), cap));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record(
+        &mut self,
+        turn: u64,
+        step: u64,
+        layer: usize,
+        miss: u32,
+        hot: &[u32],
+        evict_total: u32,
+        evict_ring: &[(u32, u32, u32, u32, u32)],
+    ) {
+        let Some(a) = self.audit.as_mut() else {
+            return;
+        };
+        let ring = evict_ring
+            .iter()
+            .map(|&(step, in_expert, out_expert, out_lastuse, word)| audit::MoeMove {
+                step,
+                in_expert,
+                out_expert,
+                out_lastuse,
+                kind: audit::MoeMoveKind::from_word(word),
+            })
+            .collect();
+        a.record(audit::MoeAuditSample {
+            turn,
+            step,
+            layer,
+            miss,
+            hot: hot.to_vec(),
+            evict_total,
+            evict_ring: ring,
+        });
+    }
+
+    pub(crate) fn report(&self) -> Option<String> {
+        let a = self.audit.as_ref()?;
+        let c = self.residency.as_ref()?.census();
+        let v = a.verdict(&c);
+        Some(format!(
+            "{} ‖ 判定: 账在显存 {} 个 / 槽占用 {} 个 ⇒ {} ; 越界 {} ; 换页异常 {} ; 热度面 {}",
+            a.summary(),
+            v.ledger_device,
+            v.ledger_slots_used,
+            if v.ledger_consistent { "自洽" } else { "**不自洽**" },
+            v.out_of_range,
+            v.malformed,
+            if v.hotspots_seen {
+                "有"
+            } else {
+                "无（本档 plan 核不下发，不追热度）"
+            },
+        ))
+    }
+
+    pub(crate) fn hot(&self, n: usize) -> Option<String> {
+        self.audit.as_ref().map(|a| a.hottest_text(n))
+    }
+
+    pub(crate) fn recent(&self, n: usize) -> Vec<String> {
+        self.audit
+            .as_ref()
+            .map(|a| a.recent_moves_text(n))
+            .unwrap_or_default()
+    }
+}
+
+// 兼容旧调用面：Engine 上的 MoE 审计方法（薄转发到 MoeState，语义不变）。
+impl<D: DeviceClient> Engine<D> {
+    pub(crate) fn moe_audit_record(
+        &mut self,
+        turn: u64,
+        step: u64,
+        layer: usize,
+        miss: u32,
+        hot: &[u32],
+        evict_total: u32,
+        evict_ring: &[(u32, u32, u32, u32, u32)],
+    ) {
+        self.moe_state
+            .record(turn, step, layer, miss, hot, evict_total, evict_ring);
+    }
+
+    pub(crate) fn moe_audit_report(&self) -> Option<String> {
+        self.moe_state.report()
+    }
+
+    pub(crate) fn moe_audit_hot(&self, n: usize) -> Option<String> {
+        self.moe_state.hot(n)
+    }
+
+    pub(crate) fn moe_audit_recent(&self, n: usize) -> Vec<String> {
+        self.moe_state.recent(n)
+    }
+}
 
 /// 几何（一层一套槽；E = 该层专家总数，K = 显存槽数）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

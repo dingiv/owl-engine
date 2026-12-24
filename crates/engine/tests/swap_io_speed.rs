@@ -13,7 +13,7 @@ use std::time::Instant;
 
 use owl_cuda::{DeviceClient as _, DeviceSelector, GpuClient};
 use owl_iface::contract::{Bytes, ConnSlot, Dtype, SwapDir, SwapPiece};
-use owl_store::{HostBlock, SlotTable};
+use owl_store::protocol::{HostBlock, SlotTable};
 
 const BLOCK_BYTES: usize = 542_720; // 32 tok × 16960B（当前主池单块）
 const ITERS: usize = 20;
@@ -45,12 +45,12 @@ async fn run_batch(face: &mut GpuClient, batch: usize, iters: usize) -> (f64, f6
             .swap(SwapDir::Out, &pieces, Box::new(table))
             .await
             .expect("warmup Out");
-        table = owl_store::SlotTable::reclaim(conn).expect("Out 台");
+        table = owl_store::protocol::SlotTable::reclaim(conn).expect("Out 台");
         let conn = face
             .swap(SwapDir::In, &pieces, Box::new(table))
             .await
             .expect("warmup In");
-        table = owl_store::SlotTable::reclaim(conn).expect("In 台");
+        table = owl_store::protocol::SlotTable::reclaim(conn).expect("In 台");
     }
 
     let t = Instant::now();
@@ -59,7 +59,7 @@ async fn run_batch(face: &mut GpuClient, batch: usize, iters: usize) -> (f64, f6
             .swap(SwapDir::Out, &pieces, Box::new(table))
             .await
             .expect("Out");
-        table = owl_store::SlotTable::reclaim(conn).expect("Out 台");
+        table = owl_store::protocol::SlotTable::reclaim(conn).expect("Out 台");
     }
     let d2h = t.elapsed().as_secs_f64();
 
@@ -69,7 +69,7 @@ async fn run_batch(face: &mut GpuClient, batch: usize, iters: usize) -> (f64, f6
             .swap(SwapDir::In, &pieces, Box::new(table))
             .await
             .expect("In");
-        table = owl_store::SlotTable::reclaim(conn).expect("In 台");
+        table = owl_store::protocol::SlotTable::reclaim(conn).expect("In 台");
     }
     let h2d = t.elapsed().as_secs_f64();
 
@@ -159,13 +159,13 @@ async fn swap_bidir_parallel_speed() {
     let seq = {
         let t = Instant::now();
         for _ in 0..20 {
-            t_out = owl_store::SlotTable::reclaim(
+            t_out = owl_store::protocol::SlotTable::reclaim(
                 face.swap(SwapDir::Out, &out, Box::new(t_out))
                     .await
                     .expect("out"),
             )
             .expect("out table");
-            t_in = owl_store::SlotTable::reclaim(
+            t_in = owl_store::protocol::SlotTable::reclaim(
                 face.swap(SwapDir::In, &inn, Box::new(t_in))
                     .await
                     .expect("in"),
@@ -185,8 +185,8 @@ async fn swap_bidir_parallel_speed() {
                 .swap_begin(SwapDir::In, &inn, Box::new(t_in))
                 .expect("begin in");
             let (r1, r2) = tokio::join!(w1, w2);
-            t_out = owl_store::SlotTable::reclaim(r1.expect("out")).expect("out table");
-            t_in = owl_store::SlotTable::reclaim(r2.expect("in")).expect("in table");
+            t_out = owl_store::protocol::SlotTable::reclaim(r1.expect("out")).expect("out table");
+            t_in = owl_store::protocol::SlotTable::reclaim(r2.expect("in")).expect("in table");
         }
         t.elapsed().as_secs_f64()
     };
