@@ -23,7 +23,7 @@ mod lookup;
 mod machine;
 mod mtp;
 mod proposal_q;
-mod native_mtp;
+mod builtin_mtp;
 mod round;
 mod snap;
 mod spec_runtime;
@@ -37,8 +37,8 @@ pub(crate) use lookup::*;
 pub(crate) use machine::*;
 pub(crate) use mtp::*;
 pub(crate) use proposal_q::*;
-pub(crate) use native_mtp::{
+pub(crate) use builtin_mtp::{
     draft_head_logits, select_draft_vocab, DraftHeadI8Subset, DraftHeadPick, DraftHeadSubset,
-    Qwen4MtpDrafter,
+    BuiltinMtpDrafter,
 };
 pub(crate) use spec_runtime::*;

@@ -255,7 +255,7 @@ pub(crate) struct QsaStepHost {
 /// 首 token 换成另一串、解码退化成重复数字。因为它按**池落点**生效，
 /// 历史上一直被误读成“数值彩票”。
 ///
-/// 图档早就按池宽补（`spec/native_mtp/graph.rs`），**eager 路漏了** ——
+/// 图档早就按池宽补（`spec/builtin_mtp/graph.rs`），**eager 路漏了** ——
 /// 本函就是那个唯一补点。顺带做**响亮校验**：块链里的页号必须 < 池页数
 /// （store 侧不变量；越界绝不静默补 0）。
 pub(crate) fn pad_bt_to_pool(chain: &[u32], nb: usize) -> Result<Vec<u32>, ModelError> {

@@ -132,9 +132,9 @@ pub(crate) struct GraphFleet<D: DeviceClient> {
     /// 为什么必须进图：草稿步在 eager 路是 ~100 个节点 × ~20 µs 主机价 =
     /// **2.45 ms/轮**（占巡查轮 24%），而 GPU 只有 ~0.5 ms。桶形图把主机价
     /// 摊成一次回放 + 一张小表装填。
-    pub qwen4_mtp: Vec<Option<GraphPlan<D>>>,
+    pub builtin_mtp: Vec<Option<GraphPlan<D>>>,
     /// **草稿步的子集头**（2026-12-13 W22；`None` = 用全表头）。
-    /// 捕获期烘进 `qwen4_mtp` 图的闭包；eager 路从这里取。
+    /// 捕获期烘进 `builtin_mtp` 图的闭包；eager 路从这里取。
     pub qwen4_head_pick: Option<crate::spec::DraftHeadPick>,
     /// **一轮草稿的接力缓冲**（`[depth]` F32 持久块）：每步的 `tok` 输出
     /// 用一次 4 B D2D 落到 `draft_out[step]`，轮末**一次** D2H 读回整轮草稿。
@@ -259,8 +259,8 @@ impl<D: DeviceClient> GraphFleet<D> {
     }
 
     /// **Qwen4 MTP 草稿步图**（`t` = 本步行数；None = 未捕获/非该档）。
-    pub(crate) fn qwen4_mtp_step_mut(&mut self, t: usize) -> Option<&mut GraphPlan<D>> {
-        self.qwen4_mtp.get_mut(t).and_then(|g| g.as_mut())
+    pub(crate) fn builtin_mtp_step_mut(&mut self, t: usize) -> Option<&mut GraphPlan<D>> {
+        self.builtin_mtp.get_mut(t).and_then(|g| g.as_mut())
     }
 
     /// **一轮草稿的接力缓冲**（`[depth]` F32；`None` = 非 Qwen4-MTP 档）。
@@ -336,7 +336,7 @@ impl<D: DeviceClient> GraphFleet<D> {
         for g in self.dflash_select.iter_mut().flatten() {
             record_close(&mut first, g.close().await);
         }
-        for g in self.qwen4_mtp.iter_mut().flatten() {
+        for g in self.builtin_mtp.iter_mut().flatten() {
             record_close(&mut first, g.close().await);
         }
         match first {
@@ -690,7 +690,7 @@ impl<D: DeviceClient> GraphFleet<D> {
         }
         // ③b.3 **草稿子集头**（W22）：图捕获**之前**建好（图要把它烘进去）。
         let mut qwen4_head_pick: Option<crate::spec::DraftHeadPick> = None;
-        if boot.spec.is_qwen4_mtp() {
+        if boot.spec.is_builtin_mtp() {
             qwen4_head_pick = Self::build_draft_head_subset(&mut session, &boot).await?;
         }
         // ③b.4 **Qwen4 内建 MTP 的草稿步图族**（W20 §38.10）：`t = m+1`，
@@ -698,11 +698,11 @@ impl<D: DeviceClient> GraphFleet<D> {
         // 与 MTP 的 attach 面同源（pool.qsa_mtp_cache / mtp_kv_leaf 在捕获期烘进图）。
         // index = t ∈ 1..=buckets（0 不用）；face 不够时该桶降级 eager（有 WARN）。
         let buckets = (boot.spec.depth.max(1) + 1)
-            .clamp(3, crate::mem::QWEN4_MTP_MAX_DEPTH + 1);
-        let mut qwen4_mtp: Vec<Option<GraphPlan<D>>> = (0..=buckets).map(|_| None).collect();
-        if boot.spec.is_qwen4_mtp() {
-            for (t, slot) in qwen4_mtp.iter_mut().enumerate().take(buckets + 1).skip(1) {
-                let g = Self::plan_qwen4_mtp_step(
+            .clamp(3, crate::mem::BUILTIN_MTP_MAX_DEPTH + 1);
+        let mut builtin_mtp: Vec<Option<GraphPlan<D>>> = (0..=buckets).map(|_| None).collect();
+        if boot.spec.is_builtin_mtp() {
+            for (t, slot) in builtin_mtp.iter_mut().enumerate().take(buckets + 1).skip(1) {
+                let g = Self::plan_builtin_mtp_step(
                     &mut extra_faces,
                     &boot,
                     t0,
@@ -717,7 +717,7 @@ impl<D: DeviceClient> GraphFleet<D> {
             }
         }
         // ③b.4b **一轮草稿的接力缓冲**（每步 4 B D2D 落一格，轮末一次 D2H 读全轮）
-        let qwen4_draft_out = if boot.spec.is_qwen4_mtp() {
+        let qwen4_draft_out = if boot.spec.is_builtin_mtp() {
             let d = boot.spec.depth.max(1);
             Some(
                 session
@@ -972,7 +972,7 @@ impl<D: DeviceClient> GraphFleet<D> {
             spec_batch_verify,
             dflash,
             dflash_select,
-            qwen4_mtp,
+            builtin_mtp,
             qwen4_head_pick,
             qwen4_draft_out,
         })
@@ -1148,7 +1148,7 @@ impl<D: DeviceClient> GraphFleet<D> {
         // **Qwen4 MTP 的 `h` 出口**（W20/W1）:verify 层的末层 4-stream 残差
         // (final mixer **之前**)是下一链步的种子。裸 decode 也要 —— 首轮
         // 草稿器探测路会拿单步 h 做草稿。0 = 本档非 Qwen4 MTP。
-        let mtp_h_cols = boot.spec.qwen4_mtp_h;
+        let mtp_h_cols = boot.spec.builtin_mtp_h;
         let fi_kcv: (Vec<TensorOps>, Vec<TensorOps>) = kv_caches.iter().cloned().unzip();
         // **滑窗层的环页表**(boot 期写死的位型块;静态内容 ⇒ 不必图输入槽,
         // 直接按块地址烘)。`None` = 本档无滑窗层(Qwen 等);有滑窗层但缺块 ⇒
@@ -2030,7 +2030,7 @@ impl<D: DeviceClient> GraphFleet<D> {
         let dflash_tap_decl = dflash_taps;
         // **Qwen4 MTP 的 `h` 种子出口**（W20/W1）：verify 图回传末层 4-stream
         // 残差（final mixer **之前**）`[rows, hc*H]`。与 DFlash2 taps 互斥。
-        let mtp_h_cols = boot.spec.qwen4_mtp_h;
+        let mtp_h_cols = boot.spec.builtin_mtp_h;
         if mtp_h_cols > 0 {
             vouts.push(OutputSlot {
                 name: "mtp_h".into(),
@@ -3546,7 +3546,7 @@ impl<D: DeviceClient> GraphFleet<D> {
 
     /// **③b.4 Qwen4 内建 MTP 的草稿步图**（W20 §38.10；`t` = 本步行数 = m+1 ≤ depth+1）。
     ///
-    /// 语义与 `Engine::qwen4_mtp_steps` 的 eager 版**逐位同源**（同一套算子声明），
+    /// 语义与 `Engine::builtin_mtp_steps` 的 eager 版**逐位同源**（同一套算子声明），
     /// 只是把 ~100 个节点的主机价摊成一次回放：
     ///
     /// ```text
@@ -3557,7 +3557,7 @@ impl<D: DeviceClient> GraphFleet<D> {
     ///
     /// 输入槽 = 草稿池的 K/V 叶（捕获期烘死）+ 每步小表（位型过线）；
     /// 输出 = `tok`（末行 argmax）。`res_hc` 不进图 —— depth>1 的链步未接线（W6）。
-    async fn plan_qwen4_mtp_step(
+    async fn plan_builtin_mtp_step(
         extra_faces: &mut Vec<D>,
         boot: &FleetBoot<'_>,
         _t0: T,
@@ -3577,7 +3577,7 @@ impl<D: DeviceClient> GraphFleet<D> {
         };
         let gmax = pool.qsa_mtp_gmax().unwrap_or(0);
         let nb = pool.geom.nb;
-        let cols = boot.spec.qwen4_mtp_h;
+        let cols = boot.spec.builtin_mtp_h;
         let vocab = boot.model.logits_vocab();
         // **打分头前缀上限**（`[spec] mtp_head_rows`；0 = 全表）—— 图里烘成常量：
         // 改档必须重捕（boot 期一次性事实，与 depth 同律）。

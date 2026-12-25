@@ -6,7 +6,7 @@ use super::*;
 use crate::spec::{Drafter, RoundSpec};
 
 // "A3 短族"的开关不在本文件：判据在族内
-// （`spec/native_mtp/mod.rs::PROPOSE_SHORT` + `spec/native_mtp/propose.rs`），
+// （`spec/builtin_mtp/mod.rs::PROPOSE_SHORT` + `spec/builtin_mtp/propose.rs`），
 // 运行期旋钮 = `spec.lookup_skip_propose`。
 
 impl<D: DeviceClient> crate::engine::Engine<D> {

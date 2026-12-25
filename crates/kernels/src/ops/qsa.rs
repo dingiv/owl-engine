@@ -629,8 +629,11 @@ impl KernelSpec for QsaSparseAttentionPagedWarpInt8 {
         Param::i32("max_pages"),
         Param::t_out("out", Dtype::F16, 3),
     ];
-    const POOL: &'static [PoolAccess] =
-        &[PoolAccess::read(pools::KV_MAIN, LayoutTag::Knhd, Dtype::I8)];
+    const POOL: &'static [PoolAccess] = &[
+        PoolAccess::read(pools::KV_MAIN, LayoutTag::Knhd, Dtype::I8),
+        PoolAccess::read_aux(pools::KV_INT8_K_SCALE, Dtype::F16),
+        PoolAccess::read_aux(pools::KV_INT8_V_SCALE, Dtype::F16),
+    ];
     const LAWS: &'static [Law] = &[Law::OutputFinite];
     const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
     const DETERMINISM: Determinism = Determinism::Deterministic;
@@ -682,8 +685,11 @@ impl KernelSpec for QsaPrefillAttnInt8MmaF16 {
         Param::i32("max_pages"),
         Param::t_out("out", Dtype::F16, 3),
     ];
-    const POOL: &'static [PoolAccess] =
-        &[PoolAccess::read(pools::KV_MAIN, LayoutTag::Knhd, Dtype::I8)];
+    const POOL: &'static [PoolAccess] = &[
+        PoolAccess::read(pools::KV_MAIN, LayoutTag::Knhd, Dtype::I8),
+        PoolAccess::read_aux(pools::KV_INT8_K_SCALE, Dtype::F16),
+        PoolAccess::read_aux(pools::KV_INT8_V_SCALE, Dtype::F16),
+    ];
     const LAWS: &'static [Law] = &[Law::OutputFinite];
     const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
     const DETERMINISM: Determinism = Determinism::Deterministic;
@@ -730,8 +736,11 @@ impl KernelSpec for QsaPrefillAttnInt8MmaS8 {
         Param::i32("max_pages"),
         Param::t_out("out", Dtype::F16, 3),
     ];
-    const POOL: &'static [PoolAccess] =
-        &[PoolAccess::read(pools::KV_MAIN, LayoutTag::Knhd, Dtype::I8)];
+    const POOL: &'static [PoolAccess] = &[
+        PoolAccess::read(pools::KV_MAIN, LayoutTag::Knhd, Dtype::I8),
+        PoolAccess::read_aux(pools::KV_INT8_K_SCALE, Dtype::F16),
+        PoolAccess::read_aux(pools::KV_INT8_V_SCALE, Dtype::F16),
+    ];
     const LAWS: &'static [Law] = &[Law::OutputFinite];
     const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
     const DETERMINISM: Determinism = Determinism::Deterministic;
@@ -822,8 +831,11 @@ impl KernelSpec for QsaPrefillAttnStrataI8V3 {
         Param::i32("max_pages"),
         Param::t_out("out", Dtype::F16, 3),
     ];
-    const POOL: &'static [PoolAccess] =
-        &[PoolAccess::read(pools::KV_MAIN, LayoutTag::Knhd, Dtype::I8)];
+    const POOL: &'static [PoolAccess] = &[
+        PoolAccess::read(pools::KV_MAIN, LayoutTag::Knhd, Dtype::I8),
+        PoolAccess::read_aux(pools::KV_INT8_K_SCALE, Dtype::F16),
+        PoolAccess::read_aux(pools::KV_INT8_V_SCALE, Dtype::F16),
+    ];
     const LAWS: &'static [Law] = &[Law::OutputFinite];
     const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
     const DETERMINISM: Determinism = Determinism::Deterministic;
@@ -869,8 +881,11 @@ impl KernelSpec for QsaSparseAttentionPagedInt8Split {
         Param::i32("splits"),
         Param::t_out("part", Dtype::F32, 1),
     ];
-    const POOL: &'static [PoolAccess] =
-        &[PoolAccess::read(pools::KV_MAIN, LayoutTag::Knhd, Dtype::I8)];
+    const POOL: &'static [PoolAccess] = &[
+        PoolAccess::read(pools::KV_MAIN, LayoutTag::Knhd, Dtype::I8),
+        PoolAccess::read_aux(pools::KV_INT8_K_SCALE, Dtype::F16),
+        PoolAccess::read_aux(pools::KV_INT8_V_SCALE, Dtype::F16),
+    ];
     const LAWS: &'static [Law] = &[Law::OutputFinite];
     const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
     const DETERMINISM: Determinism = Determinism::Deterministic;
@@ -906,6 +921,13 @@ impl KernelSpec for QsaSparseAttentionPagedInt8Merge {
     const LAWS: &'static [Law] = &[Law::OutputFinite];
     const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
     const DETERMINISM: Determinism = Determinism::Deterministic;
+    const SHAPE: crate::spec::ShapeFamily = crate::spec::ShapeFamily {
+        kv_dtype: Some(Dtype::I8),
+        head_dim: &[256],
+        page: &[32],
+        grp: None,
+        tile: None,
+    };
 }
 
 pub static QSA_SPARSE_ATTENTION_PAGED_INT8_MERGE: KernelMeta =
@@ -998,8 +1020,11 @@ impl KernelSpec for QsaAttnChunkInt8 {
         Param::i32("n_chunks"),
         Param::t_out("part", Dtype::F32, 1),
     ];
-    const POOL: &'static [PoolAccess] =
-        &[PoolAccess::read(pools::KV_MAIN, LayoutTag::Knhd, Dtype::I8)];
+    const POOL: &'static [PoolAccess] = &[
+        PoolAccess::read(pools::KV_MAIN, LayoutTag::Knhd, Dtype::I8),
+        PoolAccess::read_aux(pools::KV_INT8_K_SCALE, Dtype::F16),
+        PoolAccess::read_aux(pools::KV_INT8_V_SCALE, Dtype::F16),
+    ];
     const LAWS: &'static [Law] = &[Law::OutputFinite];
     const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
     const DETERMINISM: Determinism = Determinism::Deterministic;

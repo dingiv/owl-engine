@@ -16,7 +16,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
     /// 用 D2D 拷贝而不是 H2D：种子本来就在显存里）。
     ///
     /// 与 eager 路**逐位同源**（同一套算子声明），差别只有"主机价摊平"。
-    pub(super) async fn qwen4_mtp_graph_step(
+    pub(super) async fn builtin_mtp_graph_step(
         &mut self,
         io: &Qwen4DraftIo,
         h_src: &Bytes,
@@ -24,19 +24,19 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         ids: &[u32],
         base: usize,
     ) -> Result<(Vec<u32>, Bytes)> {
-        self.qwen4_mtp_graph_launch(io, h_src, h_off_bytes, ids, base)
+        self.builtin_mtp_graph_launch(io, h_src, h_off_bytes, ids, base)
             .await?;
-        self.qwen4_mtp_graph_read().await
+        self.builtin_mtp_graph_read().await
     }
 
     /// **只发射不收割**（与 fold 的 host 段重叠；Qwen35 的 ⑦-a 同款）。
     ///
-    /// 收摊由 [`Self::qwen4_mtp_graph_read`] 做（读 `tok` 槽 = 一次 D2H 同步）。
+    /// 收摊由 [`Self::builtin_mtp_graph_read`] 做（读 `tok` 槽 = 一次 D2H 同步）。
     ///
     /// ⚠️ **不要**把收割挪到 fold 之后：同一条 COMPUTE 流上 D2H 排在 fold 的
     /// 发射之后 ⇒ 等的是 fold 的 GPU 时长（实测 read 1.05 → 1.21 ms，反而更贵）。
     /// 真要藏这段得用 side stream + event（`DeviceClient` 没有该接口）。
-    pub(super) async fn qwen4_mtp_graph_launch(
+    pub(super) async fn builtin_mtp_graph_launch(
         &mut self,
         io: &Qwen4DraftIo,
         h_src: &Bytes,
@@ -44,16 +44,16 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         ids: &[u32],
         base: usize,
     ) -> Result<()> {
-        self.qwen4_mtp_graph_launch_t(io, h_src, h_off_bytes, ids.len(), Some(ids), base)
+        self.builtin_mtp_graph_launch_t(io, h_src, h_off_bytes, ids.len(), Some(ids), base)
             .await
     }
 
     /// **只发射**（行数 `t` 显式给；`ids = None` ⇒ **不填 `tok_ext`**）。
     ///
     /// `ids = None` 是**设备侧接力**用：链步的 token 由上一步的 `tok` 输出经
-    /// 一次 4 B D2D 拷进本步的 `tok_ext` 槽（见 [`Self::qwen4_mtp_chain_hop`]），
+    /// 一次 4 B D2D 拷进本步的 `tok_ext` 槽（见 [`Self::builtin_mtp_chain_hop`]），
     /// host 因此不需要知道它，也不需要等排水。
-    pub(super) async fn qwen4_mtp_graph_launch_t(
+    pub(super) async fn builtin_mtp_graph_launch_t(
         &mut self,
         io: &Qwen4DraftIo,
         h_src: &Bytes,
@@ -140,7 +140,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             .device
             .spec_dev_mut()
             .graphs
-            .qwen4_mtp_step_mut(t)
+            .builtin_mtp_step_mut(t)
             .ok_or_else(|| ModelError::EngineInvariant {
                 what: format!("Qwen4 MTP 图步: t={t} 图缺席（应当在调用前判过）"),
             })?;
@@ -221,14 +221,14 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         let ts_ev = std::time::Instant::now();
         g.step(&refs).await?;
         crate::utils::mrec("spec.qwen4mtp.eval", ts_ev.elapsed());
-        // 记下"有待收割的草稿步"（消费点 = `qwen4_mtp_graph_read`）
-        self.device.spec_dev_mut().spec_rt.qwen4_mtp_pending = t;
+        // 记下"有待收割的草稿步"（消费点 = `builtin_mtp_graph_read`）
+        self.device.spec_dev_mut().spec_rt.builtin_mtp_pending = t;
         Ok(())
     }
 
     /// **收割**：读图输出 `tok`（一次 D2H；`None` = 没有待收割的步）。
-    pub(super) async fn qwen4_mtp_graph_read(&mut self) -> Result<(Vec<u32>, Bytes)> {
-        let t = self.device.spec_dev_mut().spec_rt.qwen4_mtp_pending;
+    pub(super) async fn builtin_mtp_graph_read(&mut self) -> Result<(Vec<u32>, Bytes)> {
+        let t = self.device.spec_dev_mut().spec_rt.builtin_mtp_pending;
         if t == 0 {
             return Err(ModelError::EngineInvariant {
                 what: "Qwen4 MTP: 无待收割的草稿步（发射面漏跑？）".into(),
@@ -241,7 +241,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                 .device
                 .spec_dev_mut()
                 .graphs
-                .qwen4_mtp_step_mut(t)
+                .builtin_mtp_step_mut(t)
                 .ok_or_else(|| ModelError::EngineInvariant {
                     what: format!("Qwen4 MTP: t={t} 图缺席（收割面）"),
                 })?;
@@ -254,7 +254,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             (g.read_output_f32("tok").await?, res)
         };
         crate::utils::mrec("spec.qwen4mtp.read", ts_rd.elapsed());
-        self.device.spec_dev_mut().spec_rt.qwen4_mtp_pending = 0;
+        self.device.spec_dev_mut().spec_rt.builtin_mtp_pending = 0;
         if out.is_empty() {
             return Err(ModelError::EngineInvariant {
                 what: "Qwen4 MTP 图步: tok 槽为空".into(),
@@ -273,12 +273,12 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
     }
 
     /// 图 `t` 的 `res_hc` 输出块（接力链的 h 种子；图槽持久，不 free）。
-    pub(super) fn qwen4_mtp_res_block(&mut self, t: usize) -> Result<Bytes> {
+    pub(super) fn builtin_mtp_res_block(&mut self, t: usize) -> Result<Bytes> {
         let g = self
             .device
             .spec_dev_mut()
             .graphs
-            .qwen4_mtp_step_mut(t)
+            .builtin_mtp_step_mut(t)
             .ok_or_else(|| ModelError::EngineInvariant {
                 what: format!("Qwen4 MTP: t={t} 图缺席（取 res_hc）"),
             })?;
@@ -294,7 +294,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
     /// 判据（2026-12-15 深度轴 A/B 暴露的账）：`spec.qwen4mtp.read` p50 **0.637 ms/步**
     /// 是**等本步排水**，而链步之间它完全串行 —— d2 一轮两次 ⇒ propose 2.03 ms 里
     /// 1.28 是 GPU、0.75 是这份串行等待。改成接力后只有**轮末一次** D2H。
-    pub(super) async fn qwen4_mtp_chain_hop(
+    pub(super) async fn builtin_mtp_chain_hop(
         &mut self,
         from_t: usize,
         to_t: usize,
@@ -304,7 +304,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         // （`spec_dev()`）；写 `dev` 会让 PP 档恒走「图缺席」分支（接力档失效）。
         let graphs = &mut self.device.spec_dev_mut().graphs;
         let src = graphs
-            .qwen4_mtp_step_mut(from_t)
+            .builtin_mtp_step_mut(from_t)
             .ok_or_else(|| ModelError::EngineInvariant {
                 what: format!("Qwen4 MTP 接力: 源图 t={from_t} 缺席"),
             })?
@@ -313,7 +313,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                 what: "Qwen4 MTP 接力: 源图 tok 槽缺席".into(),
             })?;
         let dst_slot = graphs
-            .qwen4_mtp_step_mut(to_t)
+            .builtin_mtp_step_mut(to_t)
             .ok_or_else(|| ModelError::EngineInvariant {
                 what: format!("Qwen4 MTP 接力: 目标图 t={to_t} 缺席"),
             })?
@@ -329,7 +329,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                     what: "Qwen4 MTP 接力: 接力缓冲缺席".into(),
                 })?;
         let face = graphs
-            .qwen4_mtp_step_mut(to_t)
+            .builtin_mtp_step_mut(to_t)
             .ok_or_else(|| ModelError::EngineInvariant {
                 what: format!("Qwen4 MTP 接力: 目标图 t={to_t} 缺席（face）"),
             })?
@@ -342,7 +342,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
     }
 
     /// **轮末一次读**：把接力缓冲的前 `n` 格（F32 承载的 **token id**）读回。
-    pub(super) async fn qwen4_mtp_read_drafts(&mut self, n: usize) -> Result<Vec<u32>> {
+    pub(super) async fn builtin_mtp_read_drafts(&mut self, n: usize) -> Result<Vec<u32>> {
         let dout = self
             .device
             .spec_dev()
@@ -364,7 +364,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
     }
 
     /// 转调公共体（Engine 侧的 face 在 `graphs.session`）。
-    pub(super) async fn qwen4_mtp_steps(
+    pub(super) async fn builtin_mtp_steps(
         &mut self,
         st: &DraftStep<'_>,
         io: &Qwen4DraftIo,

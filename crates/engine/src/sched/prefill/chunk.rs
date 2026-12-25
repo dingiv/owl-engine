@@ -508,6 +508,10 @@ pub(crate) struct ChunkHost<'a> {
     /// 本 turn 的逐 token 绝对位置(prompt 坐标;leave-gap 含洞)
     pub(crate) positions: &'a [[i32; 3]],
     pub(crate) gdn_slot: usize,
+    /// 本 chunk 是否为本 turn 的第一块（`base == cached_start`）：
+    /// 首块必须把池内常驻的 QSA raw-K carry 清零（前缀命中点为压缩组边界，
+    /// 正确 carry 为空；同 turn 后续块保留上一 chunk 的 carry）。
+    pub(crate) reset_qsa_carry: bool,
     /// host 账房(草稿臂;peer 路 None)
     pub(crate) bank: Option<&'a mut Store>,
     /// **B 轴运行态**(host 单份;peer 路 None —— 覆盖率探针只在主 rank 采集)。
@@ -725,15 +729,14 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         let (bt_chain, gdn_slot_v) = (host.bt_chain.to_vec(), host.gdn_slot);
         // **新序列起点：把 QSA 的跨 chunk raw-K carry 清零**（2026-12-13）。
         //
-        // `carry/carry_len` 是**池内常驻小账**（boot 清零、跨会话复用）。新序列
-        // （`base == 0` = 本 turn 从位置 0 起，没有前缀复用）若不清，`prepare_compress`
-        // 会把**上一任会话的尾 3 个 raw K** 补进本序列的第一个压缩组 ⇒ 目标侧
-        // hidden 轻微不同（argmax 通常不变 ⇒ 输出看着一样，但 `mtp_h` 变 ⇒
-        // **草稿 AL 随 boot/前序请求摇摆**：实测同一 prompt 0.886~0.932）。
-        // 前缀复用档（`base > 0`）的 carry 应 = 恢复前缀的尾 3 行，本刀没做
-        // 重算（要 3 行 raw K gather），先留 FIXME。
-        // FIXME(prefix-reuse): base > 0 时 carry 应从前缀恢复面的尾 3 行重算。
-        if base == 0 {
+        // `carry/carry_len` 是**池内常驻小账**（boot 清零、跨会话复用）。新 turn
+        // 第一块（`base == cached_start`）没有任何已算好的本 turn 尾部；前缀命中
+        // 又按整页对齐，而 `compress | page` ⇒ 命中点必为压缩组边界，正确 carry
+        // 就是**空**（见 `StateStore::reset_qsa_carry` 头注）。
+        // 不清的后果：复用轮的第一个压缩组会吃上一轮/上一任会话的尾 K ⇒ 目标
+        // hidden 微变（argmax 多数不变，但文本不逐位）。
+        // 同 turn 的后续 chunk（`base > cached_start`）必须保留上一 chunk 的 carry。
+        if host.reset_qsa_carry {
             if let Some(caches) = self.pool.qsa_layer_caches() {
                 for c in caches {
                     crate::utils::zero_pool_block(
@@ -1355,7 +1358,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
             // **Qwen4 MTP**：同一条前向的第二出口 = 末层 4-stream 残差（final mixer
             // **之前**）。它既是本轮 `prefill extend` 的输入，末 chunk 的最后一行
             // 还会作为 `propose_first` 的种子（`h@(pos-1)`）留在 `seed_hidden` 里。
-            let qmtp = self.spec_rt.is_qwen4_mtp();
+            let qmtp = self.spec_rt.is_builtin_mtp();
             let mut mtp_h_full: Option<TensorOps> = None;
             // 诊断面（`OWL_QWEN4_NANPROBE=taps`）：tap 根并进同一次生产求值（第三根）。
             let mut mtp_tap_full: Option<TensorOps> = None;
@@ -1673,13 +1676,13 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                     .spec_rt
                     .drafter
                     .as_ref()
-                    .and_then(|d| d.qwen4_mtp_arc())
+                    .and_then(|d| d.builtin_mtp_arc())
                 {
                     let ts = std::time::Instant::now();
                     let sid2 = host.sid;
                     let inherited2 = host.mtp_inherited_pages;
                     let bank2 = host.bank_mut()?;
-                    self.qwen4_mtp_extend_chunk(bank2, sid2, inherited2, &qd, mh, t, ids, base)
+                    self.builtin_mtp_extend_chunk(bank2, sid2, inherited2, &qd, mh, t, ids, base)
                         .await?;
                     mrec("prefill.mtp.extend", ts.elapsed());
                 }
@@ -1845,7 +1848,7 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                 && base <= BISECT_ROW
                 && BISECT_ROW < base + t;
             // **Qwen4 MTP**（中间块）：同一条前向的第二出口 = `mtp_h`（见末块注）。
-            let qmtp_mid = self.spec_rt.is_qwen4_mtp();
+            let qmtp_mid = self.spec_rt.is_builtin_mtp();
             let mut mtp_h_mid: Option<TensorOps> = None;
             // 诊断面（`OWL_QWEN4_NANPROBE=taps`）：把层间 tap **并进同一次生产求值**
             // （第三个根）——不能另起一遍前向，也不能用 `prefill_bisect` 通道
@@ -2127,13 +2130,13 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
                         .spec_rt
                         .drafter
                         .as_ref()
-                        .and_then(|d| d.qwen4_mtp_arc())
+                        .and_then(|d| d.builtin_mtp_arc())
                     {
                         let ts = std::time::Instant::now();
                         let sid2 = host.sid;
                         let inherited2 = host.mtp_inherited_pages;
                         let bank2 = host.bank_mut()?;
-                        self.qwen4_mtp_extend_chunk(bank2, sid2, inherited2, &qd, mh, t, ids, base)
+                        self.builtin_mtp_extend_chunk(bank2, sid2, inherited2, &qd, mh, t, ids, base)
                             .await?;
                         t_ext += ts.elapsed();
                     }

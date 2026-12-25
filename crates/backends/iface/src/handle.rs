@@ -747,105 +747,217 @@ impl<D: DeviceClient> DeviceHandle<D> {
         }
     }
 
-    /// **命令批**:一次投递 + 一次收口(钩子逐条入账,但只一次往返)。
+    /// **命令批**:整批交给后端一次投递 + 一次收口（记账钩子仍逐条入账）。
     ///
-    /// 骨架期 = **语义等价批**(逐条转发 + 聚合结果,后端零改动);
-    /// 原生批(N 条合成一次 ack)在后续步骤接线 —— 判据 = `segments` 下降 +
-    /// token 逐位恒等门(结果不变)。
+    /// 未接线的命令（Htod/Dtoh）与 free 前置校验失败条在本地拒发，不进入
+    /// 后端批次；其余命令组成一条 `DeviceClient::exec_batch` 提交，由后端
+    /// 真正感知整批（GPU 面 = 一条信箱消息）。结果下标与输入逐项对应。
     pub async fn batch(
         &mut self,
         cmds: impl IntoIterator<Item = Command>,
     ) -> Result<BatchOutcome, ModelError> {
-        let mut outcomes: Vec<Result<Outcome, ModelError>> = Vec::new();
-        let mut first_err: Option<usize> = None;
-        let mut segments = 0usize;
+        enum Entry {
+            Immediate(Result<Outcome, ModelError>),
+            Backend(BackendMeta),
+        }
+        enum BackendMeta {
+            Alloc {
+                class: AssetClass,
+                bytes: usize,
+                name: String,
+            },
+            AllocUninit {
+                class: AssetClass,
+                bytes: usize,
+                name: String,
+            },
+            Free { ids: Vec<u64> },
+            Launch,
+            Sync,
+        }
+
+        let mut entries: Vec<Entry> = Vec::new();
+        let mut backend_cmds: Vec<crate::command::Command> = Vec::new();
+        for cmd in cmds {
+            match cmd {
+                Command::Alloc {
+                    class,
+                    dtype,
+                    elems,
+                    name,
+                } => {
+                    let bytes = elems.saturating_mul(dtype.size_bytes());
+                    backend_cmds.push(crate::command::Command::Alloc {
+                        dtype,
+                        elems,
+                        zero: true,
+                        name: name.clone(),
+                    });
+                    entries.push(Entry::Backend(BackendMeta::Alloc {
+                        class,
+                        bytes,
+                        name,
+                    }));
+                }
+                Command::AllocUninit {
+                    class,
+                    dtype,
+                    elems,
+                    name,
+                } => {
+                    let bytes = elems.saturating_mul(dtype.size_bytes());
+                    backend_cmds.push(crate::command::Command::Alloc {
+                        dtype,
+                        elems,
+                        zero: false,
+                        name: name.clone(),
+                    });
+                    entries.push(Entry::Backend(BackendMeta::AllocUninit {
+                        class,
+                        bytes,
+                        name,
+                    }));
+                }
+                Command::Free { ids } => match self.validate_free_ids(&ids) {
+                    Ok(()) => {
+                        backend_cmds.push(crate::command::Command::Free { ids: ids.clone() });
+                        entries.push(Entry::Backend(BackendMeta::Free { ids }));
+                    }
+                    Err(e) => entries.push(Entry::Immediate(Err(e))),
+                },
+                Command::Launch { msg, .. } => {
+                    // 与具名 `launch` 同口径：命令在捕获窗内计数。
+                    self.note_node();
+                    backend_cmds.push(crate::command::Command::Launch { msg });
+                    entries.push(Entry::Backend(BackendMeta::Launch));
+                }
+                Command::Sync => {
+                    backend_cmds.push(crate::command::Command::Sync);
+                    entries.push(Entry::Backend(BackendMeta::Sync));
+                }
+                // 骨架期未接线:**响亮拒**(不是静默 no-op);本地拒发,不投递后端。
+                Command::Htod { .. } => entries.push(Entry::Immediate(Err(ModelError::Msg(
+                    "DeviceHandle: Command::Htod 尚未接线(骨架期;见设计卷 §九 步 5)".into(),
+                )))),
+                Command::Dtoh { .. } => entries.push(Entry::Immediate(Err(ModelError::Msg(
+                    "DeviceHandle: Command::Dtoh 尚未接线(骨架期;见设计卷 §九 步 5)".into(),
+                )))),
+            }
+        }
+        let (backend_outcomes, segments) = if backend_cmds.is_empty() {
+            (Vec::new(), 0usize)
+        } else if backend_cmds.len() == 1 {
+            let Some(cmd) = backend_cmds.pop() else {
+                return Err(ModelError::Msg(
+                    "DeviceHandle::batch: 单条批取命令失败(内部错误)".into(),
+                ));
+            };
+            match self.inner.exec(cmd).await {
+                Ok(out) => (vec![Ok(out)], 1),
+                Err(e) => (vec![Err(e)], 1),
+            }
+        } else {
+            match self.inner.exec_batch(backend_cmds).await {
+                Ok(b) => (b.outcomes, b.segments),
+                Err(e) => {
+                    let n = entries
+                        .iter()
+                        .filter(|entry| matches!(entry, Entry::Backend(_)))
+                        .count();
+                    let msg = format!("DeviceHandle::batch: exec_batch 失败: {e}");
+                    (
+                        (0..n)
+                            .map(|_| Err(ModelError::Msg(msg.clone())))
+                            .collect(),
+                        0,
+                    )
+                }
+            }
+        };
+        let mut backend_iter = backend_outcomes.into_iter();
+        let mut outcomes: Vec<Result<Outcome, ModelError>> = Vec::with_capacity(entries.len());
         // 本批的延迟入账(收口后统一写账:失败条**不**入账)
         let mut events: Vec<AllocEvent> = Vec::new();
         let mut frees: Vec<FreeEvent> = Vec::new();
-        let mut moves: Vec<MoveEvent> = Vec::new();
-        for (i, cmd) in cmds.into_iter().enumerate() {
-            // FIXME: 这里没有达到批处理的目的，你要知道。这个Command，它是要让后端实现去感知的，你懂吧？为什么要搞批处理？搞批处理是为了省掉这个线程间同步开销啊。对吧？这一来一回，走这个线程间同步啊，那么就让这个每一个命令时间拖长了。
-            segments += 1;
-            let r = self.run_one(cmd, &mut events, &mut frees, &mut moves).await;
-            if r.is_err() && first_err.is_none() {
-                first_err = Some(i);
-            }
+        let moves: Vec<MoveEvent> = Vec::new();
+        for entry in entries {
+            let r = match entry {
+                Entry::Immediate(r) => r,
+                Entry::Backend(meta) => {
+                    let kind = match &meta {
+                        BackendMeta::Alloc { .. } => "alloc",
+                        BackendMeta::AllocUninit { .. } => "alloc_uninit",
+                        BackendMeta::Free { .. } => "free",
+                        BackendMeta::Launch => "launch",
+                        BackendMeta::Sync => "sync",
+                    };
+                    let backend_r = match backend_iter.next() {
+                        Some(r) => r,
+                        None => Err(ModelError::Msg(format!(
+                            "DeviceHandle::batch: 后端缺少 {kind} 的回执(批结果不足)"
+                        ))),
+                    };
+                    match backend_r {
+                        Err(e) => Err(e),
+                        Ok(crate::command::Outcome::Buf(b)) => match meta {
+                            BackendMeta::Alloc {
+                                class,
+                                bytes,
+                                name,
+                            } => {
+                                self.note_birth(&b, bytes, class, &name, &mut events);
+                                Ok(Outcome::Buf(b))
+                            }
+                            BackendMeta::AllocUninit {
+                                class,
+                                bytes,
+                                name,
+                            } => {
+                                self.note_birth(&b, bytes, class, &name, &mut events);
+                                Ok(Outcome::Buf(b))
+                            }
+                            BackendMeta::Launch => Ok(Outcome::Buf(b)),
+                            BackendMeta::Free { .. } | BackendMeta::Sync => Err(ModelError::Msg(
+                                format!("DeviceHandle::batch: {kind} 返回了 Buf(契约不符)"),
+                            )),
+                        },
+                        Ok(crate::command::Outcome::Done) => match meta {
+                            BackendMeta::Free { ids } => {
+                                for id in &ids {
+                                    frees.push(FreeEvent { id: *id, bytes: 0 });
+                                }
+                                for id in &ids {
+                                    self.untrack(*id);
+                                }
+                                Ok(Outcome::Done)
+                            }
+                            BackendMeta::Sync => Ok(Outcome::Done),
+                            BackendMeta::Alloc { .. }
+                            | BackendMeta::AllocUninit { .. }
+                            | BackendMeta::Launch => Err(ModelError::Msg(format!(
+                                "DeviceHandle::batch: {kind} 返回了 Done(契约不符)"
+                            ))),
+                        },
+                        Ok(other) => Err(ModelError::Msg(format!(
+                            "DeviceHandle::batch: {kind} 返回了意外结果 {other:?}"
+                        ))),
+                    }
+                }
+            };
             outcomes.push(r);
         }
-        // 收口:入账(失败条已在上方被拦 ⇒ 这里全是成功事件)
+        if backend_iter.next().is_some() {
+            return Err(ModelError::Msg(
+                "DeviceHandle::batch: 后端回执条数多于投递命令数".into(),
+            ));
+        }
         self.send_events(&events, &frees, &moves)?;
+        let first_err = outcomes.iter().position(|r| r.is_err());
         Ok(BatchOutcome {
             outcomes,
             first_err,
             segments,
         })
-    }
-
-    /// 单条执行(内部;把事件塞进本批的缓冲)。
-    async fn run_one(
-        &mut self,
-        cmd: Command,
-        events: &mut Vec<AllocEvent>,
-        frees: &mut Vec<FreeEvent>,
-        _moves: &mut Vec<MoveEvent>, // 命令面无换层命令(swap 走 DeviceClient 转发)
-    ) -> Result<Outcome, ModelError> {
-        match cmd {
-            Command::Alloc {
-                class,
-                dtype,
-                elems,
-                name,
-            } => {
-                let b = self.inner.alloc(dtype, elems, &name).await?;
-                self.note_birth(&b, elems * dtype.size_bytes(), class, &name, events);
-                Ok(Outcome::Buf(b))
-            }
-            Command::AllocUninit {
-                class,
-                dtype,
-                elems,
-                name,
-            } => {
-                let b = self.inner.alloc_uninit(dtype, elems, &name).await?;
-                self.note_birth(&b, elems * dtype.size_bytes(), class, &name, events);
-                Ok(Outcome::Buf(b))
-            }
-            Command::Free { ids } => {
-                // 复用交给 GPU server 的 cudaMallocAsync 默认池；这里先校验
-                // 幽灵/双 free/跨 rank，然后全部真归还。
-                self.validate_free_ids(&ids)?;
-                self.inner.free(&ids).await?;
-                for id in &ids {
-                    // 字节数在账本侧反查(FreeEvent 只带 id);此处留 0 = 由账本按登记扣
-                    frees.push(FreeEvent { id: *id, bytes: 0 });
-                }
-                for id in &ids {
-                    self.untrack(*id);
-                }
-                Ok(Outcome::Done)
-            }
-            Command::Launch { msg, .. } => {
-                // 输出块不许丢(律 #1):原样带出。**不算出生**(块 = 实参里的 Block)
-                // 审计探针要的两个量在 move 之前取
-                let (out_elems, kname) = (msg.out_elems, msg.kernel.name.clone());
-                let b = self.inner.launch(msg).await?;
-                // 账本一致性由**归还侧**硬校验(跨 rank/双 free/幽灵 ⇒ Err);
-                // 分配侧不再挂"未入账即 WARN"的隐式探针(用户裁决:一律显式拒绝)。
-                let _ = (out_elems, kname);
-                Ok(Outcome::Buf(b))
-            }
-            Command::Sync => {
-                self.inner.sync().await?;
-                Ok(Outcome::Done)
-            }
-            // 骨架期未接线:**响亮拒**(不是静默 no-op)
-            Command::Htod { .. } => Err(ModelError::Msg(
-                "DeviceHandle: Command::Htod 尚未接线(骨架期;见设计卷 §九 步 5)".into(),
-            )),
-            Command::Dtoh { .. } => Err(ModelError::Msg(
-                "DeviceHandle: Command::Dtoh 尚未接线(骨架期;见设计卷 §九 步 5)".into(),
-            )),
-        }
     }
 
     // **账本审计探针**(诊断面;`OWL_LEDGER_AUDIT=1`,2026-10-20)。

@@ -202,17 +202,11 @@ impl Mlp {
                         }
                     }
                     let part = TensorOps::uninit(crate::tensor::Dtype::F32, vec![2, nz, m, inter]);
-                    // ticket：每列块一个计数（核内用完清零 ⇒ 每次 replay 初值为 0）
-                    //
-                    // FIXME(捕获期 Htod)：这里的 `from_host` 只在 **eager** 档合法。
-                    // 一旦 gu2 真被走通（前提 = `gu2_eligible` 的门修好；当前 shared
-                    // `gate_up_proj` 是 `GemvOnly` ⇒ 本路不命中），这行会落在 CUDA Graph
-                    // **捕获**期内 —— 那是“捕获期禁 Htod”的硬门。打开前必须先换成
-                    // boot 期建好的持久零初值设备缓冲（同 fold 记录 / id_map 的做法）。
+                    // ticket：每列块一个计数（核内用完清零 ⇒ 每次 replay 初值为 0）。
+                    // 用 `Op::Zeros`（设备清零分配）而不是 `from_host`：捕获窗内
+                    // Htod 是硬拒绝，Zeros 走 slab 切块 + 同流 memset，可安全进图。
                     let nblk = rows / 64;
-                    let zeros = vec![0u8; nblk * 4];
-                    let ticket =
-                        TensorOps::from_host(crate::tensor::Dtype::U32, vec![nblk], &zeros);
+                    let ticket = TensorOps::zeros(crate::tensor::Dtype::U32, vec![nblk]);
                     TensorOps::call(crate::ops::SemanticKernel::W4a16MmGu2)
                         .arg(xs)
                         .arg(&q)

@@ -96,7 +96,7 @@ pub struct AgentSession {
     pub(crate) block_hashes: Vec<crate::ChainHash>,
     /// **图像段账**(前缀无感删除;2026-10-23):上轮 prompt 里各图像占位段
     /// (含页对齐 pad)的会话坐标 + 网格 + 客户端可删标记。
-    /// 生命周期跟随 `tokens`:turn 收口由 `set_img_spans` 写回,`reopen_chain`/`rebase` 清空。
+    /// 生命周期跟随 `tokens`:turn 收口由 `with_img_spans` 写回,`reopen_chain`/`rebase` 清空。
     pub(crate) img_spans: Vec<ImgSpan>,
     /// **pad 区间账**(padded 坐标,升序):`unpad(tokens, pads)` = 客户端可见
     /// 序列。与 `img_spans` 同一次写回(两处各写一份 = 下一轮 diff 拿错坐标)。
@@ -318,12 +318,16 @@ impl AgentSession {
 
     /// **图像段账写回**(turn 收口;坐标 = `tokens` 的 prompt 段坐标)。
     ///
-    /// 只由 `commit_turn` 的调用点写(单一产地):spans 与 `tokens` 必须
-    /// 描述同一份 prompt —— 两处各写一份 = 下一轮删除识别拿错坐标。
-    pub(crate) fn set_img_spans(&mut self, spans: Vec<ImgSpan>, pads: Vec<(usize, usize)>) {
-        // FIXME:  不推荐可变范式。
+    /// 消费式 builder：spans 与 `tokens` 必须描述同一份 prompt —— 两处各写
+    /// 一份 = 下一轮删除识别拿错坐标。调用方拿到新值后整体替换账本。
+    pub(crate) fn with_img_spans(
+        mut self,
+        spans: Vec<ImgSpan>,
+        pads: Vec<(usize, usize)>,
+    ) -> Self {
         self.img_spans = spans;
         self.pads = pads;
+        self
     }
 
     /// 会话 KV 预算校验:全量 prompt + 本 turn 生成长度 ≤ 槽区容量

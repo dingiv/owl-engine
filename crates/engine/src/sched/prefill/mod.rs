@@ -60,6 +60,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             prompt_ids: &prompt_ids,
             positions: &positions,
             gdn_slot,
+            reset_qsa_carry: true,
             bank: None,
             sel: None,
             past_view: None,
@@ -80,6 +81,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             prompt_ids: &prompt_ids,
             positions: &positions,
             gdn_slot,
+            reset_qsa_carry: true,
             bank: None,
             sel: None,
             past_view: None,
@@ -367,6 +369,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
     ) -> Result<Option<crate::sched::PrefillTail>> {
         let t = chunk_ids.len();
         let id = (chunk.turn, chunk.sid, chunk.gdn_slot);
+        let reset_qsa_carry = self.ingress.active_turn()?.cached_start == chunk.base;
         // **P2P 档（2026-12-16）**：host 不碰载荷、也不等设备 —— 次序由设备侧
         // 游标（`owl_ho_publish/wait`）钉住 ⇒ 单级即可（两级档是 host bounce 的补丁）。
         // **默认关**（2026-12-16 实测）：P2P 档跑通且逐位，但末段入队里多出
@@ -443,6 +446,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                 prompt_ids: chunk.prompt_ids,
                 positions: chunk.positions,
                 gdn_slot: chunk.gdn_slot,
+                reset_qsa_carry,
                 bank: Some(&mut self.store),
                 sel: Some(&mut self.telemetry.sel),
                 past_view: chunk.past_view.clone(),
@@ -515,6 +519,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             prompt_ids: chunk.prompt_ids,
             positions: chunk.positions,
             gdn_slot: chunk.gdn_slot,
+            reset_qsa_carry,
             bank: Some(&mut self.store), // 末段账房（M5，同上）
             sel: None,                         // peer:诊断账只在主 rank
             past_view: chunk.past_view.clone(),
@@ -559,6 +564,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         let t = chunk_ids.len();
         let hidden = self.device.hidden();
         let id = (chunk.turn, chunk.sid, chunk.gdn_slot);
+        let reset_qsa_carry = self.ingress.active_turn()?.cached_start == chunk.base;
         let (seq, slot, cap_rows, flag_timeout) = {
             let p = self
                 .device
@@ -627,6 +633,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                 prompt_ids: chunk.prompt_ids,
                 positions: chunk.positions,
                 gdn_slot: chunk.gdn_slot,
+                reset_qsa_carry,
                 bank: Some(&mut self.store),
                 sel: Some(&mut self.telemetry.sel),
                 past_view: chunk.past_view.clone(),
@@ -894,6 +901,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         prev: &crate::engine::PpPipe,
         is_last: bool,
     ) -> Result<Option<crate::sched::PrefillTail>> {
+        let reset_qsa_carry = self.ingress.active_turn()?.cached_start == prev.base;
         let bt_chain = self.store.session_view(prev.sid)?.block_table.to_vec();
         let past_view = self.past_view_of(prev.base, prev.t)?;
         let q_needed = self.prefill_q_needed(prev.base + prev.t)?;
@@ -917,6 +925,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             prompt_ids: &prompt_ids,
             positions: &positions,
             gdn_slot: prev.gdn_slot,
+            reset_qsa_carry,
             bank: Some(&mut self.store), // 末段账房（M5：MTP 草稿走 paged 专家，需 store 账）
             sel: None,
             past_view,
@@ -1002,7 +1011,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
 
     /// prefill chunk 执行(设备侧;块已在决策面切好)
     ///
-    /// # FIXME(性能,**未做**;2026-12-04 归因后标记)
+    /// # NOTE(性能优化备选，未接线；2026-12-04 归因后归档)
     ///
     /// **chunk 之间的 host 窗口与 GPU 计算没有重叠**。实测(Spark W4A8,
     /// 9394 tok / 11 chunk / 墙钟 639 ms / GPU ~490 ms):
@@ -1213,6 +1222,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                 act.cached_start,
             )
         };
+        let reset_qsa_carry = base == cached_start;
         // **P3：前缀命中后的 SWA 窗口回灌**（首 chunk 之前一次）。
         // 只有 SWA 模型、命中面非零、且本 chunk 正是命中面起点时需要。
         if base == cached_start && cached_start > 0 && self.device.dev.pool.kv_has_swa() {
@@ -1288,6 +1298,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                 prompt_ids: &prompt_ids,
                 positions: &positions,
                 gdn_slot,
+                reset_qsa_carry,
                 bank: Some(&mut self.store),
                 sel: Some(&mut self.telemetry.sel),
                 past_view: past_view.clone(),
@@ -1308,6 +1319,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                 prompt_ids: &prompt_ids,
                 positions: &positions,
                 gdn_slot,
+                reset_qsa_carry,
                 bank: None, // peer:镜像路不给账房(草稿臂在本路响亮拒)
                 sel: None,  // peer:诊断账只在主 rank
                 past_view,
@@ -1410,6 +1422,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                     prompt_ids: &prompt_ids,
                     positions: &positions_replay,
                     gdn_slot,
+                    reset_qsa_carry,
                     bank: None,
                     sel: None,
                     past_view: replay_past,

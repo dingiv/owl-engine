@@ -2627,8 +2627,8 @@ pub struct ProbesCfg {
     pub force_eager_fold: bool,
     /// **强制 eager MTP 草稿步**（越界归因用；生产恒 false）。
     ///
-    /// `true` = `plan_qwen4_mtp_step` 不捕图（boot 期响亮说明）⇒ 草稿步走
-    /// `qwen4_mtp_steps` eager 路。用途：图内越界在 CUDA graph 里没有核名/行号，
+    /// `true` = `plan_builtin_mtp_step` 不捕图（boot 期响亮说明）⇒ 草稿步走
+    /// `builtin_mtp_steps` eager 路。用途：图内越界在 CUDA graph 里没有核名/行号，
     /// 降成 eager 后每个核都是**具名发射**（配 `CUDA_LAUNCH_BLOCKING=1` +
     /// `[cuda] trace_ring` 即可点名现场）。数值语义不变（同一套算子声明）。
     #[serde(default)]
@@ -2654,7 +2654,7 @@ pub struct ProbesCfg {
     pub mtp_chain_hash: bool,
     /// **MTP 图步「种子拷贝前探针」**（2026-12-15；`[probes] mtp_step_peek`）。
     ///
-    /// 每次 `qwen4_mtp_graph_step` 在 D2D 拷种子**之前**同步读源块头 4B 并打印
+    /// 每次 `builtin_mtp_graph_step` 在 D2D 拷种子**之前**同步读源块头 4B 并打印
     /// `[mtp-step] ... dtoh=ok|err`。判据分叉（视频越界案必需，二者错因完全不同）：
     /// - 读**失败** ⇒ 前面的核已把流打傻（粘性错误），这次拷贝只是「票据」；
     /// - 读**成功** ⇒ 本次拷贝自己踩空（源/目标块的 VA 真有坏页）。

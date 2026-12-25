@@ -1,5 +1,5 @@
 //! **Qwen4-MTP 的计算本体**：一步草稿的公共体（`draft_steps`）+ prefill 期的
-//! 草稿 KV 物化（`RankDev::qwen4_mtp_extend_chunk`）。
+//! 草稿 KV 物化（`RankDev::builtin_mtp_extend_chunk`）。
 //!
 //! 三个消费点（首轮 / 轮末 / prefill extend）共用 [`draft_steps`]：
 //! `(h[rows, hc·H], ids[rows]) @ base` → 写 `rows` 行草稿 KV，末行可选出草稿 token。
@@ -16,7 +16,7 @@ use owl_models::model::CausalModel;
 use owl_models::module::{ForwardCtx, KvBuffers, Module as _, StepKind, TpCtx};
 use owl_models::TensorOps;
 
-use super::{DraftHeadPick, Qwen4MtpDrafter};
+use super::{DraftHeadPick, BuiltinMtpDrafter};
 use crate::spec::KvStepRows;
 use crate::utils::{f32b, fnv1a64};
 use crate::Result;
@@ -41,7 +41,7 @@ pub(crate) struct Qwen4DraftIo {
     /// **草稿池宽（页）**。页表按它补齐 —— 内核拿 stride 当**池页号上界门**
     /// （`phys >= max_pages` 丢 cell），链短时合法页会被成批丢
     /// （2026-12-17 首 token 漂移案；见 `sched::attention::qsa::pad_bt_to_pool`）。
-    /// 与图档同源：`spec/native_mtp/graph.rs` 用的也是 `pool_nb()`。
+    /// 与图档同源：`spec/builtin_mtp/graph.rs` 用的也是 `pool_nb()`。
     pub(crate) pool_pages: usize,
 }
 
@@ -60,7 +60,7 @@ pub(super) struct DraftStep<'a> {
 /// **取草稿步的池面句柄**（`None` = 该池没有草稿 KV = 本档不是 Qwen4 MTP）。
 pub(crate) fn qwen4_draft_io(
     pool: &crate::mem::StatePool,
-    d: &Qwen4MtpDrafter,
+    d: &BuiltinMtpDrafter,
 ) -> Result<Option<Qwen4DraftIo>> {
     let (_q4, _mtp) = d.parts()?;
     let Some((kc, vc)) = pool.mtp_kv_leaf() else {
@@ -326,7 +326,7 @@ pub(super) async fn draft_steps<D: DeviceClient>(
 ///
 /// ⇒ 放弃 10% prefill 换 7% decode（decode 是主线）。要两全 = 给 MTP 的 Q5_K
 /// 开 MMA 档（grouped 标量档只有 4 TFLOPS，见施工计划 §38.10-3）。
-const QWEN4_MTP_PREFILL_EXTEND: bool = true;
+const BUILTIN_MTP_PREFILL_EXTEND: bool = true;
 
 impl<D: DeviceClient> crate::engine::RankDev<D> {
     /// **prefill 的草稿 KV 物化**（`(h_p, x_{p+1}) @ p+1`，逐 chunk）。
@@ -341,18 +341,18 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
     /// 已入档（施工单 §38.6 偏差）；要补齐得把"上一 chunk 末行 + 本 chunk 首 token"
     /// 拼成一行先写。
     #[allow(clippy::too_many_arguments)] // 显式参数按契约展开
-    pub(crate) async fn qwen4_mtp_extend_chunk(
+    pub(crate) async fn builtin_mtp_extend_chunk(
         &mut self,
         bank: &mut owl_store::Store,
         sid: u64,
         mtp_inherited_pages: usize,
-        d: &Qwen4MtpDrafter,
+        d: &BuiltinMtpDrafter,
         h: &Bytes,
         rows: usize,
         ids: &[u32],
         base: usize,
     ) -> Result<()> {
-        if !QWEN4_MTP_PREFILL_EXTEND || rows < 2 {
+        if !BUILTIN_MTP_PREFILL_EXTEND || rows < 2 {
             return Ok(());
         }
         if ids.len() < rows {

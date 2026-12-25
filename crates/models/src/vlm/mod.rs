@@ -300,9 +300,10 @@ impl VlmCfg {
             head_gate: false,
             fused_qkv: false,
             alt_rope: None,
-            // FIXME(M5 服务面):chat 注入文本需按 4B 的 `chat_template.jinja`
-            // 逐字校订(思考开关 / reasoning effort);本刀走 id 直喂
-            // (处理器产 input_ids),不进这条链。
+            // 模板渲染归服务面：模型快照自带 `chat_template.jinja`（或 GGUF 的
+            // `tokenizer.chat_template`），经 `hf-chat-template` 渲染后再喂 id。
+            // `ChatFormat` 只保留旧文本单轮路径的兼容表达；本档走处理器直喂
+            // input_ids，不依赖这里的空串对。
             tokenizer: crate::tokenizer::TokenizerSpec {
                 eos_tokens: eos,
                 chat: crate::tokenizer::ChatFormat {

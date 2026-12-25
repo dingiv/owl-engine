@@ -42,10 +42,11 @@ use crate::module::{ForwardCtx, KvBuffers, Module, PlanSource, QuantPlan, Weight
 use crate::ops::SemanticKernel;
 use crate::TensorOps;
 
-// FIXME(挂账·非缺陷):下面这组常量是**检查点家族定形事实**(dflash_config 实测,
-// z-lab/Qwen3.8-27B-DFlash2),当前**硬編在层内**。要支持别的 DFlash 家族,
-// 需把它们从 `dflash_config` 读进 `VisionCfg` 式的配置结构(单一真源 + 装载期
-// 校验),而不是逐处改常量。台账:docs/arch/dflash2-施工方案.md(草稿家族一节)。
+// **家族定形常量(非缺陷;2026-12-22 收口)**：这些是检查点家族事实（dflash_config
+// 实测, z-lab/Qwen3.8-27B-DFlash2），不是可运行期调参项。装载面 `DraftSpec::
+// assert_family_constants` 会把检查点 `dflash_config` 与本组常量逐项对账，任何
+// 不一致直接拒启；换家族时先扩展 `ckpt_config::DflashFacts` + 装载期校验再动
+// 这里（不走静默 fallback）。台账:docs/arch/dflash2-施工方案.md(草稿家族一节)。
 // ---- 检查点家族定形常量(dflash_config 实测;z-lab/Qwen3.8-27B-DFlash2)----
 /// conv taps(conv_kernel_size)
 pub const TAPS: usize = 2;

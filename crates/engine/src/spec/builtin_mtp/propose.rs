@@ -7,13 +7,13 @@ use owl_iface::contract::{Bytes, DeviceClient, ModelError};
 use owl_models::TensorOps;
 
 use super::forward::{qwen4_draft_io, DraftStep, Qwen4DraftIo};
-use super::{pad_drafts, Qwen4MtpDrafter, QWEN4_MTP_CHAIN_SKIP};
+use super::{pad_drafts, BuiltinMtpDrafter, BUILTIN_MTP_CHAIN_SKIP};
 use crate::Result;
 
 /// **链步的压缩组门**（W6 落地前的临时替代；首轮链步与轮末链步**共用这一份**）。
 ///
 /// 链行若正好是某个压缩组的末位，`prepare_compress` 会把这一组（含链行的脏 K）
-/// 写死 ⇒ `QWEN4_MTP_CHAIN_SKIP = true` 档必须跳过该步；门关（现役）时照写并记
+/// 写死 ⇒ `BUILTIN_MTP_CHAIN_SKIP = true` 档必须跳过该步；门关（现役）时照写并记
 /// `spec.qwen4mtp.chain.dirty`（可观测的污染率）。
 ///
 /// 为什么要收成一处（2026-12-14 评审）：同一判据原来在两个消费点各写一份
@@ -24,7 +24,7 @@ enum ChainGate {
     Write,
     /// 照写，但这一组会被脏 K 封口（计数用）
     WriteDirty,
-    /// 跳过本步（`QWEN4_MTP_CHAIN_SKIP` 档的组末位）
+    /// 跳过本步（`BUILTIN_MTP_CHAIN_SKIP` 档的组末位）
     Skip,
 }
 
@@ -40,7 +40,7 @@ enum ChainGate {
 const CHAIN_D2D: bool = true;
 
 fn chain_gate(io: &Qwen4DraftIo, chain_pos: usize) -> ChainGate {
-    chain_gate_with(io.qcfg.compress, chain_pos, QWEN4_MTP_CHAIN_SKIP)
+    chain_gate_with(io.qcfg.compress, chain_pos, BUILTIN_MTP_CHAIN_SKIP)
 }
 
 /// 纯函数形态（单测锛）：`compress` 来自草稿 QSA 几何、`skip` = 编译期开关。
@@ -60,9 +60,9 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
     /// **首轮草稿**（turn 内还没有 verify 产物）：吃 prefill 末 chunk 的
     /// `mtp_h` **末行**（= `h@(pos-1)`），配对 anchor（= `x@pos`）@ 位置 `pos`
     /// ⇒ 写 1 行草稿 KV 并出第一枚草稿（llama.cpp 的 `pending_h` catch-up）。
-    pub(crate) async fn qwen4_mtp_propose_first(
+    pub(crate) async fn builtin_mtp_propose_first(
         &mut self,
-        d: &Qwen4MtpDrafter,
+        d: &BuiltinMtpDrafter,
         anchor: u32,
         pos: usize,
     ) -> Result<Vec<u32>> {
@@ -76,16 +76,16 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             );
             return Ok(vec![anchor]);
         };
-        let out = self.qwen4_mtp_first_step(d, &seed, anchor, pos).await;
+        let out = self.builtin_mtp_first_step(d, &seed, anchor, pos).await;
         // 种子块是 prefill 的根（归我们还）
         let face = self.device.spec_dev_mut().graphs.session.face_mut();
         face.free(&[seed.id]).await?;
         out
     }
 
-    async fn qwen4_mtp_first_step(
+    async fn builtin_mtp_first_step(
         &mut self,
-        d: &Qwen4MtpDrafter,
+        d: &BuiltinMtpDrafter,
         seed: &Bytes,
         anchor: u32,
         pos: usize,
@@ -129,17 +129,17 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             .device
             .spec_dev_mut()
             .graphs
-            .qwen4_mtp_step_mut(1)
+            .builtin_mtp_step_mut(1)
             .is_some();
         let mut drafts = if graph_ok {
             // 图档：种子整块 D2D 拷进 `h` 槽（源偏移 = 末行）
             let (tok, r) = self
-                .qwen4_mtp_graph_step(&io, seed, (rows - 1) * rows_cols * 2, &[anchor], pos)
+                .builtin_mtp_graph_step(&io, seed, (rows - 1) * rows_cols * 2, &[anchor], pos)
                 .await?;
             res = Some(r);
             tok
         } else {
-            let (tok, r) = self.qwen4_mtp_steps(&st, &io, &h, &[anchor], pos).await?;
+            let (tok, r) = self.builtin_mtp_steps(&st, &io, &h, &[anchor], pos).await?;
             res = Some(r);
             tok
         };
@@ -166,7 +166,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             let prev_rows = prev.len / io.cols.max(1);
             let (tok, next) = if graph_ok {
                 let (t, r) = self
-                    .qwen4_mtp_graph_step(
+                    .builtin_mtp_graph_step(
                         &io,
                         &prev,
                         (prev_rows - 1) * io.cols * 2,
@@ -179,7 +179,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                 let hv = TensorOps::of_block(prev.id, io.dtype, vec![prev_rows, io.cols])
                     .slice_view((prev_rows - 1) * io.cols, vec![1, io.cols]);
                 let (t, r) = self
-                    .qwen4_mtp_steps(&st, &io, &hv, &[tk], chain_pos)
+                    .builtin_mtp_steps(&st, &io, &hv, &[tk], chain_pos)
                     .await?;
                 // eager 的接力根块要还（图档的 res_hc 是图槽）
                 let face = self.device.spec_dev_mut().graphs.session.face_mut();
@@ -205,9 +205,9 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
     ///
     /// 输入 `toks` = `[d1..dm, bonus]`（本轮接受块 + bonus，长度 = m+1），
     /// 种子 `h` 取 verify 图输出槽 `mtp_h` 的**行 0..m**（= 已接受前缀的位置）。
-    pub(crate) async fn qwen4_mtp_propose_round(
+    pub(crate) async fn builtin_mtp_propose_round(
         &mut self,
-        d: &Qwen4MtpDrafter,
+        d: &BuiltinMtpDrafter,
         m: usize,
         toks: &[u32],
         pos: usize,
@@ -224,10 +224,10 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         // 唯一不可逆的副作用是**压缩组**（`prepare_compress` 完成组即写死）——
         // 链行恰好是某组末位时这一组会拿脏数据 ⇒ 这种轮**跳过链步**（少一枚草稿，
         // 但每轮的 KV/压缩面逐位干净，不需要快照回滚）。
-        if depth > crate::mem::QWEN4_MTP_MAX_DEPTH {
+        if depth > crate::mem::BUILTIN_MTP_MAX_DEPTH {
             return Err(ModelError::Msg(format!(
-                "Qwen4 MTP: depth={depth} 超过上限 {}（一条压缩组 = 4 步链；                 深度空间见 `state::QWEN4_MTP_MAX_DEPTH`）",
-                crate::mem::QWEN4_MTP_MAX_DEPTH
+                "Qwen4 MTP: depth={depth} 超过上限 {}（一条压缩组 = 4 步链；                 深度空间见 `state::BUILTIN_MTP_MAX_DEPTH`）",
+                crate::mem::BUILTIN_MTP_MAX_DEPTH
             )));
         }
         if toks.len() != m + 1 {
@@ -289,7 +289,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             .device
             .spec_dev_mut()
             .graphs
-            .qwen4_mtp_step_mut(m + 1)
+            .builtin_mtp_step_mut(m + 1)
             .is_some();
         // ⚠️ 图档的 `res_hc` 是**图输出槽**（持久块）：链步直接拿它的末行做 h
         // （D2D），不做任何 host 往返；eager 路则用刚 eval 出来的根块（要 free）。
@@ -305,25 +305,25 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                 .device
                 .spec_dev_mut()
                 .graphs
-                .qwen4_mtp_step_mut(1)
+                .builtin_mtp_step_mut(1)
                 .is_some()
             && self.device.spec_dev().graphs.qwen4_draft_out().is_some();
         let (mut drafts, mut carry) = if d2d {
-            self.qwen4_mtp_graph_launch(&io, &hb, 0, toks, base).await?;
-            graph_res = Some(self.qwen4_mtp_res_block(m + 1)?);
+            self.builtin_mtp_graph_launch(&io, &hb, 0, toks, base).await?;
+            graph_res = Some(self.builtin_mtp_res_block(m + 1)?);
             (Vec::new(), None)
         } else if graph_ok {
-            let (tok, res) = self.qwen4_mtp_graph_step(&io, &hb, 0, toks, base).await?;
+            let (tok, res) = self.builtin_mtp_graph_step(&io, &hb, 0, toks, base).await?;
             graph_res = Some(res);
             (tok, None)
         } else {
-            let (d, c) = self.qwen4_mtp_steps(&st, &io, &h_view, toks, base).await?;
+            let (d, c) = self.builtin_mtp_steps(&st, &io, &h_view, toks, base).await?;
             (d, Some(c))
         };
         if d2d {
             // extend 的草稿接力出去：→ t=1 的 `tok_ext`（第一步的输入）+ 接力缓冲第 0 格。
             // 若 t=1 图缺席/缓冲缺席，`d2d` 已在上面被降级。
-            self.qwen4_mtp_chain_hop(m + 1, 1, 0).await?;
+            self.builtin_mtp_chain_hop(m + 1, 1, 0).await?;
         }
         crate::utils::mrec("spec.qwen4mtp.extend", t_ext.elapsed());
         // ② 链步：各 1 行，吃上一步 res_hc 的末行。
@@ -374,7 +374,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             }
             let Some(gres) = graph_res.as_ref() else {
                 // 图档缺席（eager 路）：照旧吃 eval 出来的根块
-                let (tok, next) = self.qwen4_mtp_steps(&st, &io, &h, &[tk], chain_pos).await?;
+                let (tok, next) = self.builtin_mtp_steps(&st, &io, &h, &[tk], chain_pos).await?;
                 if let Some(old) = carry.take() {
                     let face = self.device.spec_dev_mut().graphs.session.face_mut();
                     face.free(&[old.id]).await?;
@@ -387,7 +387,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                 .device
                 .spec_dev_mut()
                 .graphs
-                .qwen4_mtp_step_mut(1)
+                .builtin_mtp_step_mut(1)
                 .is_none()
             {
                 return Err(ModelError::EngineInvariant {
@@ -400,14 +400,14 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             let prev = gres.clone();
             if d2d {
                 // 只发射（tok_ext 由上一跳的 hop 写好）→ 立刻把本步 tok 接力出去
-                self.qwen4_mtp_graph_launch_t(&io, &prev, off, 1, None, chain_pos)
+                self.builtin_mtp_graph_launch_t(&io, &prev, off, 1, None, chain_pos)
                     .await?;
-                self.qwen4_mtp_chain_hop(1, 1, step).await?;
-                graph_res = Some(self.qwen4_mtp_res_block(1)?);
+                self.builtin_mtp_chain_hop(1, 1, step).await?;
+                graph_res = Some(self.builtin_mtp_res_block(1)?);
                 continue;
             }
             let (tok, next) = self
-                .qwen4_mtp_graph_step(&io, &prev, off, &[tk], chain_pos)
+                .builtin_mtp_graph_step(&io, &prev, off, &[tk], chain_pos)
                 .await?;
             graph_res = Some(next);
             drafts.extend(tok);
@@ -421,9 +421,9 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         }
         if d2d {
             let n = 1 + if short { 0 } else { done.min(chain_steps) };
-            drafts = self.qwen4_mtp_read_drafts(n).await?;
+            drafts = self.builtin_mtp_read_drafts(n).await?;
             // 接力档不走 `graph_read`，把"待收割"标记清干净（历史路径靠它判状态）
-            self.device.spec_dev_mut().spec_rt.qwen4_mtp_pending = 0;
+            self.device.spec_dev_mut().spec_rt.builtin_mtp_pending = 0;
         }
         // eager 路的接力根块没人消费（图档的 `res_hc` 是图槽，不 free）
         if let Some(old) = carry {

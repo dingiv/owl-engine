@@ -196,7 +196,7 @@ pub(crate) struct MtpChainFacts {
     pub(crate) session: u64,
     pub(crate) target: usize,
     pub(crate) spec_depth: usize,
-    pub(crate) qwen4_mtp: bool,
+    pub(crate) builtin_mtp: bool,
     pub(crate) mtp_ring: bool,
 }
 
@@ -230,7 +230,7 @@ impl<D: DeviceClient> Engine<D> {
         facts: MtpChainFacts,
         feedback: MtpChainFeedback,
     ) -> Result<MtpChainStep> {
-        if !facts.qwen4_mtp || facts.mtp_ring || facts.spec_depth == 0 {
+        if !facts.builtin_mtp || facts.mtp_ring || facts.spec_depth == 0 {
             return Ok(MtpChainStep::Ready);
         }
         let page = self.device.page1().max(1);

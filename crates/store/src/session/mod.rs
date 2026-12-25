@@ -951,7 +951,8 @@ impl Store {
             let s = self.sessions.session_mut(sid)?;
             s.block_hashes = c.block_hashes;
             s.history_len = c.tokens.len();
-            s.set_img_spans(c.img_spans, c.pads);
+            let base = AgentSession::new(s.id, s.slot_base);
+            *s = std::mem::replace(s, base).with_img_spans(c.img_spans, c.pads);
             s.chain.seed(c.tokens.len() / c.page.max(1), c.tail_hash);
             s.msg_snaps = c.msg_snaps;
             s.msg_snap_roles = c.msg_snap_roles;
@@ -1074,7 +1075,8 @@ impl Store {
             .rfind(|(_, key)| key.is_some());
         let s = self.sessions.session_mut(sid)?;
         s.history_len = written;
-        s.set_img_spans(spans, pads);
+        let base = AgentSession::new(s.id, s.slot_base);
+        *s = std::mem::replace(s, base).with_img_spans(spans, pads);
         match tail {
             Some((at, Some(key))) => {
                 s.tail_snap = Some(key);
@@ -1145,7 +1147,8 @@ impl Store {
         }
         let s = self.sessions.session_mut(sid)?;
         s.commit_turn(total, positions.len())?;
-        s.set_img_spans(img_spans, img_pads);
+        let base = AgentSession::new(s.id, s.slot_base);
+        *s = std::mem::replace(s, base).with_img_spans(img_spans, img_pads);
         if last_snap.is_some() {
             s.tail_snap = last_snap;
             s.tail_at = last_snap_at;
@@ -1612,8 +1615,8 @@ impl Store {
     }
 
     /// 显式关会话(客户端声明不再续;账本清票,双链归还账房 ——
-    /// 与 evict/burn 三路径同构;2026-10-15 结案拆分时挂的 FIXME:
-    /// 原只还 target 链漏 MTP 页,mtp 模式下显式 close = 页池泄漏)。
+    /// 与 evict/burn 三路径同构；target 与 MTP 两条链都归还，避免
+    /// mtp 模式下显式 close 泄漏页池)。
     pub fn close(&mut self, id: u64) -> Result<()> {
         self.release_session_chains(id)?;
         self.sessions.close(id)?;

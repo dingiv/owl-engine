@@ -68,6 +68,8 @@ const DRAIN_MS: u64 = 50;
 struct State {
     buf: Mutex<Vec<KernRec>>,
     sink: owl_shared::log::LogSink,
+    /// 是否把原始事件按时间序落盘（由 `[probes] debug` 显式开启）。
+    order_dump: bool,
     stop: AtomicBool,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
     // ── 诊断计数(2026-10-21:**字段私有,随 State 走** —— 原来是 4 个
@@ -122,8 +124,8 @@ fn drain_once(st: &State) {
     };
     st.batches.fetch_add(1, Ordering::Relaxed);
     // **顺序落盘**（2026-12-05 L4）：drain 线程每 50ms 把本批按时间序追加到文件
-    // —— 不依赖 stop() 是否被调用（进程被 kill 也留得下）。
-    if owl_shared::env_reader::flag("OWL_CUPTI") {
+    // —— 由 `[probes] debug` 配置驱动（不再读环境变量），进程被 kill 也留得下。
+    if st.order_dump {
         use std::io::Write as _;
         let mut rows: Vec<_> = batch.clone();
         rows.sort_by_key(|r| r.start_ns);
@@ -158,14 +160,15 @@ fn drain_once(st: &State) {
     }
 }
 
-/// 武装(幂等;由 `GpuServer::run` 在 `perf level = gpu` 时调用)
-pub fn start(sink: owl_shared::log::LogSink) -> Result<(), String> {
+/// 武装(幂等;由 `GpuServer::run` 在 `perf level = gpu` 时调用)。
+pub fn start(sink: owl_shared::log::LogSink, order_dump: bool) -> Result<(), String> {
     if STATE.get().is_some() {
         return Ok(());
     }
     let st = State {
         buf: Mutex::new(Vec::with_capacity(4096)),
         sink,
+        order_dump,
         stop: AtomicBool::new(false),
         worker: Mutex::new(None),
         total: AtomicU64::new(0),

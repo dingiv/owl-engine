@@ -172,7 +172,7 @@ async fn batch_reports_first_err_and_skips_failed_alloc() {
         .await
         .expect("batch 本体不失败(逐条结果在内)");
     assert_eq!(out.first_err, Some(1), "首个失败下标");
-    assert_eq!(out.segments, 3, "骨架期 = 语义等价批(逐条转发)");
+    assert_eq!(out.segments, 2, "本地拒发的 Htod 不投递后端；两条成功命令走原生批");
     assert!(!out.all_ok());
     let r = lock(&rec);
     assert_eq!(r.allocs.len(), 2, "只有两条成功分配入账");

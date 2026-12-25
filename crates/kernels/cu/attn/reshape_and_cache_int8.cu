@@ -17,8 +17,8 @@
 // 线程映射:一个 warp 负责一个 (token, kv_head) 行。D=256 时每 lane 8 个
 // 元素;warp 内 absmax 归约一次,再量化写回。一个 block 4 warps。
 //
-// FIXME(int8-kv):scale 目前作为独立 tensor 传入,尚未声明成池写者;
-// P0 接池时必须把 scale plane 纳入 PoolAccess/E10 写集审计。
+// scale 平面是 StatePool 的线性辅平面：写者声明见 ops/attn.rs 的
+// PoolAccess（KV_INT8_K_SCALE / KV_INT8_V_SCALE），写集毒值由 oracle 覆盖。
 // ============================================================================
 #include <cuda_fp16.h>
 #include <cstdint>

@@ -386,7 +386,7 @@ pub(crate) async fn build_qwen4_paged_gguf<D: DeviceClient>(
 /// 逐项由 `expert_facts` 给。不建 bank ⇒ 前向**静默缺专家**（施工单 §37.5-5）。
 ///
 /// 只建 1 层（`PagedRuntime.layers.len() == 1`，`Qwen4Mtp::attach_paged` 会验）。
-pub(crate) async fn build_qwen4_mtp_bank_gguf<D: DeviceClient>(
+pub(crate) async fn build_builtin_mtp_bank_gguf<D: DeviceClient>(
     face: &mut D,
     src: &owl_models::formats::qwen4::gguf_source::Qwen4GgufSource,
     local: &Qwen4Cfg,
@@ -648,9 +648,9 @@ async fn build_qwen4_paged_gguf_layers<D: DeviceClient>(
 
 /// **MTP 头的专家 bank**（单层、字面 `mtp` 前缀；K=E 全驻留，施工单 §16）。
 ///
-/// 检查点目录档（C 线）。GGUF 档的 MTP bank 走 `build_qwen4_mtp_bank_gguf`
+/// 检查点目录档（C 线）。GGUF 档的 MTP bank 走 `build_builtin_mtp_bank_gguf`
 /// —— 那条路是零解量化的整张 3D 字节，与此处按 `.mtp` 前缀逐张量装不同源。
-pub(crate) async fn build_qwen4_mtp_paged<D: DeviceClient>(
+pub(crate) async fn build_builtin_mtp_paged<D: DeviceClient>(
     face: &mut D,
     dir: &Path,
     full: &Qwen4Cfg,
@@ -666,10 +666,10 @@ pub(crate) async fn build_qwen4_mtp_paged<D: DeviceClient>(
         PagedQuant::Fp8 => Err(ModelError::Msg(
             "Qwen4 MTP: 目前只接 AWQ 专家 bank（FP8 MTP 另案）".into(),
         )),
-        // GGUF 的 MTP bank 必须走 `build_qwen4_mtp_bank_gguf`（源是
+        // GGUF 的 MTP bank 必须走 `build_builtin_mtp_bank_gguf`（源是
         // `Qwen4GgufSource`，不是检查点目录）—— 响亮拒。
         PagedQuant::Gguf(_) => Err(ModelError::Msg(
-            "Qwen4 MTP: GGUF 档请走 build_qwen4_mtp_bank_gguf".into(),
+            "Qwen4 MTP: GGUF 档请走 build_builtin_mtp_bank_gguf".into(),
         )),
     }
 }

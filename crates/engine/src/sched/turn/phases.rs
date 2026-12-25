@@ -969,14 +969,21 @@ impl<D: DeviceClient> crate::engine::RankDev<D> {
         let rows: Vec<TensorOps> = (0..t)
             .map(|r| owl_models::ops::argmax_f32idx(&logits, vocab, r * vocab))
             .collect();
+        if t == 0 || t > owl_models::kernel::CONCAT_ROWS_SLOTS {
+            return Err(ModelError::EngineInvariant {
+                what: format!(
+                    "verify: 行数 t={t} 超出 Concat 固定槽数 {}",
+                    owl_models::kernel::CONCAT_ROWS_SLOTS
+                ),
+            });
+        }
         let refs: Vec<&TensorOps> = rows.iter().collect();
         let mut root = TensorOps::call(owl_models::ops::SemanticKernel::Concat);
-        // FIXME(2026-10-13,律 #1):`refs.get(i).unwrap_or(refs[0])` 在
-        // `t < 8` 时**静默用第 0 行补齐** —— 若属"固定 8 行图族"的按设计补齐,
-        // 应写成显式的 pad(并断言 t≥1);若属越界,静默回退会生成**错树**
-        // 且极难查。当前语义未定谳,故先挂牌不改行为(改动可能误伤 pad 路径)。
+        // Concat 核固定 16 槽；槽序只读前 `t` 行。t < 槽数时显式以第 0 行
+        // 补齐（固定槽位协议的确定性 pad，不允许靠越界回退隐式发生）。
         for i in 0..owl_models::kernel::CONCAT_ROWS_SLOTS {
-            root = root.arg(refs.get(i).copied().unwrap_or(refs[0]));
+            let row = if i < refs.len() { refs[i] } else { refs[0] };
+            root = root.arg(row);
         }
         let root = root
             .arg_usize(t)

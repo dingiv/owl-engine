@@ -30,13 +30,13 @@
 //! （llama.cpp `common/speculative.cpp` 头注：「pair (h_p, x_{p+1}) at MTP pos p+1」）。
 //!
 //! 三个消费者共用一步草稿的公共体（`forward::draft_steps`；引擎侧的薄壳
-//! `Engine::qwen4_mtp_steps` 在 `graph.rs`；消费点在 `propose.rs` 与 `forward.rs`）：
+//! `Engine::builtin_mtp_steps` 在 `graph.rs`；消费点在 `propose.rs` 与 `forward.rs`）：
 //!
 //! | 消费者 | 行区间 | 用途 |
 //! |---|---|---|
-//! | **prefill extend**（`qwen4_mtp_extend_chunk`） | chunk 的 `base+1 ..= base+t-1` | 把提示词灌进草稿 KV |
-//! | **首轮**（`qwen4_mtp_propose_first`） | prompt 末位 `pos`（1 行） | 第一枚草稿（吃 prefill 末 chunk 的 `h@pos-1`） |
-//! | **轮末**（`qwen4_mtp_propose_round`） | `pos+1 ..= pos+m+1`（m+1 行）+ 链步 | 下一轮草稿块 |
+//! | **prefill extend**（`builtin_mtp_extend_chunk`） | chunk 的 `base+1 ..= base+t-1` | 把提示词灌进草稿 KV |
+//! | **首轮**（`builtin_mtp_propose_first`） | prompt 末位 `pos`（1 行） | 第一枚草稿（吃 prefill 末 chunk 的 `h@pos-1`） |
+//! | **轮末**（`builtin_mtp_propose_round`） | `pos+1 ..= pos+m+1`（m+1 行）+ 链步 | 下一轮草稿块 |
 //!
 //! 两条与别的草稿族不同的硬约束（**别抄错**）：
 //! * 草稿 `h` 的种子**不是** target 的 `hid`（那是 final mixer 之后），是 `mtp_h`
@@ -48,10 +48,9 @@
 //! `depth=1` 时每轮写的行**全是要被保留的**（下一轮从新的 F 起写，旧行不被读）⇒
 //! 不需要 rollback。`depth>1` 的链步会把 KV 写到"未来位置"，部分接受后**理论上**
 //! 应回退，而 W6 未做 —— 现役做法是**照写 + 只污染草稿层**：链行落在压缩组末位时
-//! 记 `spec.qwen4mtp.chain.dirty`（`QWEN4_MTP_CHAIN_SKIP = false` 档，见下方常量注），
+//! 记 `spec.qwen4mtp.chain.dirty`（`BUILTIN_MTP_CHAIN_SKIP = false` 档，见下方常量注），
 //! 目标输出恒由全表 target 验证 ⇒ 最坏后果是草稿变差，不是错答案。
 
-// FIXME: 不要叫这个名字，千问四MTP写得太死了，你懂吧？ qwen4_mtp 你不管取一个其他的名字，反正你不能叫这个“千文死MTP”这种名字。
 
 use std::sync::Arc;
 
@@ -116,7 +115,7 @@ const PROPOSE_SHORT: bool = true;
 /// 最坏后果 = 草稿变差（decode 回落到裸解码附近），不是错答案。
 /// **正解仍是 W6**（carry 3→4 + 选表尾槽 +1，让"组封口只看已提交行"）——
 /// 它能把这份收益拿掉污染；在那之前，本开关 + `chain.dirty` 计数是显式的取舍。
-pub(crate) const QWEN4_MTP_CHAIN_SKIP: bool = false;
+pub(crate) const BUILTIN_MTP_CHAIN_SKIP: bool = false;
 
 /// **草稿步的子集头**（Strata `draft_vocab.bin` 同款；2026-12-13 W22）。
 ///
@@ -211,7 +210,7 @@ impl DraftHeadPick {
 
 /// **草稿步的打分头**（唯一真源；2026-12-14）。
 ///
-/// 两条消费路都必须调它 —— 图档（`graph_fleet::plan_qwen4_mtp_step`）与
+/// 两条消费路都必须调它 —— 图档（`graph_fleet::plan_builtin_mtp_step`）与
 /// eager 回退（`forward::draft_step`）。为什么要收成一处：头型/行数是
 /// **`[spec] mtp_head_rows` 的同一个事实**，两处各写一份必然漂移（历史上
 /// 图档走全表、eager 走子集这类"两条路两套规范"是既有的坑类）。
@@ -324,24 +323,24 @@ pub(crate) fn select_draft_vocab(
     Ok(out)
 }
 /// **草稿头句柄**：只持主模型 Arc + 位数事实（MTP 权重住在 `Qwen4Model.mtp`）。
-pub(crate) struct Qwen4MtpDrafter {
+pub(crate) struct BuiltinMtpDrafter {
     model: Arc<dyn CausalModel>,
     /// `mtp_h` 的列宽（`hc * hidden`）。
     h_cols: usize,
 }
 
-impl Qwen4MtpDrafter {
+impl BuiltinMtpDrafter {
     pub(crate) fn new(model: Arc<dyn CausalModel>, h_cols: usize) -> Result<Self> {
         let q4 = model
             .as_any()
             .downcast_ref::<Qwen4Model>()
-            .ok_or_else(|| ModelError::Msg("Qwen4MtpDrafter: 主模型不是 Qwen4Model".into()))?;
+            .ok_or_else(|| ModelError::Msg("BuiltinMtpDrafter: 主模型不是 Qwen4Model".into()))?;
         let mtp = q4.mtp.as_ref().ok_or_else(|| {
-            ModelError::Msg("Qwen4MtpDrafter: 模型未建 MTP 头（装载时 build_mtp=false）".into())
+            ModelError::Msg("BuiltinMtpDrafter: 模型未建 MTP 头（装载时 build_mtp=false）".into())
         })?;
         if h_cols != mtp.h_cols() {
             return Err(ModelError::Msg(format!(
-                "Qwen4MtpDrafter: h 出口宽 {h_cols} ≠ hc*hidden {}（配置与模型不一致）",
+                "BuiltinMtpDrafter: h 出口宽 {h_cols} ≠ hc*hidden {}（配置与模型不一致）",
                 mtp.h_cols()
             )));
         }
@@ -371,7 +370,7 @@ impl Qwen4MtpDrafter {
 // 唯一契约（M1）：Qwen4-MTP 走 `Drafter::plan / propose / on_accept`
 // ===========================================================================
 
-impl Drafter for Qwen4MtpDrafter {
+impl Drafter for BuiltinMtpDrafter {
     fn family(&self) -> SpecMode {
         SpecMode::Mtp
     }
@@ -411,7 +410,7 @@ impl Drafter for Qwen4MtpDrafter {
     ) -> Result<DraftOut> {
         let tokens = match plan.phase {
             DraftPhase::First => {
-                eng.qwen4_mtp_propose_first(self, plan.anchor, plan.pos)
+                eng.builtin_mtp_propose_first(self, plan.anchor, plan.pos)
                     .await?
             }
             DraftPhase::Round => {
@@ -442,7 +441,7 @@ impl Drafter for Qwen4MtpDrafter {
                     crate::utils::mcnt("spec.propose.wide_short", 1);
                 }
                 let mut d = eng
-                    .qwen4_mtp_propose_round(self, m, &plan.block, plan.pos, plan.depth, short)
+                    .builtin_mtp_propose_round(self, m, &plan.block, plan.pos, plan.depth, short)
                     .await?;
                 if short {
                     // 短族只出了 1 枚真草稿 ⇒ 用**同一份提案**铺满 depth 位；提案意外

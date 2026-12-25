@@ -4287,22 +4287,13 @@ mod owl_port_tests {
     /// - 臂 A `verify_v2`  :8 条伪序列各扫一遍全 ctx(元素数 ×8)
     /// - 臂 B `verify_xqa` :XQA spec-dec q=1+K 单遍(KV-split + GQA 共享读)
     ///
-    /// 判据:输出 `max|A−B| < 1e-2`(两核各贴 host 已由 kernels crate 单算子
-    /// 对拍证明:4.6e-4 / 4.5e-4)。附两臂耗时(host 计时,含 harvest 同步)。
-    ///
-    /// ⚠️ **FIXME(2026-10-13,未结)**:本测试的**数据构造退化** —— 两臂输出
-    /// **逐位相同**且呈与注意力核无关的线性斜坡(前 8 = 0.274/0.689/1.105/…),
-    /// 即"注意力结果被淹没"⇒ 对照**零分辨率**(不能当 XQA 等价门用)。
-    /// 已排除:池数据合法性(换成合法 e4m3 后仍同)、池账叶形状、f16 溢出
-    /// (权重缩 1e-4 后 nan=0)。嫌疑:`xs`/o_proj 构造使 y 退化为常数向量。
-    /// 修法建议:抄 `v1_isolation_case_inner` 的 xs/权重构造(hidden=6/hq=2
-    /// 的小档先跑通再放大),或直接比对**注意力层输出**(绕过 o_proj)。
-    /// 真正的等价门在 kernels crate(`tests/xqa_verify_probe.rs`)已绿。
+    /// 判据:输出 `1e-5 < max|A−B| < 1e-2`(两核各贴 host 已由 kernels crate
+    /// 单算子对拍证明:4.6e-4 / 4.5e-4)。附两臂耗时(host 计时,含 harvest 同步)。
+    /// 下界防两臂退化成同一结果（零分辨率），上界是等价容差。
     #[owl_test(gpu)]
     async fn gpu_attn_verify_xqa_matches_v2() {
         // 小档:hq/hkv = 6/1 ⇒ grp=6 与 XQA 编译期 HEAD_GRP_SIZE 一致;
-        // hidden=6 让 o_proj 项数 = hq*hd = 1536(大档 6144 会把注意力差异
-        // 淹进线性斜坡 —— 首版 24/4/hidden8 的教训,见 FIXME)
+        // hidden=6 让 o_proj 项数 = hq*hd = 1536(控住输出投影噪声).
         let (hq, hkv, hd, hidden) = (6usize, 1usize, 256usize, 6usize);
         let (page, t_len, pos0) = (32usize, 8usize, 2040usize); // 8 行块 @ ctx 2048
         let ctx_total = pos0 + t_len;
@@ -4595,8 +4586,12 @@ mod owl_port_tests {
         println!(
             "层内对照(verify T={t_len} @ ctx {ctx_total},fp8 kNHD 池):\n  \
              v2 臂 {ms_v2:.2}ms | XQA 臂 {ms_xqa:.2}ms | 比值 {:.2}\n  \
-             max|v2−XQA| = {worst:.6}(门 1e-2)",
+             max|v2−XQA| = {worst:.6}(门 1e-5..1e-2)",
             ms_v2 / ms_xqa
+        );
+        assert!(
+            worst > 1e-5,
+            "两臂输出逐位/近逐位相同({worst:.6})⇒ 数据构造退化、判据零分辨率"
         );
         assert!(worst < 1e-2, "层内 XQA vs v2 超门:{worst:.6}");
     }

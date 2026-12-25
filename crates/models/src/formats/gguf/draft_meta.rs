@@ -266,7 +266,7 @@ impl DraftSpec {
         if !bad.is_empty() {
             return Err(ModelError::Msg(format!(
                 "GGUF 草稿声明与本仓层内常量不符({})—— 层内常量是编期定形事实,\
-                 换家族要先把常量搬进配置(见 dflash2.rs 顶部 FIXME),不许静默忽略",
+                 换家族要先把常量搬进配置(见 dflash2.rs 顶部家族定形常量),不许静默忽略",
                 bad.join("; ")
             )));
         }

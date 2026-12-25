@@ -794,6 +794,27 @@ impl Store {
         )
     }
 
+    /// **capture 路径准入（带活跃 turn 保护面）**：保护名单由 store 按
+    /// 活跃 turn 资产事实自身推导（engine 不再拼装保护键列表）。多活跃档
+    /// 保护所有活跃 turn 的最新尾快照（只会更保守，不会把活锚点当 victim）。
+    pub fn admit_snap_for_capture_with_active(
+        &self,
+        session: u64,
+        key: crate::SnapKey,
+        durability: crate::SnapDurability,
+        active: &[crate::ActiveTurnAssetFacts<'_>],
+    ) -> crate::SnapAdmit {
+        let mut protect: Vec<crate::SnapKey> = Vec::new();
+        for turn in active {
+            if let Some(k) = turn.last_snap {
+                if !protect.contains(&k) {
+                    protect.push(k);
+                }
+            }
+        }
+        self.admit_snap_for_capture(session, key, durability, &protect)
+    }
+
     /// 测试旧路径：登记一个活跃 turn。
     pub fn register_active_turn(
         &mut self,

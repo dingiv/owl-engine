@@ -76,7 +76,7 @@ pub fn params_at(text: &str, start: usize, name: &str, kind: &str) -> Option<Str
 
 // ⚠️ **不是死代码,勿删**(2026-10-15 审查定谳):`parse_cu_sig` 是**唯一**的
 // `.cu` 形参解析器 —— `tests/op_tables.rs` 的"声明表 ⇔ 签名"互证门靠它,
-// `models::kernel` 也再导出它。删掉 = 互证门失明(原 FIXME 误导已撤)。
+// `models::kernel` 也再导出它。删掉 = 互证门失明(历史误导注记已撤)。
 pub fn parse_cu_sig(src: &str, name: &str) -> Option<String> {
     let (params, kind) = cu_params_of(src, name)?;
     Some(map_params(&params, name, kind))

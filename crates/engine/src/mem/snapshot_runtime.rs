@@ -10,7 +10,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
     ///
     /// `key` = 边界块的内容身份;`full_blocks` = 该边界对应的整块数(记账口径)。
     /// 返回 `true` = 快照已在账(含同键 Touch);`false` = 准入 Skip(未拷贝)。
-    pub(crate) async fn capture_snap_at_boundary(   // FIXME: 这一段这一段函数有一段东西应该是可以下沉的啊。
+    pub(crate) async fn capture_snap_at_boundary(
         &mut self,
         sid: u64,
         key: owl_store::SnapKey,
@@ -27,20 +27,12 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         // - `Touch` ⇒ 同键已在账:照常重拍(内容刷新),不占新格;
         // - `Transient` / 无会话归属 / `session_cap=0` ⇒ `Add`(旧行为)。
         //
-        // 快照准入策略由 store 自己的 SnapPlanCfg 持有；这里只传保护面。
-        // 活跃 turn 的最新恢复点不能被同会话的 Replace 顶掉。
-        let mut protect_admit: Vec<owl_store::SnapKey> = Vec::new();
-        if let Ok(act) = self.ingress.active_turn() {
-            if let Some((_, k)) = self.ingress.active_last_snap(act.id) {
-                protect_admit.push(k);
-            }
-        }
-        // 单会话 GPU 快照上限/总上限打满且唯一候选正好是受保护的当前尾快照时，
-        // store 的 admit_snap_for_capture 会对 Durable 新边界重试无保护准入
-        // （旧尾下沉/替换，Tail 必须能推进）；Transient 仍不顶掉 Durable。
+        // 快照准入策略由 store 自己的 SnapPlanCfg 持有；保护面（活跃 turn
+        // 的最新尾快照）也从 engine 资产事实下沉到 store 侧推导。
+        let active = self.ingress.active_asset_facts();
         let admit = self
             .store
-            .admit_snap_for_capture(sid, key, durability, &protect_admit);
+            .admit_snap_for_capture_with_active(sid, key, durability, &active);
         match admit {
             owl_store::protocol::SnapAdmit::Add => {
                 owl_shared::metrics::with_metrics_store(|m| {

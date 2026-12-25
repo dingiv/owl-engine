@@ -1119,7 +1119,7 @@ impl KernelSpec for MoeExpertGemvF8wF16 {
         Param::i32("nkb"),
         Param::i32("e"),
         Param::i32("qsplit"),
-        // FIXME(2026-12-10)：原先这里还声明了 `rpw`，但
+        // 历史修正(2026-12-10)：原先这里还声明了 `rpw`，但
         // `owl_moe_expert_gemv_f8w_f16` 的形参表（gemv_f8w_f16.cu）**没有**它，
         // 调用点也只传 6 个标量 ⇒ 每次 lowering 都撞 C2 契约断言
         // （lower_kernel: 签名标量槽 7 != 标量参数 6）—— 全驻留 FP8 bank 的

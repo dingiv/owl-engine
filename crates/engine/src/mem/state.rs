@@ -1668,7 +1668,7 @@ pub(crate) const M2_BATCH_VERIFY: bool = true;
 /// 至少跳过一步、verify 成本继续线性涨。
 ///
 /// 图桶数同源 = `t ∈ 1..=MAX_DEPTH+1`（`fleet_faces` / `assemble` 都读它）。
-pub(crate) const QWEN4_MTP_MAX_DEPTH: usize = 4;
+pub(crate) const BUILTIN_MTP_MAX_DEPTH: usize = 4;
 
 /// DFlash2 草稿池几何(**本文件单源**;数值来源 = z-lab 检查点家族定形
 /// = 5 层 × 8 KV 头 × hd128)。预算项与分配项都必须从这里派生 ——

@@ -333,6 +333,8 @@ pub enum LayoutTag {
     Knhd,
     /// 草稿池(自块直读)
     Draft,
+    /// 线性辅平面（int8 KV 的 per-token/head scale 等；不参与页表寻址）
+    Linear,
 }
 
 /// 形状族:算子能吃哪些几何。**装配期**对池块逐项对表(设计 §6.3 L2)。
@@ -455,6 +457,24 @@ impl PoolAccess {
             dtype: Some(dtype),
         }
     }
+    /// 线性辅平面的写声明（dtype 可不同于主 KV dtype；不进主池布局门）。
+    pub const fn write_aux(pool: &'static str, dtype: Dtype) -> Self {
+        Self {
+            pool,
+            mode: AccessMode::Write,
+            layout: Some(LayoutTag::Linear),
+            dtype: Some(dtype),
+        }
+    }
+    /// 线性辅平面的读声明。
+    pub const fn read_aux(pool: &'static str, dtype: Dtype) -> Self {
+        Self {
+            pool,
+            mode: AccessMode::Read,
+            layout: Some(LayoutTag::Linear),
+            dtype: Some(dtype),
+        }
+    }
 
     pub const fn is_reader(&self) -> bool {
         matches!(self.mode, AccessMode::Read | AccessMode::ReadWrite)
@@ -472,6 +492,10 @@ pub mod pools {
     pub const KV_DRAFT: &str = "kv.draft";
     /// GDN 递推状态格([slots, HV, KD, VD] f32)
     pub const GDN_STATE: &str = "gdn.state";
+    /// int8 KV 的 K scale 平面（`[nb, page, hkv, 8]` F16，线性辅平面）
+    pub const KV_INT8_K_SCALE: &str = "kv.int8.k_scale";
+    /// int8 KV 的 V scale 平面（`[nb, page, hkv]` F16，线性辅平面）
+    pub const KV_INT8_V_SCALE: &str = "kv.int8.v_scale";
 }
 
 /// 捕获证据(A1.5 可捕获 kernel 契约的声明面)

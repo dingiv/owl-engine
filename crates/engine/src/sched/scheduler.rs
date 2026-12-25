@@ -1423,7 +1423,7 @@ impl<D: DeviceClient> Engine<D> {
             session: session_id,
             target,
             spec_depth: spec.depth,
-            qwen4_mtp: spec.is_qwen4_mtp(),
+            builtin_mtp: spec.is_builtin_mtp(),
             mtp_ring: spec.mtp_ring.is_some(),
         };
         let mut feedback = crate::turn_start::MtpChainFeedback::Initial;

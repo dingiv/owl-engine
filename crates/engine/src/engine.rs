@@ -1218,7 +1218,7 @@ impl<D: DeviceClient + 'static> EngineBuilder<D> {
         // **Qwen4 内建 MTP 头**（GGUF `blk.N.nextn.*`）：只在选了 mtp 族且
         // 有深度时建（建了不跑 = 白占 37 MB）。`auto` 也建 —— 它会在 spec
         // 裁决里落 Mtp（Qwen35 的 MTp 走外部 mtp_dir，不受影响）。
-        let want_qwen4_mtp = self.cfg.knobs.draft.depth > 0
+        let want_builtin_mtp = self.cfg.knobs.draft.depth > 0
             && !matches!(
                 self.cfg.knobs.draft.family,
                 owl_shared::config::SpecDraft::Dflash2
@@ -1233,7 +1233,7 @@ impl<D: DeviceClient + 'static> EngineBuilder<D> {
         ModelLoader::new(&mut self.face, self.cfg.knobs.load.clone())
             .mtp_override(self.cfg.knobs.draft.mtp_dir.clone())
             .mtp_dense_plan(mtp_dense_plan)
-            .build_mtp(want_qwen4_mtp)
+            .build_mtp(want_builtin_mtp)
             .rope(
                 self.cfg.knobs.rope.clone(),
                 self.cfg.max_context_length_tokens,
@@ -2200,7 +2200,7 @@ fn fleet_faces(
     depths: &[usize],
     dflash_rings: usize,
     m2_slots: usize,
-    qwen4_mtp_buckets: usize,
+    builtin_mtp_buckets: usize,
 ) -> usize {
     // DFlash2 propose + 切档收割图(刀3;非 DFlash2/未切档 = 0)
     // + M2 合批族：**每个批宽各一张批 verify 图 + 一张同宽直折图**
@@ -2220,7 +2220,7 @@ fn fleet_faces(
     let n_widths = if slots > 2 { 3 } else { 2 };
     n += n_widths * 2;
     // **Qwen4 内建 MTP 的草稿步图**（t = 1..=depth+1 各一张；W20 §38.10）
-    n += qwen4_mtp_buckets;
+    n += builtin_mtp_buckets;
     n
 }
 
@@ -2771,7 +2771,7 @@ async fn boot_env_and_spec<D: DeviceClient + 'static>(
             // **Qwen4 内建 MTP**（`blk.nextn.*` 已在模型里）：草稿头不另装检查点，
             // 只需一个事实 —— `mtp_h` 出口宽度（`hc*hidden`；0 = 非 Qwen4 MTP）。
             // 模型在 spec 装载**之前**已装好（`rm.model`）⇒ 此处 direct 取事实。
-            qwen4_mtp_h: rm
+            builtin_mtp_h: rm
                 .model
                 .as_any()
                 .downcast_ref::<owl_models::layers::qwen4::Qwen4Model>()
@@ -2880,10 +2880,10 @@ fn planned_graph_slab_mb(cfg: &EngineConfig, spec: &crate::spec::SpecRuntime) ->
                     // propose 图族；否则每档白扣 (d+1)×64 MiB 的捕获 slab。
                     // Qwen4 内建 MTP 的草稿步是 **eager**（未入图）⇒ 不预留 propose 图族；
                     // 其余 Mtp 档（GGUF/外部头）逐档要 (d+1) 张。长窗口档也一样。
-            if spec.mode == SpecMode::Mtp && !spec.is_qwen4_mtp() {
+            if spec.mode == SpecMode::Mtp && !spec.is_builtin_mtp() {
                 n += d + 1; // propose 族（逐档，见 graph_fleet 注）
             }
-            if spec.is_qwen4_mtp() {
+            if spec.is_builtin_mtp() {
                 n += 3; // 草稿步桶形图（t = 1..=3）
             }
         }
@@ -2954,7 +2954,7 @@ fn boot_pool_plan(
         } else {
             owl_models::env::KvQuant::None
         },
-        mtp_qsa: spec.is_qwen4_mtp(),
+        mtp_qsa: spec.is_builtin_mtp(),
         // P2.1-b:草稿池几何(**分片后**;来自草稿声明 + 本 rank 计划)
         draft_geom: spec.draft_geom,
         // 草稿 ring 的一轮输出预留；与 spec_runtime 的 ring_cap 同源
@@ -3452,7 +3452,7 @@ pub(crate) async fn boot_rank<D: DeviceClient + 'static>(
         // `ctx.{kv, qsa_cache, qsa_tables}` 三件；KV 来自 `DraftBank::mtp_kvs`
         // （spec 档已分配），这里补 indexer 侧 cache。indexer cache 与 attention
         // cache 的**页号空间同尺**由 `attach_qsa_mtp` 断言（施工单 §37.5-2）。
-        if spec.is_qwen4_mtp() {
+        if spec.is_builtin_mtp() {
             let mtp = q4.mtp.as_ref().ok_or_else(|| {
                 owl_iface::contract::ModelError::Msg(
                     "spec.draft=mtp 但模型未建 MTP 头（装载时 build_mtp=false？）".into(),
@@ -3713,14 +3713,14 @@ pub(crate) async fn boot_rank<D: DeviceClient + 'static>(
     };
     // Qwen4 内建 MTP：草稿步的桶形图（t = m+1 ∈ 1..=depth+1）。
     // `t = depth+1` 是**满载轮**（verify 全接受）的 extend 行数 ⇒ 桶数跟 depth 走；
-    // depth 上限由 `state::QWEN4_MTP_MAX_DEPTH` 钉死（核/图/页链的公共上限）。
-    let qwen4_mtp_buckets = if spec.is_qwen4_mtp() && !cfg.knobs.no_graph {
-        (spec.depth.max(1) + 1).clamp(3, crate::mem::QWEN4_MTP_MAX_DEPTH + 1)
+    // depth 上限由 `state::BUILTIN_MTP_MAX_DEPTH` 钉死（核/图/页链的公共上限）。
+    let builtin_mtp_buckets = if spec.is_builtin_mtp() && !cfg.knobs.no_graph {
+        (spec.depth.max(1) + 1).clamp(3, crate::mem::BUILTIN_MTP_MAX_DEPTH + 1)
     } else {
         0
     };
     let extra_faces: Vec<DeviceHandle<D>> =
-        (0..fleet_faces(&depth_candidates, dflash_rings, m2_slots, qwen4_mtp_buckets))
+        (0..fleet_faces(&depth_candidates, dflash_rings, m2_slots, builtin_mtp_buckets))
             .filter_map(|_| face.face_clone())
             .collect();
     let mut graphs = GraphFleet::assemble(

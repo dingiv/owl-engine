@@ -39,7 +39,7 @@ pub(crate) enum DraftSource {
     Mtp(Arc<owl_models::layers::qwen35::mtp::MtpPredictor>),
     /// **Qwen4 内建 MTP**（`blk.40.nextn.*`，2026-12-13 W20）：草稿头住在主
     /// 模型里（`Qwen4Model.mtp`），本变体只持 `Arc<dyn CausalModel>` + 位数事实。
-    Qwen4Mtp(Arc<crate::spec::Qwen4MtpDrafter>),
+    BuiltinMtp(Arc<crate::spec::BuiltinMtpDrafter>),
     DFlash2(Arc<owl_models::layers::dflash2::DFlash2Draft>),
 }
 
@@ -69,7 +69,7 @@ pub(crate) trait DraftHead {
     fn mtp_arc(&self) -> Option<Arc<owl_models::layers::qwen35::mtp::MtpPredictor>> {
         None
     }
-    fn qwen4_mtp_arc(&self) -> Option<Arc<crate::spec::Qwen4MtpDrafter>> {
+    fn builtin_mtp_arc(&self) -> Option<Arc<crate::spec::BuiltinMtpDrafter>> {
         None
     }
 }
@@ -78,31 +78,31 @@ impl DraftHead for DraftSource {
     /// **全仓唯一的族匹配**。
     fn family(&self) -> SpecMode {
         match self {
-            DraftSource::Mtp(_) | DraftSource::Qwen4Mtp(_) => SpecMode::Mtp,
+            DraftSource::Mtp(_) | DraftSource::BuiltinMtp(_) => SpecMode::Mtp,
             DraftSource::DFlash2(_) => SpecMode::DFlash2,
         }
     }
     fn dflash2_arc(&self) -> Option<Arc<owl_models::layers::dflash2::DFlash2Draft>> {
         match self {
             DraftSource::DFlash2(d) => Some(Arc::clone(d)),
-            DraftSource::Mtp(_) | DraftSource::Qwen4Mtp(_) => None,
+            DraftSource::Mtp(_) | DraftSource::BuiltinMtp(_) => None,
         }
     }
     fn as_mtp(&self) -> Option<&owl_models::layers::qwen35::mtp::MtpPredictor> {
         match self {
             DraftSource::Mtp(m) => Some(m),
-            DraftSource::Qwen4Mtp(_) | DraftSource::DFlash2(_) => None,
+            DraftSource::BuiltinMtp(_) | DraftSource::DFlash2(_) => None,
         }
     }
     fn mtp_arc(&self) -> Option<Arc<owl_models::layers::qwen35::mtp::MtpPredictor>> {
         match self {
             DraftSource::Mtp(m) => Some(Arc::clone(m)),
-            DraftSource::Qwen4Mtp(_) | DraftSource::DFlash2(_) => None,
+            DraftSource::BuiltinMtp(_) | DraftSource::DFlash2(_) => None,
         }
     }
-    fn qwen4_mtp_arc(&self) -> Option<Arc<crate::spec::Qwen4MtpDrafter>> {
+    fn builtin_mtp_arc(&self) -> Option<Arc<crate::spec::BuiltinMtpDrafter>> {
         match self {
-            DraftSource::Qwen4Mtp(m) => Some(Arc::clone(m)),
+            DraftSource::BuiltinMtp(m) => Some(Arc::clone(m)),
             DraftSource::Mtp(_) | DraftSource::DFlash2(_) => None,
         }
     }
@@ -236,26 +236,26 @@ pub(crate) struct SpecRuntime {
     pub(crate) walk_warned: bool,
     /// **本步发射的草稿步长**（Qwen4 MTP 图档；0 = 无待收割）。
     /// 发射置 t、读回清 0 —— 一次发射一次收割，防重复 launch 写花 KV。
-    pub(crate) qwen4_mtp_pending: usize,
+    pub(crate) builtin_mtp_pending: usize,
     /// **Qwen4 MTP 的 `h` 出口宽度**（`hc*hidden`；0 = 本档不是 Qwen4 MTP）。
     ///
     /// 为什么要这一个数就够：Qwen4 的 MTP 头住在**主模型里**（`Qwen4Model.mtp`，
     /// GGUF 自带 `blk.40.nextn.*`），草稿面不另装检查点 ⇒ 引擎需要的只有
     /// 「图要开 `mtp_h` 输出槽、宽多少」这一个事实；其余几何/权重都在模型侧。
-    pub(crate) qwen4_mtp_h: usize,
+    pub(crate) builtin_mtp_h: usize,
     /// **GGUF MTP 草稿的头子集档**（`[spec] mtp_draft_vocab`；缺省 `auto`）。
     pub(crate) mtp_draft_vocab: owl_shared::config::MtpDraftVocab,
     /// **草稿打分头的前缀行数上限**（`[spec] mtp_head_rows`；0 = 全表）。
     ///
-    /// 唯一消费者 = 草稿步的打分头（`spec::native_mtp::draft_head_logits`）：
+    /// 唯一消费者 = 草稿步的打分头（`spec::builtin_mtp::draft_head_logits`）：
     /// 图档与 eager 路都从这一个事实取值（同一处判据，不设第二套规范）。
     pub(crate) mtp_head_rows: usize,
 }
 
 impl SpecRuntime {
-    /// 本档是不是 **Qwen4 内建 MTP**（`true` ⇒ 草稿器 = `DraftSource::Qwen4Mtp`）。
-    pub(crate) fn is_qwen4_mtp(&self) -> bool {
-        self.qwen4_mtp_h > 0
+    /// 本档是不是 **Qwen4 内建 MTP**（`true` ⇒ 草稿器 = `DraftSource::BuiltinMtp`）。
+    pub(crate) fn is_builtin_mtp(&self) -> bool {
+        self.builtin_mtp_h > 0
     }
 
     /// 一轮 spec 的接受账。
@@ -423,7 +423,7 @@ pub(crate) struct SpecBootInput<'a> {
     pub(crate) load: owl_shared::config::LoadCfg,
     /// **Qwen4 内建 MTP 的 `h` 出口宽度**（`hc*hidden`；0 = 本档不是 Qwen4 MTP）。
     /// 由 boot 在**模型装好之后**从 `Qwen4Model.mtp` 取（草稿头住在主模型里）。
-    pub(crate) qwen4_mtp_h: usize,
+    pub(crate) builtin_mtp_h: usize,
     /// **GGUF MTP 草稿的头子集档**（`[spec] mtp_draft_vocab`；只服务 Qwen4 MTP）。
     /// 子集选择在 boot 的 `build_draft_head_subset` 里消费（图捕获之前）。
     pub(crate) mtp_draft_vocab: owl_shared::config::MtpDraftVocab,
@@ -507,7 +507,7 @@ pub(crate) async fn load_spec_runtime<D: DeviceClient + 'static>(
     } else {
         match inp.family {
             SpecDraft::Mtp => {
-                if inp.mtp_dir.is_none() && inp.qwen4_mtp_h == 0 && !inp.staged_first {
+                if inp.mtp_dir.is_none() && inp.builtin_mtp_h == 0 && !inp.staged_first {
                     return Err(ModelError::Msg(
                         "spec.draft = \"mtp\" 但当前检查点没有 mtp.* / blk.N.nextn.* 头(27B AWQ/带 MTP 的 GGUF 自带;0.8B/外部草稿档请用 dflash2)"
                             .into(),
@@ -526,7 +526,7 @@ pub(crate) async fn load_spec_runtime<D: DeviceClient + 'static>(
             SpecDraft::Auto => {
                 if inp.dflash2_dir.is_some() {
                     SpecMode::DFlash2
-                } else if inp.mtp_dir.is_some() || inp.qwen4_mtp_h > 0 {
+                } else if inp.mtp_dir.is_some() || inp.builtin_mtp_h > 0 {
                     SpecMode::Mtp
                 } else if inp.dumb {
                     SpecMode::Dumb
@@ -703,7 +703,7 @@ pub(crate) async fn load_spec_runtime<D: DeviceClient + 'static>(
                 inp.mtp_draft_vocab, mode, depth, inp.family
             )));
         }
-        if inp.qwen4_mtp_h == 0 && inp.mtp_draft_vocab == owl_shared::config::MtpDraftVocab::En {
+        if inp.builtin_mtp_h == 0 && inp.mtp_draft_vocab == owl_shared::config::MtpDraftVocab::En {
             return Err(ModelError::Msg(
                 "[spec] mtp_draft_vocab=en 只服务 Qwen4 内建 MTP（GGUF `blk.N.nextn.*`）；\
                  本档草稿头不是 Qwen4 模型 → 子集不生效，请删掉该键"
@@ -722,7 +722,7 @@ pub(crate) async fn load_spec_runtime<D: DeviceClient + 'static>(
     if inp.mtp_head_rows > 0 {
         // 消费族（2026-12-14 扩）：MTP 链步（每步 m=1）+ **DFlash2 草稿块（W 行一次算头）**。
         // 两族共用同一条「id 序前缀」腿（`lm_head_matmul_cap`），判据也同一份。
-        let mtp_ok = mode == SpecMode::Mtp && inp.qwen4_mtp_h != 0;
+        let mtp_ok = mode == SpecMode::Mtp && inp.builtin_mtp_h != 0;
         let dflash_ok = mode == SpecMode::DFlash2;
         if !mtp_ok && !dflash_ok {
             return Err(ModelError::Msg(format!(
@@ -756,12 +756,12 @@ pub(crate) async fn load_spec_runtime<D: DeviceClient + 'static>(
     // **Qwen4 内建 MTP 的 depth 上限**（2026-12-13）：一条压缩组 = 4 步链，
     // 再深每轮至少跳一步且 verify 成本继续线性涨 ⇒ depth>4 = boot 拒
     // （不是运行期才发现：图桶只捕到 t = MAX_DEPTH+1）。
-    if mode == SpecMode::Mtp && inp.qwen4_mtp_h > 0 && depth > crate::mem::QWEN4_MTP_MAX_DEPTH {
+    if mode == SpecMode::Mtp && inp.builtin_mtp_h > 0 && depth > crate::mem::BUILTIN_MTP_MAX_DEPTH {
         return Err(ModelError::Msg(format!(
             "[spec] depth={depth} 超过 Qwen4 MTP 上限 {}（图桶只捕到 t = {}；见 \
-             `state::QWEN4_MTP_MAX_DEPTH`）",
-            crate::mem::QWEN4_MTP_MAX_DEPTH,
-            crate::mem::QWEN4_MTP_MAX_DEPTH + 1
+             `state::BUILTIN_MTP_MAX_DEPTH`）",
+            crate::mem::BUILTIN_MTP_MAX_DEPTH,
+            crate::mem::BUILTIN_MTP_MAX_DEPTH + 1
         )));
     }
     if mtp_window.active() {
@@ -865,7 +865,7 @@ pub(crate) async fn load_spec_runtime<D: DeviceClient + 'static>(
             //   都是现成的 QSA 臂；池/叶子/env 三处必须同档（下方 `draft_geom`
             //   的 Mtp 分支把 env 同步成 `Fp8E4M3`/`U32`）。
             // int8 草稿池（带 per-page scale 平面）仍未接线 ⇒ 响亮拒启。
-            if inp.qwen4_mtp_h > 0 {
+            if inp.builtin_mtp_h > 0 {
                 match inp.draft_kv_dt {
                     owl_models::contract::Dtype::BF16 | owl_models::contract::Dtype::F8E4M3 => {}
                     other => {
@@ -889,13 +889,13 @@ pub(crate) async fn load_spec_runtime<D: DeviceClient + 'static>(
                     }
                 );
                 let model = std::sync::Arc::clone(inp.model);
-                let d = crate::spec::Qwen4MtpDrafter::new(model, inp.qwen4_mtp_h)?;
+                let d = crate::spec::BuiltinMtpDrafter::new(model, inp.builtin_mtp_h)?;
                 owl_shared::log_info!(
                     "boot",
                     "Qwen4 MTP 草稿头（内建 blk.nextn；h 出口 {} 列；spec depth={depth}）",
-                    inp.qwen4_mtp_h
+                    inp.builtin_mtp_h
                 );
-                Some(DraftSource::Qwen4Mtp(std::sync::Arc::new(d)))
+                Some(DraftSource::BuiltinMtp(std::sync::Arc::new(d)))
             } else {
                 let dir = inp.mtp_dir.ok_or_else(|| ModelError::EngineInvariant {
                     what: "Mtp 模式缺 mtp_dir(模式裁决与输入不一致)".into(),
@@ -1279,8 +1279,8 @@ pub(crate) async fn load_spec_runtime<D: DeviceClient + 'static>(
         hid_dumped: false,
         q_cfg_warned: false,
         walk_warned: false,
-        qwen4_mtp_pending: 0,
-        qwen4_mtp_h: inp.qwen4_mtp_h,
+        builtin_mtp_pending: 0,
+        builtin_mtp_h: inp.builtin_mtp_h,
         mtp_draft_vocab: inp.mtp_draft_vocab,
         mtp_head_rows: inp.mtp_head_rows,
     })

@@ -685,10 +685,11 @@ impl GpuServer {
         // `owl_cupti_start`(零开销,二进制路径不变)。图内逐核归因的唯一
         // 来源(见 perf-framework §十一;decode/verify 走图回放 ⇒ 解释器
         // 钩子与 gpu_prof 都看不见里面)。
-        // FIXME(2026-12-05, L4 诊断):`OWL_CUPTI=1` 临时逃生门,应进 [perf] 配置。
+        // 仅 `perf level = gpu` 时武装采集器；`probes.debug` 同时控制 CUPTI
+        // 原始事件落盘（配置驱动，不读环境变量）。
         #[cfg(feature = "cupti")]
-        if self.sink.gpu_armed() || owl_shared::env_reader::flag("OWL_CUPTI") {
-            match crate::cupti::start(self.sink) {
+        if self.sink.gpu_armed() {
+            match crate::cupti::start(self.sink, self.probes.debug) {
                 Ok(()) => self.sink.logf(
                     owl_shared::log::LVL_INFO,
                     "cupti",
@@ -1760,7 +1761,7 @@ impl GpuServer {
     /// 与客户端 `interp.host.seg.launch`(18µs 级)**对账** ⇒ 差值 = 管道
     /// (actor 队列往返 + 回执),是「宿主链 93% 在 launch+alloc」的下一层分解。
     fn handle_launch(&mut self, msg: LaunchMsg, ack: Ack<Result<Bytes, ModelError>>) {
-        // **计时器关账 = 零开销**(2026-10-15;原 FIXME 落地):
+        // **计时器关账 = 零开销**(2026-10-15 收口):
         // 与 `srv.tx`(gpu_client)/`srv.queue`(本文件派发循环)同款谓词
         // `LogSink::timing()` = timer 面在场 ∧ `PERF_BUILD` ∧ level≥HOST ——
         // 先问再建,未武装就不做 `Instant::now` / `kernel.name.clone()` /

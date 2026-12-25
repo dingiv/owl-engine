@@ -3,8 +3,11 @@
 //! 这一户拥有 `TurnLedger`。提交、排队观察、准入保护等以 turn 为主语的
 //! 方法都落在这里；需要会话/设备事实时由调用方显式传入，不反向抓 `Engine`。
 
-// FIXME: 不允许像这么搞啊！你必须要显示的导入所有你要要的啊。
-use super::*;
+use owl_iface::contract::{DeviceClient, ModelError};
+
+use super::TurnLedger;
+use crate::utils::now_ms;
+use crate::Result;
 
 impl TurnLedger {
     /// 提交后的 prompt token 数(turn 尚在队列/活跃期内有效;usage 真账

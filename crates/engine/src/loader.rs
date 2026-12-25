@@ -566,7 +566,7 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
     }
 
     /// **流水线段**（PP M1）：只裁层表，不切维度。v1 仅 Qwen4 GGUF 档支持
-    /// （其余臂在 `load_qwen4_impl` 响亮拒）。
+    /// （其余臂在 `Qwen4Load` 实现里响亮拒）。
     pub fn stage(mut self, st: Option<owl_models::formats::qwen4::StageRange>) -> Self {
         self.stage = st;
         self
@@ -1237,7 +1237,7 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
             .with_adaptive(adaptive)
             // pcie_frac×256 ⇒ 0..256（plan 核的 pcie_num）
             .with_pcie_num((pcie_frac.clamp(0.0, 1.0) * 256.0).round() as u32);
-        self.load_qwen4_impl(Qwen4Src::Dir(dir), enable_ple, Some(spec), cpu)
+        Qwen4EngineLoader { loader: self }.load(Qwen4Src::Dir(dir), enable_ple, Some(spec), cpu)
             .await
     }
 
@@ -1252,7 +1252,7 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
         first_shard: &Path,
         enable_ple: bool,
     ) -> Result<LoadedModel> {
-        self.load_qwen4_impl(Qwen4Src::Gguf(first_shard), enable_ple, None, None)
+        Qwen4EngineLoader { loader: self }.load(Qwen4Src::Gguf(first_shard), enable_ple, None, None)
             .await
     }
 
@@ -1262,499 +1262,8 @@ impl<D: DeviceClient + 'static> ModelLoader<'_, D> {
         dir: &Path,
         enable_ple: bool,
     ) -> Result<LoadedModel> {
-        self.load_qwen4_impl(Qwen4Src::Dir(dir), enable_ple, None, None)
+        Qwen4EngineLoader { loader: self }.load(Qwen4Src::Dir(dir), enable_ple, None, None)
             .await
-    }
-
-    // FIXME: 我有没有跟你说过，不准用这个句名函数？要把这些加载具体模型的东西，全部写成一个trait，然后实现成一个实现类。你是当耳旁风啊？
-    async fn load_qwen4_impl(
-        &mut self,
-        src: Qwen4Src<'_>,
-        enable_ple: bool,
-        paged: Option<owl_models::layers::qwen4::moe::paged::PagedSpec>,
-        cpu: Option<PagedCpuCfg>,
-    ) -> Result<LoadedModel> {
-        let dir = src.tokenizer_dir();
-        if self.mmproj.is_some() {
-            return Err(ModelError::Msg(
-                "Qwen4 loader: mmproj 未接线（视觉塔只从检查点 model.visual.* 装；\
-                 [vision] path 不支持）"
-                    .into(),
-            ));
-        }
-        if self.vocab_split {
-            return Err(ModelError::Msg(
-                "Qwen4 loader: lm_head 词表切未接线（tp_vocab_split 请关）".into(),
-            ));
-        }
-        // **源分家**（2026-12-13）：HF 目录 = config.json；GGUF = 文件 KV（`to_qwen4_cfg`）。
-        let gguf_src = match src {
-            Qwen4Src::Gguf(p) => Some(std::sync::Arc::new(
-                owl_models::formats::qwen4::gguf_source::Qwen4GgufSource::open(p)?,
-            )),
-            Qwen4Src::Dir(_) => None,
-        };
-        let cfg = match (&gguf_src, src) {
-            (Some(g), _) => g.kv().to_qwen4_cfg()?,
-            (None, Qwen4Src::Dir(d)) => {
-                owl_models::formats::qwen4::Qwen4Cfg::from_path(&d.join("config.json"))?
-            }
-            (None, Qwen4Src::Gguf(p)) => {
-                return Err(ModelError::Msg(format!(
-                    "Qwen4 loader: GGUF 源 {} 未建立 gguf_src（内部状态不一致）",
-                    p.display()
-                )));
-            }
-        };
-        let local = match self.stage {
-            // **流水线段**（PP M1）：v1 只接 GGUF 档（其余臂的 staged 装载面
-            // 未验；静默忽略切点 = 配置谎言）。
-            Some(st) if gguf_src.is_none() => {
-                return Err(ModelError::Msg(format!(
-                    "Qwen4 loader: layer split（区间 [{}, {})）v1 只接 format = gguf；\
-                     当前档不是 GGUF（M1 边界）",
-                    st.first,
-                    st.end()
-                )));
-            }
-            // 只裁层表，不切维度（`sharded` 的切分语义在这里不参与）
-            Some(st) => cfg.staged(st)?,
-            None => cfg.sharded(self.slice.0, self.slice.1)?,
-        };
-        let dtype = owl_iface::contract::Dtype::F16;
-        let mut ctx = self.shard_ctx(dtype);
-        // 首段判定（`StageRange::first == 0`；None = 整模 ⇒ 不是首段的概念不成立）
-        let is_first_stage = self.stage.is_some_and(|st| st.first == 0);
-        // **MTP 只在非首段建**（PP M5）：草稿层/专家 bank/键面全在末段。
-        // 首段建它 = 白占 2.5 GiB + 把 `blk.40` 的键写进首段的计划（首段连
-        // proposer 都没有）。`ctx.mtp` 与专家 bank 的 `want_mtp` 必须同源。
-        let want_mtp = self.build_mtp && !is_first_stage;
-        ctx.mtp = want_mtp;
-        let paged_for_build = paged.clone();
-        // GGUF 档：专家规格由**文件事实**定（K=E 全驻留；类型 = 逐投影块型）。
-        let gguf_spec = match &gguf_src {
-            // 槽数 = **本地**专家数（EP 窗口；TP2 时 E/world）。
-            Some(g) => Some(owl_models::formats::qwen4::load::qwen4_gguf_paged_spec(
-                g,
-                local.text.moe.local_experts,
-            )?),
-            None => None,
-        };
-        // **专家 bank 的源页并行预读**（GGUF）：16.25 GiB 冷盘单流只有
-        // 0.55–0.7 GB/s（页错误串行）⇒ 24 s；4 流聚合 2.2 GB/s（本盘实测天花板）
-        // ⇒ 与主干装载重叠后约 7–8 s，之后 DMA 走页缓存。
-        // 预读 = `pread` 填页缓存（I/O 提示，**不进数据通路**）；DMA 仍是
-        // `htod_borrowed`（零 CPU 拷贝）。
-        // **后台预读**：与主干装载并行（主干 ~7 s，预取 ~3.6 s ⇒ 完全掩盖）
-        // **只预读本段 + 本 rank 专家窗口**（2026-12-17 复核）：旧版遍历
-        // `0..block_count` 全量读（TP2 每 rank 16.8 GiB，实际 DMA 8.12 GiB；
-        // PP 还白读别的段）。MTP bank 在末段（`blk.{mtp}`）⇒ `want_mtp` 时
-        // 区间多含一层（与 `build_qwen4_mtp_bank_gguf` 同源）。
-        let pf_first = self.stage.map(|s| s.first).unwrap_or(0);
-        let pf_end = pf_first + local.text.num_hidden_layers + usize::from(want_mtp);
-        let pf_window = (local.text.moe.expert_base, local.text.moe.local_experts);
-        let prefetch_handle = gguf_src.as_ref().map(|g| {
-            let g = std::sync::Arc::clone(g);
-            let pf_end = pf_end.min(g.kv().block_count);
-            std::thread::spawn(move || {
-                let t0 = std::time::Instant::now();
-                let (n, bytes) = g.prefetch_experts_parallel(4, pf_first..pf_end, pf_window);
-                let d = t0.elapsed();
-                crate::utils::mrec("loader.gguf.prefetch", d);
-                owl_shared::log_info!(
-                    "gguf-prefetch",
-                    "{n} 个专家张量、层 [{pf_first},{pf_end})、窗口 [{},+{}) 预读 {:.2} GiB / {:.2}s（{:.2} GB/s，resident={:.2}）",
-                    pf_window.0,
-                    pf_window.1,
-                    bytes as f64 / (1u64 << 30) as f64,
-                    d.as_secs_f64(),
-                    bytes as f64 / 1e9 / d.as_secs_f64().max(1e-9),
-                    g.experts_resident_ratio(pf_first..pf_end, pf_window)
-                );
-            })
-        });
-        // **MoE bank 事实**（哪档建的都从这里出去给 store 登账）。
-        let mut moe_facts: Option<MoeLoad> = None;
-        // **一个族一个装载类 + 一份参数**（2026-12-19）：原来这里是
-        // `{dir,gguf} × {ple,head,paged}` 的 5 个自由函数分支 —— 组合写在函数名里。
-        // **GGUF 档必须把文件事实的 paged spec 交给 model build**（2026-12-22 修）：
-        // 旧重构后这里传了调用方的 `paged`（GGUF 入口 = None）⇒ model 走 E-bank
-        // 键（`mlp.experts.gate_proj`），而 GGUF 源只认逐专家键 ⇒ 装载期
-        // “未映射的键”当场死。GGUF 的专家槽数/块型只能从文件事实定。
-        let build_paged = paged.clone().or_else(|| gguf_spec.clone());
-        let plan = owl_models::formats::qwen4::load::Qwen4LoadPlan {
-            enable_ple,
-            paged: build_paged,
-            head_plan: self.head_plan,
-            dense_plan: self.dense_plan,
-            mtp_dense_plan: self.mtp_dense_plan,
-            // **MTP 只在非首段建**（PP；2026-12-16 M5）：草稿链/`mtp_h` 出口/head
-            // 都在末段；首段建它 = 白占 + 把 blk.40 的键写进首段的计划。
-            build_mtp: want_mtp,
-        };
-        let mut q4 = owl_models::formats::qwen4::load::Qwen4Loader::new(self.face);
-        let (mut qmodel, manifest) = match gguf_src.as_ref() {
-            Some(g) => {
-                // **MTP 头**（`blk.N.nextn.*`）由装载类的 `pre_eval` 建：
-                // `eval_load` 之后源释放，没有第二次装载机会（施工单 §37.5-4）。
-                q4.load_gguf_from(g.as_ref(), plan, &ctx).await?
-            }
-            None => q4.load_dir(dir, plan, &ctx).await?,
-        };
-        if let (Some(g), Some(spec)) = (&gguf_src, &gguf_spec) {
-            // 预读线程必须在 DMA 前收口（否则 DMA 与预读抢 I/O）
-            if let Some(h) = prefetch_handle {
-                let tj = std::time::Instant::now();
-                // 预读线程 panic 不许吞：它的产出只是预热，但"线程死了"必须看得见。
-                if h.join().is_err() {
-                    owl_shared::log_warn!(
-                        "gguf-prefetch",
-                        "预读线程 panic（预热不完整，不阻塞装载）"
-                    );
-                }
-                let d = tj.elapsed();
-                crate::utils::mrec("loader.gguf.prefetch.join", d);
-                owl_shared::log_info!("gguf-prefetch", "join {:.2}s", d.as_secs_f64());
-            }
-            // GGUF：槽 bank = 整张 3D 专家张量的原样字节（K=E；零解量化）。
-            // **层区间**：PP 只建本段（`first..first+n`）—— bank 层号就是
-            // `blk.{l}`，不能从 0 起（否则末段会把首层的专家装进来）。
-            let tb = std::time::Instant::now();
-            let first = self.stage.map(|s| s.first).unwrap_or(0);
-            let runtime = crate::mem::build_qwen4_paged_gguf(
-                self.face,
-                g,
-                &local,
-                spec.clone(),
-                first,
-            )
-            .await?;
-            let d = tb.elapsed();
-            crate::utils::mrec("loader.gguf.bank", d);
-            owl_shared::log_info!("gguf-bank", "建 bank+attach 前耗时 {:.2}s", d.as_secs_f64());
-            moe_facts = Some(MoeLoad {
-                device_bytes: runtime.device_bytes,
-                host_bytes: runtime.host_bytes,
-                layers: runtime.layers.len(),
-                experts: runtime.spec.experts,
-                slots: runtime.spec.active_slots,
-                expert_bytes: runtime
-                    .device_bytes
-                    .checked_div(runtime.layers.len().max(1) * runtime.spec.slots.max(1))
-                    .unwrap_or(0),
-                placement: runtime.placement.clone(),
-            });
-            qmodel.attach_paged(runtime)?;
-            // ── **MTP 草稿层的第二份 K=E bank**（W20/W4）──
-            //
-            // 必须**在这里**建：源（`Qwen4GgufSource`）与 MTP 的 `PagedSpec`
-            // 都在手，且 `Qwen4Mtp` 是唯一消费者。不建 ⇒ 草稿前向缺专家
-            // （`experts_ready()` 会响亮拒，不是静默垃圾）。
-            if want_mtp {
-                // 规格 = **MTP 块自己的**张量事实（Q5_K；与主干的 IQ4_XS/Q4_K
-                // 不同型 —— 见 `qwen4_gguf_mtp_paged_spec` 注）
-                let mtp_spec = owl_models::formats::qwen4::load::qwen4_gguf_mtp_paged_spec(
-                    g,
-                    local.text.moe.local_experts,
-                )?;
-                let declared = qmodel
-                    .mtp
-                    .as_ref()
-                    .and_then(|m| m.paged_spec())
-                    .ok_or_else(|| {
-                        ModelError::Msg(
-                            "MTP 专家 bank: build_mtp=true 但 MTP 未建 / 未声明 paged 专家".into(),
-                        )
-                    })?;
-                if declared.quant != mtp_spec.quant {
-                    return Err(ModelError::Msg(format!(
-                        "MTP 专家 bank: 模型声明 {:?} ≠ 文件事实 {:?}",
-                        declared.quant, mtp_spec.quant
-                    )));
-                }
-                // MTP 块号 = **绝对** trunk 层数（GGUF `blk.{trunk}`；block_count 已含它）。
-                let mtp_layer = qmodel.mtp_layer_index();
-                let tmb = std::time::Instant::now();
-                let rt = crate::mem::build_qwen4_mtp_bank_gguf(
-                    self.face, g, &local, mtp_spec, mtp_layer,
-                )
-                .await?;
-                let d = tmb.elapsed();
-                crate::utils::mrec("loader.gguf.bank.mtp", d);
-                owl_shared::log_info!(
-                    "gguf-bank.mtp",
-                    "建 bank 耗时 {:.2}s（1 层，K=E）",
-                    d.as_secs_f64()
-                );
-                if let Some(m) = qmodel.mtp.as_mut() {
-                    m.attach_paged(rt)?;
-                }
-            }
-        } else if let Some(spec) = paged_for_build {
-            let mut runtime = crate::mem::build_qwen4_paged(
-                self.face, dir, &cfg, &local, spec, self.slice,
-            )
-            .await?;
-            if let Some(cpu) = cpu {
-                if cpu.bridge {
-                    attach_cpu_bridge(
-                        self.face,
-                        &mut runtime,
-                        cpu,
-                        cfg.text.hidden_size,
-                        cfg.text.moe.top_k,
-                        self.slice.0,
-                    )
-                    .await?;
-                } else {
-                    attach_cpu_share(&mut runtime, cpu, self.slice.0)?;
-                }
-            }
-            moe_facts = Some(MoeLoad {
-                device_bytes: runtime.device_bytes,
-                host_bytes: runtime.host_bytes,
-                layers: runtime.layers.len(),
-                experts: runtime.spec.experts,
-                slots: runtime.spec.active_slots,
-                expert_bytes: runtime
-                    .device_bytes
-                    .checked_div(runtime.layers.len().max(1) * runtime.spec.slots.max(1))
-                    .unwrap_or(0),
-                placement: runtime.placement.clone(),
-            });
-            qmodel.attach_paged(runtime)?;
-        }
-        // **MTP 的专家 bank（检查点目录档 / AWQ）**：GGUF 档已在上面挂好；
-        // 这里补 C 线那份（`mtp.layers.0.*` 前缀、1 层、K=E 全驻留）。
-        if self.mtp && qmodel.mtp.is_some() && gguf_src.is_none() {
-            let declared = qmodel.mtp_paged_spec().ok_or_else(|| {
-                ModelError::Msg(
-                    "MTP 专家 bank: 模型未声明 paged 专家档（build_mtp 时漏传?）".into(),
-                )
-            })?;
-            let tmb = std::time::Instant::now();
-            let rt = crate::mem::build_qwen4_mtp_paged(
-                self.face,
-                dir,
-                &cfg,
-                &local,
-                declared.clone(),
-                self.slice,
-            )
-            .await?;
-            qmodel.attach_mtp_paged(rt)?;
-            owl_shared::log_info!(
-                "boot",
-                "MTP 专家 bank 已 attach（AWQ 档）：1 层 / E={} / K={} / {:?} / {:.1}s",
-                declared.experts,
-                declared.slots,
-                declared.quant,
-                tmb.elapsed().as_secs_f64()
-            );
-        }
-        // **按段判据**（PP M5 修正，2026-12-16）：`want_mtp` 才是“本段该有 MTP 头”的
-        // 唯一真源（首段不建）。用 `self.mtp`（= `spec.draft = mtp` 的全局旗）在这里判，
-        // 首段恒错报“模型没有 MTP 头”——而末段其实已经建好（`gguf-bank.mtp40` +
-        // 129k 行 draft-head-subset），实测误导了好几次“旋钮是不是没开”。
-        if want_mtp && qmodel.mtp.is_none() {
-            owl_shared::log_warn!(
-                "boot",
-                "spec.draft = mtp 但模型没有 MTP 头（检查点缺 mtp.* / 本档未接线）"
-            );
-        }
-        let bytes: usize = manifest
-            .entries()
-            .iter()
-            .map(|e| e.shape.iter().product::<usize>() * e.dtype.size_bytes())
-            .sum();
-        owl_shared::log_info!(
-            "boot",
-            "Qwen4 文本权重已装：{} 键 / {:.2} GiB / rank {}/{}",
-            manifest.entries().len(),
-            bytes as f64 / (1u64 << 30) as f64,
-            self.slice.0,
-            self.slice.1
-        );
-
-        // **视觉塔**(`[vision] enabled`;2026-12-07)：检查点自带 `model.visual.*`
-        // （两个 Qwen4 档都是 BF16 塔权重）。文本主干已装好 ⇒ 只补视觉段，
-        // 分片参数与主干同一 `(slice_id, shard)`（qkv/proj/MLP/merger 切，
-        // patch/pos/norm 复制）。
-        let vlm = if self.vision {
-            let hf = src.hf_dir()?;
-            let raw = std::fs::read(hf.join("config.json")).map_err(|e| {
-                ModelError::Msg(format!(
-                    "Qwen4 视觉装载:config.json 读取失败({}): {e}",
-                    hf.display()
-                ))
-            })?;
-            let vcfg = {
-                let mut c = VlmCfg::from_qwen4(&raw)?;
-                c.vision.gemm = self.vision_gemm;
-                c
-            };
-            // **预处理契约来自检查点**（2026-12-07 真图面）：图像预处理是塔的
-            // 输入契约，不是服务面的自由参数。没有这份 config 就无法确定
-            // resize/patchify 口径 ⇒ 拒启；与塔几何或引擎实现面不一致也拒启
-            // （否则塔会静默收错形状/错归一化的像素）。
-            let pp_path = hf.join("preprocessor_config.json");
-            let pp_raw = std::fs::read(&pp_path).map_err(|e| {
-                ModelError::Msg(format!(
-                    "视觉装载:{} 读取失败({e})——图像预处理契约不可确定",
-                    pp_path.display()
-                ))
-            })?;
-            let pspec = owl_models::vlm::preprocess::Spec::from_preprocessor_json(&pp_raw)
-                .map_err(|e| ModelError::Msg(format!("视觉装载:{e}")))?;
-            let (vp, vt, vm) = (vcfg.vision.patch, vcfg.vision.temporal, vcfg.vision.merge);
-            if (pspec.patch, pspec.temporal, pspec.merge) != (vp, vt, vm) {
-                return Err(ModelError::Msg(format!(
-                    "视觉装载:config.json 的 visual 几何 patch/temporal/merge = {vp}/{vt}/{vm}，\
-                     但 preprocessor_config.json = {}/{}/{}（两边必须同源）",
-                    pspec.patch, pspec.temporal, pspec.merge
-                )));
-            }
-            if let Some(why) = pspec.unsupported_reason() {
-                return Err(ModelError::Msg(format!(
-                    "视觉装载:预处理语义超出引擎实现面（{why}）；\
-                     引擎只实现 Qwen2-VL 口径（patch16/temporal2/merge2/0.5-0.5）"
-                )));
-            }
-            owl_shared::log_info!(
-                "boot",
-                "图像预处理契约：patch={} temporal={} merge={} min_pixels={} max_pixels={} mean/std={:?}/{:?}",
-                pspec.patch,
-                pspec.temporal,
-                pspec.merge,
-                pspec.min_pixels,
-                pspec.max_pixels,
-                pspec.mean,
-                pspec.std
-            );
-            // **塔 = 每 rank 完整复制**（2026-12-07 性能定谳）：TP 切塔（qkv/proj/
-            // MLP/merger 行并行）会在每层引入 3 次 AR，3520 patch 图上 AR ≈ 50ms，
-            // 大于"头/MLP 减半"省下的算力；复制档零 AR 且两 rank 输出同源。
-            // 代价 = 塔权重 0.75 GiB/rank（3090 余量够）。
-            let tower = VisionTower::new(vcfg.vision);
-            let mut topts = LoadOpts::new(self.face, dtype).with_cfg(&self.load)?;
-            topts.shard = 1;
-            topts.slice_id = 0;
-            // **源族显式声明**：视觉段恒为 BF16 裸权重（FP8/AWQ 档都不量化塔）。
-            // 不能用 `load_from_dir` 的 `detect`：Qwen4-FP8 目录里有一枚 PLE 的
-            // `.weight_scale`（`ple_embedding.ngram_embedding.weight_scale`）⇒
-            // detect 会把它当成 pack-quantized 半套而响亮拒；目录还带 PLE 的
-            // I64 偏移表 ⇒ 必须走 `open_dir_allow_metadata`（I64/BOOL 不进索引）。
-            let tsrc =
-                owl_models::formats::safetensors::SafeTensorsSource::open_dir_allow_metadata(hf)?;
-            let t_vision = std::time::Instant::now();
-            load_component(self.face, &tower, &tsrc, topts).await?;
-            owl_shared::log_info!(
-                "boot",
-                "Qwen4 视觉塔已装：model.visual.* {:.2}s（每 rank 复制，无 TP 切分/AR）",
-                t_vision.elapsed().as_secs_f32()
-            );
-            Some(Arc::new(Vlm::from_tower(tower, vcfg)?))
-        } else {
-            None
-        };
-
-        // tokenizer-compat 是官方给 Jinja 生态的兼容词表；原生 tiktoken
-        // 编码器尚未接（P0 短上下文先用兼容 tokenizer.json）。
-        let tok_dir = if dir
-            .join("tokenizer-compat")
-            .join("tokenizer.json")
-            .is_file()
-        {
-            dir.join("tokenizer-compat")
-        } else {
-            dir.to_path_buf()
-        };
-        let tok_spec = owl_models::formats::qwen3_5_0_8b().tokenizer;
-        // Qwen4 走**官方分段协议**（system 段 = Reasoning effort、assistant 以
-        // `<think>`(248068) 起手、数据段 allow_special=false）；其它家族仍用
-        // `TokenizerSpec` 的前后缀对。
-        let tokenizer = Tokenizer::from_spec(&tok_dir, &tok_spec)?
-            .with_protocol(owl_models::tokenizer::Protocol::Qwen4);
-
-        let rotary_dim =
-            (local.text.qsa.head_dim as f32 * local.text.partial_rotary_factor).round() as usize;
-        let max_pos = self.max_context_length.max(rotary_dim).max(1);
-        let rope = Rope::new(
-            max_pos,
-            local.text.qsa.head_dim,
-            rotary_dim,
-            local.text.rope_theta,
-        )?;
-        let rctx = self.shard_ctx(dtype);
-        owl_models::interpreters::eval_load(&rope, self.face, &rope.tables(), &rctx).await?;
-
-        let spec = owl_models::formats::qwen4::load::compat_spec(&local, dtype, tok_spec.clone());
-        // PLE 大表的装载事实：只有 `enable_ple` 且配置带 PLE 时才给 ——
-        // 表本体（128 shard × F8）由引擎 boot 流式装进 pinned host 段。
-        let ple = match enable_ple.then_some(local.text.ple.as_ref()).flatten() {
-            None => None,
-            Some(c) => {
-                // **GGUF 档**：布局来自文件 KV（三块 I64 权威事实），表本体
-                // 留在 mmap 里（`GgufPleTable`），不读全表、不进显存。
-                if let Some(g) = &gguf_src {
-                    let layout = g.kv().ngram_layout()?;
-                    owl_shared::log_info!(
-                        "gguf-ple",
-                        "表内嵌：{} 行 × {} 维 IQ4_NL（host mmap，按行 gather + 设备解量化）",
-                        g.ple_facts()?.0,
-                        g.ple_facts()?.1
-                    );
-                    Some(PleLoad {
-                        dir: dir.to_path_buf(),
-                        gguf: match src {
-                            Qwen4Src::Gguf(p) => Some(p.to_path_buf()),
-                            _ => None,
-                        },
-                        cfg: c.clone(),
-                        layout,
-                        table: self.ple_table,
-                    })
-                } else {
-                    let hf = src.hf_dir()?;
-                    let layout = owl_models::formats::qwen4::load::load_ple_layout(hf, &cfg)?;
-                    Some(PleLoad {
-                        dir: hf.to_path_buf(),
-                        gguf: None,
-                        cfg: c.clone(),
-                        layout,
-                        table: self.ple_table,
-                    })
-                }
-            }
-        };
-        // **装载分相汇总**（2026-12-19）：Qwen4 与 Qwen3.5 走同一套
-        // `load.fam.<族>.<相>` + 逐键相（`load.convert` / `load.htod` / …）探针，
-        // 这里与 27B 的 `load_awq` 对称打印，装载速度才可跨族/跨 build 对拍。
-        owl_shared::metrics::query_metrics(
-            &owl_shared::metrics::MetricsFilter::new().tag_prefix("load."),
-        );
-        owl_shared::metrics::log_top_info("load.", 20);
-        let model: Arc<dyn CausalModel> = Arc::new(qmodel);
-        // **MTP 头事实**（2026-12-13 W15d 立案）：本 GGUF 的 `blk.40.nextn.*`
-        // 就是 MTP 草稿层（`Qwen4GgufSource::mtp_layers() > 0`），但**草稿面还没接**
-        // `qwen4exp`（`gguf spec: 架构 qwen4exp 未接通`）⇒ 现在**不能**把主文件当
-        // `mtp_dir` 报出去：`spec.draft = "auto"` 会挑 mtp 然后装配失败（实测把
-        // 默认档直接弄崩）。待草稿面接通后改一行 = 这里换成
-        // `gguf_src.filter(mtp_layers>0).map(main_path)`。
-        //
-        // 为什么这是 decode 的头号杠杆：没有草稿器 ⇒ **AL = 1.00**（`/debug/metrics`
-        // 的 `decode.step` 计数 = 生成 token 数），若接通 MTP 拿到 AL≈2 就是 +100% t/s。
-        Ok(LoadedModel {
-            model,
-            tokenizer,
-            rope,
-            spec,
-            quant_plan: None,
-            mtp_dir: self.mtp_override.clone(),
-            vlm,
-            ple,
-            moe: moe_facts,
-        })
     }
 
     /// Qwen3.5-0.8B(维度/键基座从**检查点**读:config.json 优先 + 形状
@@ -1973,5 +1482,527 @@ impl Qwen4Src<'_> {
                     .into(),
             )),
         }
+    }
+}
+
+trait Qwen4Load {
+    async fn load(
+        self,
+        src: Qwen4Src<'_>,
+        enable_ple: bool,
+        paged: Option<owl_models::layers::qwen4::moe::paged::PagedSpec>,
+        cpu: Option<PagedCpuCfg>,
+    ) -> Result<LoadedModel>;
+}
+
+/// **Qwen4 装载的具体实现类**：把模型族专属步骤收进 `Qwen4Load` 的实现，
+/// `ModelLoader` 只保留公共装配与转发入口。
+struct Qwen4EngineLoader<'b, 'a, D: DeviceClient> {
+    loader: &'b mut ModelLoader<'a, D>,
+}
+
+impl<'b, 'a, D: DeviceClient> std::ops::Deref for Qwen4EngineLoader<'b, 'a, D> {
+    type Target = ModelLoader<'a, D>;
+    fn deref(&self) -> &Self::Target {
+        self.loader
+    }
+}
+
+impl<'b, 'a, D: DeviceClient> std::ops::DerefMut for Qwen4EngineLoader<'b, 'a, D> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.loader
+    }
+}
+
+impl<'b, 'a, D: DeviceClient + 'static> Qwen4Load for Qwen4EngineLoader<'b, 'a, D> {
+    async fn load(
+        mut self,
+        src: Qwen4Src<'_>,
+        enable_ple: bool,
+        paged: Option<owl_models::layers::qwen4::moe::paged::PagedSpec>,
+        cpu: Option<PagedCpuCfg>,
+    ) -> Result<LoadedModel> {
+        let slice = self.slice;
+        let dir = src.tokenizer_dir();
+        if self.mmproj.is_some() {
+            return Err(ModelError::Msg(
+                "Qwen4 loader: mmproj 未接线（视觉塔只从检查点 model.visual.* 装；\
+                 [vision] path 不支持）"
+                    .into(),
+            ));
+        }
+        if self.vocab_split {
+            return Err(ModelError::Msg(
+                "Qwen4 loader: lm_head 词表切未接线（tp_vocab_split 请关）".into(),
+            ));
+        }
+        // **源分家**（2026-12-13）：HF 目录 = config.json；GGUF = 文件 KV（`to_qwen4_cfg`）。
+        let gguf_src = match src {
+            Qwen4Src::Gguf(p) => Some(std::sync::Arc::new(
+                owl_models::formats::qwen4::gguf_source::Qwen4GgufSource::open(p)?,
+            )),
+            Qwen4Src::Dir(_) => None,
+        };
+        let cfg = match (&gguf_src, src) {
+            (Some(g), _) => g.kv().to_qwen4_cfg()?,
+            (None, Qwen4Src::Dir(d)) => {
+                owl_models::formats::qwen4::Qwen4Cfg::from_path(&d.join("config.json"))?
+            }
+            (None, Qwen4Src::Gguf(p)) => {
+                return Err(ModelError::Msg(format!(
+                    "Qwen4 loader: GGUF 源 {} 未建立 gguf_src（内部状态不一致）",
+                    p.display()
+                )));
+            }
+        };
+        let local = match self.stage {
+            // **流水线段**（PP M1）：v1 只接 GGUF 档（其余臂的 staged 装载面
+            // 未验；静默忽略切点 = 配置谎言）。
+            Some(st) if gguf_src.is_none() => {
+                return Err(ModelError::Msg(format!(
+                    "Qwen4 loader: layer split（区间 [{}, {})）v1 只接 format = gguf；\
+                     当前档不是 GGUF（M1 边界）",
+                    st.first,
+                    st.end()
+                )));
+            }
+            // 只裁层表，不切维度（`sharded` 的切分语义在这里不参与）
+            Some(st) => cfg.staged(st)?,
+            None => cfg.sharded(slice.0, slice.1)?,
+        };
+        let dtype = owl_iface::contract::Dtype::F16;
+        let mut ctx = self.shard_ctx(dtype);
+        // 首段判定（`StageRange::first == 0`；None = 整模 ⇒ 不是首段的概念不成立）
+        let is_first_stage = self.stage.is_some_and(|st| st.first == 0);
+        // **MTP 只在非首段建**（PP M5）：草稿层/专家 bank/键面全在末段。
+        // 首段建它 = 白占 2.5 GiB + 把 `blk.40` 的键写进首段的计划（首段连
+        // proposer 都没有）。`ctx.mtp` 与专家 bank 的 `want_mtp` 必须同源。
+        let want_mtp = self.build_mtp && !is_first_stage;
+        ctx.mtp = want_mtp;
+        let paged_for_build = paged.clone();
+        // GGUF 档：专家规格由**文件事实**定（K=E 全驻留；类型 = 逐投影块型）。
+        let gguf_spec = match &gguf_src {
+            // 槽数 = **本地**专家数（EP 窗口；TP2 时 E/world）。
+            Some(g) => Some(owl_models::formats::qwen4::load::qwen4_gguf_paged_spec(
+                g,
+                local.text.moe.local_experts,
+            )?),
+            None => None,
+        };
+        // **专家 bank 的源页并行预读**（GGUF）：16.25 GiB 冷盘单流只有
+        // 0.55–0.7 GB/s（页错误串行）⇒ 24 s；4 流聚合 2.2 GB/s（本盘实测天花板）
+        // ⇒ 与主干装载重叠后约 7–8 s，之后 DMA 走页缓存。
+        // 预读 = `pread` 填页缓存（I/O 提示，**不进数据通路**）；DMA 仍是
+        // `htod_borrowed`（零 CPU 拷贝）。
+        // **后台预读**：与主干装载并行（主干 ~7 s，预取 ~3.6 s ⇒ 完全掩盖）
+        // **只预读本段 + 本 rank 专家窗口**（2026-12-17 复核）：旧版遍历
+        // `0..block_count` 全量读（TP2 每 rank 16.8 GiB，实际 DMA 8.12 GiB；
+        // PP 还白读别的段）。MTP bank 在末段（`blk.{mtp}`）⇒ `want_mtp` 时
+        // 区间多含一层（与 `build_builtin_mtp_bank_gguf` 同源）。
+        let pf_first = self.stage.map(|s| s.first).unwrap_or(0);
+        let pf_end = pf_first + local.text.num_hidden_layers + usize::from(want_mtp);
+        let pf_window = (local.text.moe.expert_base, local.text.moe.local_experts);
+        let prefetch_handle = gguf_src.as_ref().map(|g| {
+            let g = std::sync::Arc::clone(g);
+            let pf_end = pf_end.min(g.kv().block_count);
+            std::thread::spawn(move || {
+                let t0 = std::time::Instant::now();
+                let (n, bytes) = g.prefetch_experts_parallel(4, pf_first..pf_end, pf_window);
+                let d = t0.elapsed();
+                crate::utils::mrec("loader.gguf.prefetch", d);
+                owl_shared::log_info!(
+                    "gguf-prefetch",
+                    "{n} 个专家张量、层 [{pf_first},{pf_end})、窗口 [{},+{}) 预读 {:.2} GiB / {:.2}s（{:.2} GB/s，resident={:.2}）",
+                    pf_window.0,
+                    pf_window.1,
+                    bytes as f64 / (1u64 << 30) as f64,
+                    d.as_secs_f64(),
+                    bytes as f64 / 1e9 / d.as_secs_f64().max(1e-9),
+                    g.experts_resident_ratio(pf_first..pf_end, pf_window)
+                );
+            })
+        });
+        // **MoE bank 事实**（哪档建的都从这里出去给 store 登账）。
+        let mut moe_facts: Option<MoeLoad> = None;
+        // **一个族一个装载类 + 一份参数**（2026-12-19）：原来这里是
+        // `{dir,gguf} × {ple,head,paged}` 的 5 个自由函数分支 —— 组合写在函数名里。
+        // **GGUF 档必须把文件事实的 paged spec 交给 model build**（2026-12-22 修）：
+        // 旧重构后这里传了调用方的 `paged`（GGUF 入口 = None）⇒ model 走 E-bank
+        // 键（`mlp.experts.gate_proj`），而 GGUF 源只认逐专家键 ⇒ 装载期
+        // “未映射的键”当场死。GGUF 的专家槽数/块型只能从文件事实定。
+        let build_paged = paged.clone().or_else(|| gguf_spec.clone());
+        let plan = owl_models::formats::qwen4::load::Qwen4LoadPlan {
+            enable_ple,
+            paged: build_paged,
+            head_plan: self.head_plan,
+            dense_plan: self.dense_plan,
+            mtp_dense_plan: self.mtp_dense_plan,
+            // **MTP 只在非首段建**（PP；2026-12-16 M5）：草稿链/`mtp_h` 出口/head
+            // 都在末段；首段建它 = 白占 + 把 blk.40 的键写进首段的计划。
+            build_mtp: want_mtp,
+        };
+        let mut q4 = owl_models::formats::qwen4::load::Qwen4Loader::new(self.face);
+        let (mut qmodel, manifest) = match gguf_src.as_ref() {
+            Some(g) => {
+                // **MTP 头**（`blk.N.nextn.*`）由装载类的 `pre_eval` 建：
+                // `eval_load` 之后源释放，没有第二次装载机会（施工单 §37.5-4）。
+                q4.load_gguf_from(g.as_ref(), plan, &ctx).await?
+            }
+            None => q4.load_dir(dir, plan, &ctx).await?,
+        };
+        if let (Some(g), Some(spec)) = (&gguf_src, &gguf_spec) {
+            // 预读线程必须在 DMA 前收口（否则 DMA 与预读抢 I/O）
+            if let Some(h) = prefetch_handle {
+                let tj = std::time::Instant::now();
+                // 预读线程 panic 不许吞：它的产出只是预热，但"线程死了"必须看得见。
+                if h.join().is_err() {
+                    owl_shared::log_warn!(
+                        "gguf-prefetch",
+                        "预读线程 panic（预热不完整，不阻塞装载）"
+                    );
+                }
+                let d = tj.elapsed();
+                crate::utils::mrec("loader.gguf.prefetch.join", d);
+                owl_shared::log_info!("gguf-prefetch", "join {:.2}s", d.as_secs_f64());
+            }
+            // GGUF：槽 bank = 整张 3D 专家张量的原样字节（K=E；零解量化）。
+            // **层区间**：PP 只建本段（`first..first+n`）—— bank 层号就是
+            // `blk.{l}`，不能从 0 起（否则末段会把首层的专家装进来）。
+            let tb = std::time::Instant::now();
+            let first = self.stage.map(|s| s.first).unwrap_or(0);
+            let runtime = crate::mem::build_qwen4_paged_gguf(
+                self.face,
+                g,
+                &local,
+                spec.clone(),
+                first,
+            )
+            .await?;
+            let d = tb.elapsed();
+            crate::utils::mrec("loader.gguf.bank", d);
+            owl_shared::log_info!("gguf-bank", "建 bank+attach 前耗时 {:.2}s", d.as_secs_f64());
+            moe_facts = Some(MoeLoad {
+                device_bytes: runtime.device_bytes,
+                host_bytes: runtime.host_bytes,
+                layers: runtime.layers.len(),
+                experts: runtime.spec.experts,
+                slots: runtime.spec.active_slots,
+                expert_bytes: runtime
+                    .device_bytes
+                    .checked_div(runtime.layers.len().max(1) * runtime.spec.slots.max(1))
+                    .unwrap_or(0),
+                placement: runtime.placement.clone(),
+            });
+            qmodel.attach_paged(runtime)?;
+            // ── **MTP 草稿层的第二份 K=E bank**（W20/W4）──
+            //
+            // 必须**在这里**建：源（`Qwen4GgufSource`）与 MTP 的 `PagedSpec`
+            // 都在手，且 `Qwen4Mtp` 是唯一消费者。不建 ⇒ 草稿前向缺专家
+            // （`experts_ready()` 会响亮拒，不是静默垃圾）。
+            if want_mtp {
+                // 规格 = **MTP 块自己的**张量事实（Q5_K；与主干的 IQ4_XS/Q4_K
+                // 不同型 —— 见 `qwen4_gguf_mtp_paged_spec` 注）
+                let mtp_spec = owl_models::formats::qwen4::load::qwen4_gguf_mtp_paged_spec(
+                    g,
+                    local.text.moe.local_experts,
+                )?;
+                let declared = qmodel
+                    .mtp
+                    .as_ref()
+                    .and_then(|m| m.paged_spec())
+                    .ok_or_else(|| {
+                        ModelError::Msg(
+                            "MTP 专家 bank: build_mtp=true 但 MTP 未建 / 未声明 paged 专家".into(),
+                        )
+                    })?;
+                if declared.quant != mtp_spec.quant {
+                    return Err(ModelError::Msg(format!(
+                        "MTP 专家 bank: 模型声明 {:?} ≠ 文件事实 {:?}",
+                        declared.quant, mtp_spec.quant
+                    )));
+                }
+                // MTP 块号 = **绝对** trunk 层数（GGUF `blk.{trunk}`；block_count 已含它）。
+                let mtp_layer = qmodel.mtp_layer_index();
+                let tmb = std::time::Instant::now();
+                let rt = crate::mem::build_builtin_mtp_bank_gguf(
+                    self.face, g, &local, mtp_spec, mtp_layer,
+                )
+                .await?;
+                let d = tmb.elapsed();
+                crate::utils::mrec("loader.gguf.bank.mtp", d);
+                owl_shared::log_info!(
+                    "gguf-bank.mtp",
+                    "建 bank 耗时 {:.2}s（1 层，K=E）",
+                    d.as_secs_f64()
+                );
+                if let Some(m) = qmodel.mtp.as_mut() {
+                    m.attach_paged(rt)?;
+                }
+            }
+        } else if let Some(spec) = paged_for_build {
+            let mut runtime = crate::mem::build_qwen4_paged(
+                self.face, dir, &cfg, &local, spec, slice,
+            )
+            .await?;
+            if let Some(cpu) = cpu {
+                if cpu.bridge {
+                    attach_cpu_bridge(
+                        self.face,
+                        &mut runtime,
+                        cpu,
+                        cfg.text.hidden_size,
+                        cfg.text.moe.top_k,
+                        slice.0,
+                    )
+                    .await?;
+                } else {
+                    attach_cpu_share(&mut runtime, cpu, slice.0)?;
+                }
+            }
+            moe_facts = Some(MoeLoad {
+                device_bytes: runtime.device_bytes,
+                host_bytes: runtime.host_bytes,
+                layers: runtime.layers.len(),
+                experts: runtime.spec.experts,
+                slots: runtime.spec.active_slots,
+                expert_bytes: runtime
+                    .device_bytes
+                    .checked_div(runtime.layers.len().max(1) * runtime.spec.slots.max(1))
+                    .unwrap_or(0),
+                placement: runtime.placement.clone(),
+            });
+            qmodel.attach_paged(runtime)?;
+        }
+        // **MTP 的专家 bank（检查点目录档 / AWQ）**：GGUF 档已在上面挂好；
+        // 这里补 C 线那份（`mtp.layers.0.*` 前缀、1 层、K=E 全驻留）。
+        if self.mtp && qmodel.mtp.is_some() && gguf_src.is_none() {
+            let declared = qmodel.mtp_paged_spec().ok_or_else(|| {
+                ModelError::Msg(
+                    "MTP 专家 bank: 模型未声明 paged 专家档（build_mtp 时漏传?）".into(),
+                )
+            })?;
+            let tmb = std::time::Instant::now();
+            let rt = crate::mem::build_builtin_mtp_paged(
+                self.face,
+                dir,
+                &cfg,
+                &local,
+                declared.clone(),
+                slice,
+            )
+            .await?;
+            qmodel.attach_mtp_paged(rt)?;
+            owl_shared::log_info!(
+                "boot",
+                "MTP 专家 bank 已 attach（AWQ 档）：1 层 / E={} / K={} / {:?} / {:.1}s",
+                declared.experts,
+                declared.slots,
+                declared.quant,
+                tmb.elapsed().as_secs_f64()
+            );
+        }
+        // **按段判据**（PP M5 修正，2026-12-16）：`want_mtp` 才是“本段该有 MTP 头”的
+        // 唯一真源（首段不建）。用 `self.mtp`（= `spec.draft = mtp` 的全局旗）在这里判，
+        // 首段恒错报“模型没有 MTP 头”——而末段其实已经建好（`gguf-bank.mtp40` +
+        // 129k 行 draft-head-subset），实测误导了好几次“旋钮是不是没开”。
+        if want_mtp && qmodel.mtp.is_none() {
+            owl_shared::log_warn!(
+                "boot",
+                "spec.draft = mtp 但模型没有 MTP 头（检查点缺 mtp.* / 本档未接线）"
+            );
+        }
+        let bytes: usize = manifest
+            .entries()
+            .iter()
+            .map(|e| e.shape.iter().product::<usize>() * e.dtype.size_bytes())
+            .sum();
+        owl_shared::log_info!(
+            "boot",
+            "Qwen4 文本权重已装：{} 键 / {:.2} GiB / rank {}/{}",
+            manifest.entries().len(),
+            bytes as f64 / (1u64 << 30) as f64,
+            slice.0,
+            slice.1
+        );
+
+        // **视觉塔**(`[vision] enabled`;2026-12-07)：检查点自带 `model.visual.*`
+        // （两个 Qwen4 档都是 BF16 塔权重）。文本主干已装好 ⇒ 只补视觉段，
+        // 分片参数与主干同一 `(slice_id, shard)`（qkv/proj/MLP/merger 切，
+        // patch/pos/norm 复制）。
+        let vlm = if self.vision {
+            let hf = src.hf_dir()?;
+            let raw = std::fs::read(hf.join("config.json")).map_err(|e| {
+                ModelError::Msg(format!(
+                    "Qwen4 视觉装载:config.json 读取失败({}): {e}",
+                    hf.display()
+                ))
+            })?;
+            let vcfg = {
+                let mut c = VlmCfg::from_qwen4(&raw)?;
+                c.vision.gemm = self.vision_gemm;
+                c
+            };
+            // **预处理契约来自检查点**（2026-12-07 真图面）：图像预处理是塔的
+            // 输入契约，不是服务面的自由参数。没有这份 config 就无法确定
+            // resize/patchify 口径 ⇒ 拒启；与塔几何或引擎实现面不一致也拒启
+            // （否则塔会静默收错形状/错归一化的像素）。
+            let pp_path = hf.join("preprocessor_config.json");
+            let pp_raw = std::fs::read(&pp_path).map_err(|e| {
+                ModelError::Msg(format!(
+                    "视觉装载:{} 读取失败({e})——图像预处理契约不可确定",
+                    pp_path.display()
+                ))
+            })?;
+            let pspec = owl_models::vlm::preprocess::Spec::from_preprocessor_json(&pp_raw)
+                .map_err(|e| ModelError::Msg(format!("视觉装载:{e}")))?;
+            let (vp, vt, vm) = (vcfg.vision.patch, vcfg.vision.temporal, vcfg.vision.merge);
+            if (pspec.patch, pspec.temporal, pspec.merge) != (vp, vt, vm) {
+                return Err(ModelError::Msg(format!(
+                    "视觉装载:config.json 的 visual 几何 patch/temporal/merge = {vp}/{vt}/{vm}，\
+                     但 preprocessor_config.json = {}/{}/{}（两边必须同源）",
+                    pspec.patch, pspec.temporal, pspec.merge
+                )));
+            }
+            if let Some(why) = pspec.unsupported_reason() {
+                return Err(ModelError::Msg(format!(
+                    "视觉装载:预处理语义超出引擎实现面（{why}）；\
+                     引擎只实现 Qwen2-VL 口径（patch16/temporal2/merge2/0.5-0.5）"
+                )));
+            }
+            owl_shared::log_info!(
+                "boot",
+                "图像预处理契约：patch={} temporal={} merge={} min_pixels={} max_pixels={} mean/std={:?}/{:?}",
+                pspec.patch,
+                pspec.temporal,
+                pspec.merge,
+                pspec.min_pixels,
+                pspec.max_pixels,
+                pspec.mean,
+                pspec.std
+            );
+            // **塔 = 每 rank 完整复制**（2026-12-07 性能定谳）：TP 切塔（qkv/proj/
+            // MLP/merger 行并行）会在每层引入 3 次 AR，3520 patch 图上 AR ≈ 50ms，
+            // 大于"头/MLP 减半"省下的算力；复制档零 AR 且两 rank 输出同源。
+            // 代价 = 塔权重 0.75 GiB/rank（3090 余量够）。
+            let tower = VisionTower::new(vcfg.vision);
+            let mut topts = LoadOpts::new(self.face, dtype).with_cfg(&self.load)?;
+            topts.shard = 1;
+            topts.slice_id = 0;
+            // **源族显式声明**：视觉段恒为 BF16 裸权重（FP8/AWQ 档都不量化塔）。
+            // 不能用 `load_from_dir` 的 `detect`：Qwen4-FP8 目录里有一枚 PLE 的
+            // `.weight_scale`（`ple_embedding.ngram_embedding.weight_scale`）⇒
+            // detect 会把它当成 pack-quantized 半套而响亮拒；目录还带 PLE 的
+            // I64 偏移表 ⇒ 必须走 `open_dir_allow_metadata`（I64/BOOL 不进索引）。
+            let tsrc =
+                owl_models::formats::safetensors::SafeTensorsSource::open_dir_allow_metadata(hf)?;
+            let t_vision = std::time::Instant::now();
+            load_component(self.face, &tower, &tsrc, topts).await?;
+            owl_shared::log_info!(
+                "boot",
+                "Qwen4 视觉塔已装：model.visual.* {:.2}s（每 rank 复制，无 TP 切分/AR）",
+                t_vision.elapsed().as_secs_f32()
+            );
+            Some(Arc::new(Vlm::from_tower(tower, vcfg)?))
+        } else {
+            None
+        };
+
+        // tokenizer-compat 是官方给 Jinja 生态的兼容词表；原生 tiktoken
+        // 编码器尚未接（P0 短上下文先用兼容 tokenizer.json）。
+        let tok_dir = if dir
+            .join("tokenizer-compat")
+            .join("tokenizer.json")
+            .is_file()
+        {
+            dir.join("tokenizer-compat")
+        } else {
+            dir.to_path_buf()
+        };
+        let tok_spec = owl_models::formats::qwen3_5_0_8b().tokenizer;
+        // Qwen4 走**官方分段协议**（system 段 = Reasoning effort、assistant 以
+        // `<think>`(248068) 起手、数据段 allow_special=false）；其它家族仍用
+        // `TokenizerSpec` 的前后缀对。
+        let tokenizer = Tokenizer::from_spec(&tok_dir, &tok_spec)?
+            .with_protocol(owl_models::tokenizer::Protocol::Qwen4);
+
+        let rotary_dim =
+            (local.text.qsa.head_dim as f32 * local.text.partial_rotary_factor).round() as usize;
+        let max_pos = self.max_context_length.max(rotary_dim).max(1);
+        let rope = Rope::new(
+            max_pos,
+            local.text.qsa.head_dim,
+            rotary_dim,
+            local.text.rope_theta,
+        )?;
+        let rctx = self.shard_ctx(dtype);
+        owl_models::interpreters::eval_load(&rope, self.face, &rope.tables(), &rctx).await?;
+
+        let spec = owl_models::formats::qwen4::load::compat_spec(&local, dtype, tok_spec.clone());
+        // PLE 大表的装载事实：只有 `enable_ple` 且配置带 PLE 时才给 ——
+        // 表本体（128 shard × F8）由引擎 boot 流式装进 pinned host 段。
+        let ple = match enable_ple.then_some(local.text.ple.as_ref()).flatten() {
+            None => None,
+            Some(c) => {
+                // **GGUF 档**：布局来自文件 KV（三块 I64 权威事实），表本体
+                // 留在 mmap 里（`GgufPleTable`），不读全表、不进显存。
+                if let Some(g) = &gguf_src {
+                    let layout = g.kv().ngram_layout()?;
+                    owl_shared::log_info!(
+                        "gguf-ple",
+                        "表内嵌：{} 行 × {} 维 IQ4_NL（host mmap，按行 gather + 设备解量化）",
+                        g.ple_facts()?.0,
+                        g.ple_facts()?.1
+                    );
+                    Some(PleLoad {
+                        dir: dir.to_path_buf(),
+                        gguf: match src {
+                            Qwen4Src::Gguf(p) => Some(p.to_path_buf()),
+                            _ => None,
+                        },
+                        cfg: c.clone(),
+                        layout,
+                        table: self.ple_table,
+                    })
+                } else {
+                    let hf = src.hf_dir()?;
+                    let layout = owl_models::formats::qwen4::load::load_ple_layout(hf, &cfg)?;
+                    Some(PleLoad {
+                        dir: hf.to_path_buf(),
+                        gguf: None,
+                        cfg: c.clone(),
+                        layout,
+                        table: self.ple_table,
+                    })
+                }
+            }
+        };
+        // **装载分相汇总**（2026-12-19）：Qwen4 与 Qwen3.5 走同一套
+        // `load.fam.<族>.<相>` + 逐键相（`load.convert` / `load.htod` / …）探针，
+        // 这里与 27B 的 `load_awq` 对称打印，装载速度才可跨族/跨 build 对拍。
+        owl_shared::metrics::query_metrics(
+            &owl_shared::metrics::MetricsFilter::new().tag_prefix("load."),
+        );
+        owl_shared::metrics::log_top_info("load.", 20);
+        let model: Arc<dyn CausalModel> = Arc::new(qmodel);
+        // **MTP 头事实**（2026-12-13 W15d 立案）：本 GGUF 的 `blk.40.nextn.*`
+        // 就是 MTP 草稿层（`Qwen4GgufSource::mtp_layers() > 0`），但**草稿面还没接**
+        // `qwen4exp`（`gguf spec: 架构 qwen4exp 未接通`）⇒ 现在**不能**把主文件当
+        // `mtp_dir` 报出去：`spec.draft = "auto"` 会挑 mtp 然后装配失败（实测把
+        // 默认档直接弄崩）。待草稿面接通后改一行 = 这里换成
+        // `gguf_src.filter(mtp_layers>0).map(main_path)`。
+        //
+        // 为什么这是 decode 的头号杠杆：没有草稿器 ⇒ **AL = 1.00**（`/debug/metrics`
+        // 的 `decode.step` 计数 = 生成 token 数），若接通 MTP 拿到 AL≈2 就是 +100% t/s。
+        Ok(LoadedModel {
+            model,
+            tokenizer,
+            rope,
+            spec,
+            quant_plan: None,
+            mtp_dir: self.mtp_override.clone(),
+            vlm,
+            ple,
+            moe: moe_facts,
+        })
     }
 }

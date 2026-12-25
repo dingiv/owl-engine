@@ -7,7 +7,7 @@
 //!                   AcceptOut / KvStepRows（页链→槽号/可见长/RoPE 位的算术）
 //!   dflash/       ← 族①：DFlash2 独立草稿塔
 //!   mtp/          ← 族②：27B 的 nextn 头（`MtpPredictor`）
-//!   native_mtp/   ← 族③：Qwen4 内建 MTP（`blk.40.nextn.*`）
+//!   builtin_mtp/   ← 族③：Qwen4 内建 MTP（`blk.40.nextn.*`）
 //! ```
 //!
 //! [`crate::spec::DraftSource`] 是**数据枚举**（持三族的 Arc，回答"哪个族在场"），
@@ -110,7 +110,7 @@ impl Drafter for crate::spec::DraftSource {
     fn plan(&self, spec: &RoundSpec<'_>) -> Result<DraftPlan> {
         match self {
             crate::spec::DraftSource::Mtp(m) => m.plan(spec),
-            crate::spec::DraftSource::Qwen4Mtp(q) => q.plan(spec),
+            crate::spec::DraftSource::BuiltinMtp(q) => q.plan(spec),
             crate::spec::DraftSource::DFlash2(d) => d.plan(spec),
         }
     }
@@ -125,7 +125,7 @@ impl Drafter for crate::spec::DraftSource {
             crate::spec::DraftSource::Mtp(m) => {
                 Drafter::launch(m.as_ref(), eng, spec, plan).await
             }
-            crate::spec::DraftSource::Qwen4Mtp(q) => {
+            crate::spec::DraftSource::BuiltinMtp(q) => {
                 Drafter::launch(q.as_ref(), eng, spec, plan).await
             }
             crate::spec::DraftSource::DFlash2(d) => {
@@ -145,7 +145,7 @@ impl Drafter for crate::spec::DraftSource {
             crate::spec::DraftSource::Mtp(m) => {
                 Drafter::harvest(m.as_ref(), eng, pending, spec, plan).await
             }
-            crate::spec::DraftSource::Qwen4Mtp(q) => {
+            crate::spec::DraftSource::BuiltinMtp(q) => {
                 Drafter::harvest(q.as_ref(), eng, pending, spec, plan).await
             }
             crate::spec::DraftSource::DFlash2(d) => {
@@ -164,7 +164,7 @@ impl Drafter for crate::spec::DraftSource {
             crate::spec::DraftSource::Mtp(m) => {
                 Drafter::propose(m.as_ref(), eng, spec, plan).await
             }
-            crate::spec::DraftSource::Qwen4Mtp(q) => {
+            crate::spec::DraftSource::BuiltinMtp(q) => {
                 Drafter::propose(q.as_ref(), eng, spec, plan).await
             }
             crate::spec::DraftSource::DFlash2(d) => {
@@ -176,7 +176,7 @@ impl Drafter for crate::spec::DraftSource {
     async fn on_accept<D: DeviceClient>(&self, eng: &mut Engine<D>, acc: &AcceptOut) -> Result<()> {
         match self {
             crate::spec::DraftSource::Mtp(m) => m.on_accept(eng, acc).await,
-            crate::spec::DraftSource::Qwen4Mtp(q) => q.on_accept(eng, acc).await,
+            crate::spec::DraftSource::BuiltinMtp(q) => q.on_accept(eng, acc).await,
             crate::spec::DraftSource::DFlash2(d) => d.on_accept(eng, acc).await,
         }
     }

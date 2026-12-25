@@ -206,13 +206,17 @@ pub fn declared_count() -> usize {
 ///   —— 即 E14「双寻址」(两种布局同时被当成权威)。
 pub fn audit_pools(metas: &[&crate::spec::KernelMeta]) -> Result<(), crate::contract::OpError> {
     use crate::contract::OpError;
-    use crate::spec::PoolAccess;
+    use crate::spec::{pools, PoolAccess};
     use std::collections::BTreeMap;
 
-    // R2:算子内部两处声明互证
+    // R2:算子内部两处声明互证（只对主/草稿 KV 池；scale 等线性辅平面
+    // 的 dtype 本来就可以不同于主 KV dtype，不拿 ShapeFamily.kv_dtype 误杀）
     for m in metas {
         if let Some(d) = m.shape.kv_dtype {
-            for p in m.pool.iter().filter(|p: &&PoolAccess| p.dtype.is_some()) {
+            for p in m.pool.iter().filter(|p: &&PoolAccess| {
+                p.dtype.is_some()
+                    && (p.pool == pools::KV_MAIN || p.pool == pools::KV_DRAFT)
+            }) {
                 if p.dtype != Some(d) {
                     return Err(OpError::Contract {
                         op: m.entry.to_string(),
@@ -571,7 +575,7 @@ mod tests {
     /// **池面算子的源定义门**(E1,2026-10-17):从声明面 `POOL` 投影出"触池"的
     /// **原生**算子,逐个核 `.cu` 源里有定义 —— 这是 models 侧那份手抄核名清单
     /// 的**派生替身**(手抄清单会漏:新池核忘了写进去 ⇒ 门静默变窄,正是
-    /// `kv_manifest_gate` 的 FIXME)。
+    /// `kv_manifest_gate` 的核对规则)。
     ///
     /// 外族(虚核:FI / XQA)不入此门 —— 它们的符号不在 AOT 资产索引里
     /// (实测 5 名:`flashinfer_prefill_paged_{f16,fp8kv}` / `owl_xqa_{decode,prefill,verify}`),

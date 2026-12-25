@@ -218,10 +218,11 @@ impl KernelSpec for K0WriteFp8Knhd {
 // ============================================================================
 
 /// `owl_reshape_and_cache_int8_knhd` —— 批量 KV 写池(f16 入 → int8 池 +
-/// fp32 scale 平面)。量化约定 = pth/vLLM `int8_per_token_head` writer 的镜像。
+/// fp16 scale 平面)。量化约定 = pth/vLLM `int8_per_token_head` writer 的镜像。
 ///
-/// **FIXME(int8-kv)**:scale 目前作为独立 tensor 传入,尚未纳入池写集审计;
-/// 接生产池时必须把 scale plane 加进 `POOL`/E10 写者穷举。
+/// scale 平面是 StatePool 管理的线性辅平面（不参与页表寻址）：其写集已在
+/// `POOL` 的 `KV_INT8_{K,V}_SCALE` 中声明，并由 `K0Int8KnhdOracle` 的毒值
+/// 自检覆盖。
 pub struct K0WriteInt8Knhd;
 
 #[kernel_tags(
@@ -250,11 +251,15 @@ impl KernelSpec for K0WriteInt8Knhd {
         Param::i32("num_tokens"),
         Param::t_out("out", Dtype::F16, 1),
     ];
-    const POOL: &'static [PoolAccess] = &[PoolAccess::write(
-        pools::KV_MAIN,
-        LayoutTag::Knhd,
-        Dtype::I8,
-    )];
+    const POOL: &'static [PoolAccess] = &[
+        PoolAccess::write(
+                pools::KV_MAIN,
+                LayoutTag::Knhd,
+                Dtype::I8,
+            ),
+        PoolAccess::write_aux(pools::KV_INT8_K_SCALE, Dtype::F16),
+        PoolAccess::write_aux(pools::KV_INT8_V_SCALE, Dtype::F16),
+    ];
     const SELFCHECK: Option<&'static dyn crate::bootcheck::BootCheck> =
         Some(&crate::ops::oracles::k0_int8_knhd::K0Int8KnhdOracle);
     const LAWS: &'static [Law] = &[Law::OutputFinite];
@@ -277,8 +282,10 @@ impl KernelSpec for K0WriteInt8Knhd {
 /// K 走 int8 张量核;P 量化 uint8;V 走 `[page,Hkv,D]` int8(token-major)。
 /// **无 V f16 shadow**。
 ///
-/// **FIXME(int8-kv)**:V token-major 布局尚无独立 `LayoutTag`;目前只声明 K 的主池读。
-/// 接生产池前必须补齐 V/scale 的池访问声明与 writer。
+/// K/V 共用 `KV_MAIN` 页池与块表（`KV_MAIN` I8 读声明覆盖两者）；V 的
+/// token-major 坐标算术在核内，scale 平面分别声明为 `KV_INT8_K_SCALE` /
+/// `KV_INT8_V_SCALE` 线性辅平面读（writer = `K0WriteInt8KOnlyKnhd` /
+/// `VAppendInt8Paged`）。
 pub struct Int8PrefillPaged;
 
 #[kernel_tags("dom.attn", "role.attn", "phase.prefill", "kv.main.int8")]
@@ -303,8 +310,11 @@ impl KernelSpec for Int8PrefillPaged {
         Param::t_in("dep_k", Dtype::F16, 0),
         Param::t_in("dep_v", Dtype::F16, 0),
     ];
-    const POOL: &'static [PoolAccess] =
-        &[PoolAccess::read(pools::KV_MAIN, LayoutTag::Knhd, Dtype::I8)];
+    const POOL: &'static [PoolAccess] = &[
+        PoolAccess::read(pools::KV_MAIN, LayoutTag::Knhd, Dtype::I8),
+        PoolAccess::read_aux(pools::KV_INT8_K_SCALE, Dtype::F16),
+        PoolAccess::read_aux(pools::KV_INT8_V_SCALE, Dtype::F16),
+    ];
     const LAWS: &'static [Law] = &[Law::OutputFinite];
     const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
     const DETERMINISM: Determinism = Determinism::Deterministic;
@@ -342,8 +352,10 @@ impl KernelSpec for Int8PrefillPagedF16Pv {
         Param::t_in("dep_k", Dtype::F16, 0),
         Param::t_in("dep_v", Dtype::F16, 0),
     ];
-    const POOL: &'static [PoolAccess] =
-        &[PoolAccess::read(pools::KV_MAIN, LayoutTag::Knhd, Dtype::I8)];
+    const POOL: &'static [PoolAccess] = &[
+        PoolAccess::read(pools::KV_MAIN, LayoutTag::Knhd, Dtype::I8),
+        PoolAccess::read_aux(pools::KV_INT8_K_SCALE, Dtype::F16),
+    ];
     const LAWS: &'static [Law] = &[Law::OutputFinite];
     const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
     const DETERMINISM: Determinism = Determinism::Deterministic;
@@ -384,8 +396,11 @@ impl KernelSpec for Int8PrefillSplit {
         Param::t_in("dep_k", Dtype::F16, 0),
         Param::t_in("dep_v", Dtype::F16, 0),
     ];
-    const POOL: &'static [PoolAccess] =
-        &[PoolAccess::read(pools::KV_MAIN, LayoutTag::Knhd, Dtype::I8)];
+    const POOL: &'static [PoolAccess] = &[
+        PoolAccess::read(pools::KV_MAIN, LayoutTag::Knhd, Dtype::I8),
+        PoolAccess::read_aux(pools::KV_INT8_K_SCALE, Dtype::F16),
+        PoolAccess::read_aux(pools::KV_INT8_V_SCALE, Dtype::F16),
+    ];
     const LAWS: &'static [Law] = &[Law::OutputFinite];
     const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
     const DETERMINISM: Determinism = Determinism::Deterministic;
@@ -415,6 +430,13 @@ impl KernelSpec for Int8PrefillReduce {
     const LAWS: &'static [Law] = &[Law::OutputFinite];
     const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
     const DETERMINISM: Determinism = Determinism::Deterministic;
+    const SHAPE: crate::spec::ShapeFamily = crate::spec::ShapeFamily {
+        kv_dtype: Some(Dtype::I8),
+        head_dim: &[256],
+        page: &[32],
+        grp: None,
+        tile: None,
+    };
 }
 
 /// `owl_reshape_and_cache_int8_k_only_knhd` —— 只写 K 的 int8 writer。
@@ -445,11 +467,14 @@ impl KernelSpec for K0WriteInt8KOnlyKnhd {
         Param::i32("num_tokens"),
         Param::t_out("out", Dtype::F16, 1),
     ];
-    const POOL: &'static [PoolAccess] = &[PoolAccess::write(
-        pools::KV_MAIN,
-        LayoutTag::Knhd,
-        Dtype::I8,
-    )];
+    const POOL: &'static [PoolAccess] = &[
+        PoolAccess::write(
+                pools::KV_MAIN,
+                LayoutTag::Knhd,
+                Dtype::I8,
+            ),
+        PoolAccess::write_aux(pools::KV_INT8_K_SCALE, Dtype::F16),
+    ];
     const LAWS: &'static [Law] = &[Law::OutputFinite];
     const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
     const DETERMINISM: Determinism = Determinism::Deterministic;
@@ -517,11 +542,14 @@ impl KernelSpec for VPackInt8Prefill {
         Param::t_in("vp", Dtype::I8, 1),
         Param::t_out("out", Dtype::F16, 1),
     ];
-    const POOL: &'static [PoolAccess] = &[PoolAccess::write(
-        pools::KV_MAIN,
-        LayoutTag::Knhd,
-        Dtype::I8,
-    )];
+    const POOL: &'static [PoolAccess] = &[
+        PoolAccess::write(
+                pools::KV_MAIN,
+                LayoutTag::Knhd,
+                Dtype::I8,
+            ),
+        PoolAccess::write_aux(pools::KV_INT8_V_SCALE, Dtype::F16),
+    ];
     const LAWS: &'static [Law] = &[Law::OutputFinite];
     const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
     const DETERMINISM: Determinism = Determinism::Deterministic;
@@ -563,11 +591,14 @@ impl KernelSpec for VAppendInt8Paged {
         Param::t_in("dep", Dtype::F16, 0),
         Param::t_out("out", Dtype::F16, 1),
     ];
-    const POOL: &'static [PoolAccess] = &[PoolAccess::write(
-        pools::KV_MAIN,
-        LayoutTag::Knhd,
-        Dtype::I8,
-    )];
+    const POOL: &'static [PoolAccess] = &[
+        PoolAccess::write(
+                pools::KV_MAIN,
+                LayoutTag::Knhd,
+                Dtype::I8,
+            ),
+        PoolAccess::write_aux(pools::KV_INT8_V_SCALE, Dtype::F16),
+    ];
     const LAWS: &'static [Law] = &[Law::OutputFinite];
     const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
     const DETERMINISM: Determinism = Determinism::Deterministic;
@@ -605,8 +636,11 @@ impl KernelSpec for Int8DecodePaged {
         Param::t_in("dep_k", Dtype::F16, 0),
         Param::t_in("dep_v", Dtype::F16, 0),
     ];
-    const POOL: &'static [PoolAccess] =
-        &[PoolAccess::read(pools::KV_MAIN, LayoutTag::Knhd, Dtype::I8)];
+    const POOL: &'static [PoolAccess] = &[
+        PoolAccess::read(pools::KV_MAIN, LayoutTag::Knhd, Dtype::I8),
+        PoolAccess::read_aux(pools::KV_INT8_K_SCALE, Dtype::F16),
+        PoolAccess::read_aux(pools::KV_INT8_V_SCALE, Dtype::F16),
+    ];
     const LAWS: &'static [Law] = &[Law::OutputFinite];
     const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
     const DETERMINISM: Determinism = Determinism::Deterministic;
@@ -647,8 +681,11 @@ impl KernelSpec for Int8DecodeSplit {
         Param::t_in("dep_k", Dtype::F16, 0),
         Param::t_in("dep_v", Dtype::F16, 0),
     ];
-    const POOL: &'static [PoolAccess] =
-        &[PoolAccess::read(pools::KV_MAIN, LayoutTag::Knhd, Dtype::I8)];
+    const POOL: &'static [PoolAccess] = &[
+        PoolAccess::read(pools::KV_MAIN, LayoutTag::Knhd, Dtype::I8),
+        PoolAccess::read_aux(pools::KV_INT8_K_SCALE, Dtype::F16),
+        PoolAccess::read_aux(pools::KV_INT8_V_SCALE, Dtype::F16),
+    ];
     const LAWS: &'static [Law] = &[Law::OutputFinite];
     const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
     const DETERMINISM: Determinism = Determinism::Deterministic;
@@ -689,8 +726,11 @@ impl KernelSpec for Int8DecodeGqaTcSplit {
         Param::t_in("dep_k", Dtype::F16, 0),
         Param::t_in("dep_v", Dtype::F16, 0),
     ];
-    const POOL: &'static [PoolAccess] =
-        &[PoolAccess::read(pools::KV_MAIN, LayoutTag::Knhd, Dtype::I8)];
+    const POOL: &'static [PoolAccess] = &[
+        PoolAccess::read(pools::KV_MAIN, LayoutTag::Knhd, Dtype::I8),
+        PoolAccess::read_aux(pools::KV_INT8_K_SCALE, Dtype::F16),
+        PoolAccess::read_aux(pools::KV_INT8_V_SCALE, Dtype::F16),
+    ];
     const LAWS: &'static [Law] = &[Law::OutputFinite];
     const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
     const DETERMINISM: Determinism = Determinism::Deterministic;
@@ -733,8 +773,11 @@ impl KernelSpec for Int8DecodePthPcSplit {
         Param::t_in("dep_k", Dtype::F16, 0),
         Param::t_in("dep_v", Dtype::F16, 0),
     ];
-    const POOL: &'static [PoolAccess] =
-        &[PoolAccess::read(pools::KV_MAIN, LayoutTag::Knhd, Dtype::I8)];
+    const POOL: &'static [PoolAccess] = &[
+        PoolAccess::read(pools::KV_MAIN, LayoutTag::Knhd, Dtype::I8),
+        PoolAccess::read_aux(pools::KV_INT8_K_SCALE, Dtype::F16),
+        PoolAccess::read_aux(pools::KV_INT8_V_SCALE, Dtype::F16),
+    ];
     const LAWS: &'static [Law] = &[Law::OutputFinite];
     const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
     const DETERMINISM: Determinism = Determinism::Deterministic;
@@ -777,8 +820,11 @@ impl KernelSpec for Int8DecodePth2PcSplit {
         Param::t_in("dep_k", Dtype::F16, 0),
         Param::t_in("dep_v", Dtype::F16, 0),
     ];
-    const POOL: &'static [PoolAccess] =
-        &[PoolAccess::read(pools::KV_MAIN, LayoutTag::Knhd, Dtype::I8)];
+    const POOL: &'static [PoolAccess] = &[
+        PoolAccess::read(pools::KV_MAIN, LayoutTag::Knhd, Dtype::I8),
+        PoolAccess::read_aux(pools::KV_INT8_K_SCALE, Dtype::F16),
+        PoolAccess::read_aux(pools::KV_INT8_V_SCALE, Dtype::F16),
+    ];
     const LAWS: &'static [Law] = &[Law::OutputFinite];
     const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
     const DETERMINISM: Determinism = Determinism::Deterministic;
@@ -822,8 +868,11 @@ impl KernelSpec for Int8DecodePth4PcSplit {
         Param::t_in("dep_k", Dtype::F16, 0),
         Param::t_in("dep_v", Dtype::F16, 0),
     ];
-    const POOL: &'static [PoolAccess] =
-        &[PoolAccess::read(pools::KV_MAIN, LayoutTag::Knhd, Dtype::I8)];
+    const POOL: &'static [PoolAccess] = &[
+        PoolAccess::read(pools::KV_MAIN, LayoutTag::Knhd, Dtype::I8),
+        PoolAccess::read_aux(pools::KV_INT8_K_SCALE, Dtype::F16),
+        PoolAccess::read_aux(pools::KV_INT8_V_SCALE, Dtype::F16),
+    ];
     const LAWS: &'static [Law] = &[Law::OutputFinite];
     const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
     const DETERMINISM: Determinism = Determinism::Deterministic;
@@ -1185,11 +1234,14 @@ impl KernelSpec for NormRopeKInt8WriteF16 {
         Param::i32("block_size"),
         Param::t_out("out", Dtype::F16, 1),
     ];
-    const POOL: &'static [PoolAccess] = &[PoolAccess::write(
-        pools::KV_MAIN,
-        LayoutTag::Knhd,
-        Dtype::I8,
-    )];
+    const POOL: &'static [PoolAccess] = &[
+        PoolAccess::write(
+                pools::KV_MAIN,
+                LayoutTag::Knhd,
+                Dtype::I8,
+            ),
+        PoolAccess::write_aux(pools::KV_INT8_K_SCALE, Dtype::F16),
+    ];
     const LAWS: &'static [Law] = &[Law::OutputFinite];
     const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
     const DETERMINISM: Determinism = Determinism::Deterministic;
