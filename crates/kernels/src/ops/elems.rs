@@ -2659,7 +2659,6 @@ impl KernelSpec for MoePagedSelectCpuF32 {
         Param::t_in("res_slot", Dtype::U32, 1),
         Param::t_in("res_expert", Dtype::U32, 1),
         Param::t_inout("cpu_flag", Dtype::U32, 1),
-        Param::t_in("dep", Dtype::U32, 0),
         Param::t_out("stream_list", Dtype::U32, 1),
         Param::i32("e"),
         Param::i32("k"),
@@ -2672,7 +2671,8 @@ impl KernelSpec for MoePagedSelectCpuF32 {
 pub static MOE_PAGED_SELECT_CPU_F32: KernelMeta = meta_of::<MoePagedSelectCpuF32>();
 
 /// `owl_moe_quant_act_i8_row_host_f16` —— prefill CPU share 的 x→QuantAct
-/// 量化（per-32 组 scale/group_sum；写 host-mapped 三件；dep_out 只作依赖锚）。
+/// 量化（per-32 组 scale/group_sum；只写有 CPU entry 的行；写 host-mapped
+/// 三件；dep_out 只作依赖锚）。
 pub struct MoeQuantActI8RowHostF16;
 
 #[kernel_tags("dom.elem", "role.elem", "phase.prefill")]
@@ -2681,12 +2681,17 @@ impl KernelSpec for MoeQuantActI8RowHostF16 {
     const SRC: &'static str = "cu/elems/moe_paged.cu";
     const PARAMS: &'static [Param] = &[
         Param::t_in("x", Dtype::F16, 2),
+        Param::t_in("ids", Dtype::F32, 1),
+        Param::t_in("cpu_flag", Dtype::U32, 1),
         Param::t_inout("xq_x", Dtype::I8, 2),
         Param::t_inout("xq_scale", Dtype::F32, 2),
         Param::t_inout("xq_sum", Dtype::U32, 2),
+        Param::t_in("dep", Dtype::U32, 0),
         Param::t_out("dep_out", Dtype::U32, 1),
         Param::i32("t"),
         Param::i32("h"),
+        Param::i32("k"),
+        Param::i32("e"),
     ];
     const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
     const DETERMINISM: Determinism = Determinism::Deterministic;

@@ -36,6 +36,24 @@ use crate::layers::qwen4::moe::{
 use crate::ops::SemanticKernel;
 use crate::TensorOps;
 
+/// **prefill CPU share 的小 t 斜坡**（2026-12-26 调参，内部常量不暴露配置）：
+/// chunk `t < 本值` 时，走 GPU staging ring 的冷专家名额按
+/// `ceil(G_cap * t / 本值)` 缩放（至少 1），其余交 CPU 池；`t ≥ 本值` 保持
+/// 配置最优的 `G_cap`（share=0.82 档 = 11，t=1312 图像主 chunk 实测最优）。
+/// 调参依据：copy 成本 ∝ G、CPU 成本 ∝ t，按 t=1312 最优点线性斜坡取 1024；
+/// 图像请求图前 t=64 hard_snap 小 chunk 的固定 copy 税（58ms）由此消除。
+const PREFILL_CPU_SHARE_RAMP_TOKENS: usize = 1024;
+
+/// prefill CPU share 单层实际留给 GPU ring 的冷专家名额。
+fn prefill_ring_gpu_experts(t: usize, g_cap: usize) -> usize {
+    if g_cap <= 1 || t == 0 {
+        return g_cap;
+    }
+    (g_cap * t)
+        .div_ceil(PREFILL_CPU_SHARE_RAMP_TOKENS)
+        .clamp(1, g_cap)
+}
+
 /// Paged 档的几何事实（引擎配置面派生；不做默认猜测）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct PagedSpec {
@@ -1086,18 +1104,24 @@ pub fn cpu_wait(
 
 /// **prefill CPU share：x16 → host-mapped QuantAct 三件**（per-32 组）。
 ///
-/// 每个 warp 处理一个 32 列组：amax/scale/inv 与 [`paged_cpu::QuantAct`] 的
-/// AVX2 档逐式一致（`__fmul_rn`/`__fadd_rn`/截断向零），写出到 host-mapped
-/// 共享缓冲；`xq_x/xq_scale/xq_sum` 是加载期分配的共享块（rank 2）。
+/// 每个 block 处理一个 token 行：先用 `ids`+`cpu_flag` 判该行是否存在 CPU
+/// entry（无 ⇒ 整行跳过，host 不写）；有 ⇒ 逐组按 [`paged_cpu::QuantAct`] 的
+/// AVX2 逐位算式求 amax/scale/sum，并在 shared 聚合后按行连续写 host-mapped
+/// `xq_x/xq_scale/xq_sum`。`dep` 只作执行序边（select 先完成，cpu_flag 已写定）。
 /// 返回 `[1]` U32 设备张量（只作依赖锚：publish 必须排在本核之后）。
 #[allow(clippy::too_many_arguments)]
 pub fn quant_act_host(
     x16: &TensorOps,
+    ids: &TensorOps,
+    cpu_flag: &TensorOps,
     xq_x: &TensorOps,
     xq_scale: &TensorOps,
     xq_sum: &TensorOps,
+    dep: &TensorOps,
     t: usize,
     hidden: usize,
+    k: usize,
+    e: usize,
 ) -> TensorOps {
     let bad = |detail: String| TensorOps::poisoned(Dtype::U32, vec![1], detail);
     if x16.dtype != Dtype::F16 || x16.shape() != [t, hidden] {
@@ -1107,24 +1131,69 @@ pub fn quant_act_host(
             x16.shape()
         ));
     }
-    if !hidden.is_multiple_of(32) || t == 0 {
+    if !hidden.is_multiple_of(32) || t == 0 || k == 0 || e == 0 || e > 256 {
         return bad(format!(
-            "quant_act_host: hidden%32 / t>0 必须成立（{hidden}/{t}）"
+            "quant_act_host: hidden%32 / t/k/e 必须合法（h={hidden} t={t} k={k} e={e}）"
         ));
     }
-    if xq_x.dtype != Dtype::I8 || xq_scale.dtype != Dtype::F32 || xq_sum.dtype != Dtype::U32 {
+    if ids.shape() != [t * k] || ids.dtype != Dtype::F32 {
         return bad(format!(
-            "quant_act_host: 共享缓冲 dtype 不符（{:?}/{:?}/{:?}）",
-            xq_x.dtype, xq_scale.dtype, xq_sum.dtype
+            "quant_act_host: ids {:?}/{:?} 必须是 [{}] F32",
+            ids.shape(),
+            ids.dtype,
+            t * k
+        ));
+    }
+    if cpu_flag.shape() != [e] || cpu_flag.dtype != Dtype::U32 {
+        return bad(format!(
+            "quant_act_host: cpu_flag {:?}/{:?} 必须是 [{e}] U32",
+            cpu_flag.shape(),
+            cpu_flag.dtype
+        ));
+    }
+    if dep.dtype != Dtype::U32 {
+        return bad(format!(
+            "quant_act_host: dep 必须 U32（得 {:?}）",
+            dep.dtype
+        ));
+    }
+    let groups = hidden / 32;
+    // 共享缓冲按 max_t 容量分配（rank2 [cap, ·]），本 chunk 只写前 t 行。
+    let ok_x = xq_x.dtype == Dtype::I8
+        && xq_x.shape().len() == 2
+        && xq_x.shape()[0] >= t
+        && xq_x.shape()[1] == hidden;
+    let ok_s = xq_scale.dtype == Dtype::F32
+        && xq_scale.shape().len() == 2
+        && xq_scale.shape()[0] >= t
+        && xq_scale.shape()[1] == groups;
+    let ok_u = xq_sum.dtype == Dtype::U32
+        && xq_sum.shape().len() == 2
+        && xq_sum.shape()[0] >= t
+        && xq_sum.shape()[1] == groups;
+    if !ok_x || !ok_s || !ok_u {
+        return bad(format!(
+            "quant_act_host: 共享缓冲形状/dtype 不符（x={:?}/{:?} scale={:?}/{:?} sum={:?}/{:?}；要求容量首维 ≥{t}、列 [{hidden}]/[{groups}]）",
+            xq_x.shape(),
+            xq_x.dtype,
+            xq_scale.shape(),
+            xq_scale.dtype,
+            xq_sum.shape(),
+            xq_sum.dtype
         ));
     }
     TensorOps::call(SemanticKernel::MoeQuantActI8RowHostF16)
         .arg(x16)
+        .arg(ids)
+        .arg(cpu_flag)
         .arg(xq_x)
         .arg(xq_scale)
         .arg(xq_sum)
+        .arg(dep)
         .arg_i32(t as i32)
         .arg_i32(hidden as i32)
+        .arg_i32(k as i32)
+        .arg_i32(e as i32)
         .aux(&[t, hidden])
         .with_shape(Dtype::U32, vec![1])
 }
@@ -1132,17 +1201,16 @@ pub fn quant_act_host(
 /// **prefill CPU share：动态挑选**（每层一次，单 CTA 256 线程 bitonic）。
 ///
 /// 输入 `off` 是**未 mask** 的路由行数前缀和（`offsets(ids)`）；输出覆写
-/// `cpu_flag[E]`，并把「最重的 G 个非驻留路由专家」写进 `stream_list[G]`
-/// （尾部不足补哨兵 `0xFFFFFFFF`）。`dep` 只作执行序边（x 量化先完成），不解引用。
-/// 返回 = `stream_list` 的别名节点（调用方拿它当 `experts` 传给 copy/map
-/// 与作为 publish 的 dep，确保本核先于它们发射）。
+/// `cpu_flag[E]`，并把「最重的 `g_gpu` 个非驻留路由专家」写进
+/// `stream_list[0..g_gpu]`（尾部不足补哨兵 `0xFFFFFFFF`）。`stream_list`
+/// 可按配置容量 `G_cap` 分配、运行时取 `g_gpu ≤ G_cap`（小 t 斜坡）。
+/// 返回 = `stream_list[0..g_gpu]` 的别名节点（供 copy/map 当 experts 用）。
 #[allow(clippy::too_many_arguments)]
 pub fn select_cpu(
     off: &TensorOps,
     res_slot: &TensorOps,
     res_expert: &TensorOps,
     cpu_flag: &TensorOps,
-    dep: &TensorOps,
     stream_list: &TensorOps,
     e: usize,
     k: usize,
@@ -1179,24 +1247,29 @@ pub fn select_cpu(
             cpu_flag.dtype
         ));
     }
-    if stream_list.shape() != [g_gpu] || stream_list.dtype != Dtype::U32 {
+    let cap = stream_list.shape();
+    if cap.len() != 1 || cap[0] < g_gpu || stream_list.dtype != Dtype::U32 {
         return bad(format!(
-            "select_cpu: stream_list {:?}/{:?} 必须是 [{g_gpu}] U32",
+            "select_cpu: stream_list {:?}/{:?} 必须是一维 U32 且长度 ≥ {g_gpu}",
             stream_list.shape(),
             stream_list.dtype
         ));
     }
-    TensorOps::call_dst(stream_list, SemanticKernel::MoePagedSelectCpuF32)
+    let node = TensorOps::call_dst(stream_list, SemanticKernel::MoePagedSelectCpuF32)
         .arg(off)
         .arg(res_slot)
         .arg(res_expert)
         .arg(cpu_flag)
-        .arg(dep)
         .arg_i32(e as i32)
         .arg_i32(k as i32)
         .arg_i32(g_gpu as i32)
         .aux(&[e])
-        .with_shape(Dtype::U32, vec![g_gpu])
+        .with_shape(Dtype::U32, cap.to_vec());
+    if cap[0] == g_gpu {
+        node
+    } else {
+        node.slice_view(0, vec![g_gpu])
+    }
 }
 
 /// **prefill CPU share：masked route + 共享 host 账 + 每层 n/req++**（单 CTA）。
@@ -3543,16 +3616,29 @@ fn routed_forward_ring_awq(
     // **CPU share 静态切分**：GPU ring 只搬固定 G 个 host expert（动态档 =
     // 本轮最重的 G 个非驻留路由专家；静态档 = host_experts 前缀），
     // 尾部 cpu_experts 个交 CPU 池。
-    let gpu_host_n = host_n.saturating_sub(ring.cpu_experts);
+    let share_host_n = host_n.saturating_sub(ring.cpu_experts);
     let share_on = ring.cpu_experts > 0
         && ring.cpu_flag.is_some()
-        && gpu_host_n > 0
+        && share_host_n > 0
         && matches!(paged.quant, PagedQuant::AwqG32A8)
         && layer
             .cpu_bridge
             .as_ref()
             .and_then(|b| b.prefill.as_ref())
             .is_some_and(|pf| t > 0 && t <= pf.max_t);
+    // `share_on=false`（t > max_t）时不能沿用「尾部交 CPU」的 G=host_n−cpu_experts：
+    // CPU 腿没启用，尾部那 cpu_experts 个 host expert 必须全部由 GPU ring 搬/算。
+    // 旧码把 gpu_host_n 固定成 host_n−cpu_experts，t>max_t 时静默漏掉尾部专家。
+    // **小 t 斜坡**：share_on 时 GPU ring 只搬 `g_dyn` 个专家（≤ G_cap），
+    // 小 chunk 按 `ceil(G_cap * t / ramp)` 缩小（ramp=0 = 恒 G_cap），避免
+    // t=64 这类小 chunk 仍付满额 1.46ms/层 ring copy 税；`share_on=false`
+    // 时必须搬全部 host_n（旧 bug 已修：尾部 cpu_experts 也不能漏）。
+    let g_cap = if share_on { share_host_n } else { host_n };
+    let gpu_host_n = if share_on {
+        prefill_ring_gpu_experts(t, g_cap)
+    } else {
+        host_n
+    };
     let mut wait_ctx: Option<(
         std::sync::Arc<crate::layers::qwen4::moe::cpu_bridge::CpuBridgeLayer>,
         std::sync::Arc<crate::layers::qwen4::moe::cpu_bridge::PrefillShare>,
@@ -3573,18 +3659,18 @@ fn routed_forward_ring_awq(
             .as_ref()
             .expect("share_on 需要 cpu_flag")
             .clone();
-        // 1) x16 → host-mapped QuantAct 三件（GPU 量化，CPU 零量化）
-        let qdep = quant_act_host(x16, &pf.xq_x, &pf.xq_scale, &pf.xq_sum, t, spec.hidden);
-        // 2) 动态档：按本轮路由行数挑 G 个最重非驻留专家留 GPU、其余进 cpu_flag
-        //    （classify 依赖 qdep；publish/ring 依赖 classify 的别名节点）。
+        // 1) 路由选择（dynamic）：按本轮路由行数挑 g_dyn 个最重非驻留专家留
+        //    GPU、其余进 cpu_flag；select 不依赖 x，先算好给量化核做行过滤。
+        //    2) x16 → host-mapped QuantAct：只量化「有 CPU entry」的行（无则跳过）。
+        //    3) publish 以 qdep 为 dep，保证 host xq 落完才 req++ 唤醒 CPU。
         let dep_for_publish;
         if let Some(sl) = ring.stream_list.as_ref() {
-            if sl.shape() != [gpu_host_n] || sl.dtype != Dtype::U32 {
+            if sl.shape() != [g_cap] || sl.dtype != Dtype::U32 {
                 return TensorOps::poisoned(
                     Dtype::F16,
                     vec![t, spec.hidden],
                     format!(
-                        "ring prefill(dynamic): stream_list {:?}/{:?} 必须是 [{gpu_host_n}] U32",
+                        "ring prefill(dynamic): stream_list {:?}/{:?} 必须是 [{g_cap}] U32",
                         sl.shape(),
                         sl.dtype
                     ),
@@ -3598,7 +3684,6 @@ fn routed_forward_ring_awq(
                 &layer.state.res_slot,
                 &layer.state.res_expert,
                 &flag,
-                &qdep,
                 sl,
                 e,
                 paged.slots,
@@ -3611,13 +3696,53 @@ fn routed_forward_ring_awq(
                     format!("ring prefill(select_cpu): {:?}", sl_alias.err),
                 );
             }
-            experts_src = sl_alias.clone();
-            dep_for_publish = sl_alias;
+            let qdep = quant_act_host(
+                x16,
+                ids,
+                &flag,
+                &pf.xq_x,
+                &pf.xq_scale,
+                &pf.xq_sum,
+                &sl_alias,
+                t,
+                spec.hidden,
+                k,
+                e,
+            );
+            if qdep.is_poisoned() {
+                return TensorOps::poisoned(
+                    Dtype::F16,
+                    vec![t, spec.hidden],
+                    format!("ring prefill(quant_act_host): {:?}", qdep.err),
+                );
+            }
+            experts_src = sl_alias;
+            dep_for_publish = qdep;
         } else {
+            let qdep = quant_act_host(
+                x16,
+                ids,
+                &flag,
+                &pf.xq_x,
+                &pf.xq_scale,
+                &pf.xq_sum,
+                &ring.host_experts,
+                t,
+                spec.hidden,
+                k,
+                e,
+            );
+            if qdep.is_poisoned() {
+                return TensorOps::poisoned(
+                    Dtype::F16,
+                    vec![t, spec.hidden],
+                    format!("ring prefill(quant_act_host): {:?}", qdep.err),
+                );
+            }
             experts_src = ring.host_experts.clone();
             dep_for_publish = qdep;
         }
-        // 3) masked route + 共享 host 账 + 每层 n/req++（排在 dep 之后）
+        // 4) masked route + 共享 host 账 + 每层 n/req++（排在 quant 之后）
         let masked = prefill_publish(
             ids,
             weights,
@@ -7027,6 +7152,59 @@ mod gpu_tests {
         assert_eq!(want, got, "ring prefill vs K=E 不逐位一致（diff={diff}）");
     }
 
+    /// **回归门（2026-12-26）**：配置了 `prefill_share`（ring.cpu_experts>0）但
+    /// 本 chunk 不满足 CPU-share 条件（t>max_t / 无 cpu_bridge）时，尾部
+    /// cpu_experts 个 host expert 必须仍全部走 GPU ring；旧码把 gpu_host_n 固定
+    /// 成 host_n−cpu_experts，静默漏掉尾部专家（prompt>1024 时质量退化）。
+    #[tokio::test]
+    async fn awq_ring_prefill_without_share_still_covers_tail_host_experts() {
+        if !testkit::gpu_enabled() {
+            owl_shared::testkit::report::skip("OWL_TEST_DEVICE 未设");
+            return;
+        }
+        const H: usize = 256;
+        const I: usize = 256;
+        const E: usize = 8;
+        const K: usize = 4;
+        const R: usize = 4;
+        const T: usize = 39;
+        const TOPK: usize = 2;
+        let mut gpu = testkit::gpu_client().await;
+        let (_, all) = awq_fixture(&mut gpu, E, E, I, H).await;
+        let (_, mut ringl) = awq_fixture(&mut gpu, E, K, I, H).await;
+        let mut ring = test_ring(&mut gpu, R, (K..E).map(|x| x as u32).collect(), I, H).await;
+        // CPU-share 配置在场，但 layer 没有 cpu_bridge ⇒ share_on=false。
+        ring.cpu_experts = 2;
+        ring.cpu_flag = Some(TensorOps::zeros(Dtype::U32, vec![E]));
+        ring.stream_list = Some(TensorOps::zeros(Dtype::U32, vec![E - K - 2]));
+        ringl.ring = Some(ring);
+
+        let spec = MoeSpec::new(H, E, TOPK, I, 128, true).unwrap();
+        let router: Vec<f32> = (0..E * H)
+            .map(|i| ((i as f32 + 9.0) * 0.013).sin() * 0.05)
+            .collect();
+        let x: Vec<f32> = (0..T * H)
+            .map(|i| ((i as f32 + 3.0) * 0.017).cos() * 0.5)
+            .collect();
+        let rt = TensorOps::from_host(Dtype::F32, vec![E, H], &f32b(&router));
+        let xt = TensorOps::from_host(Dtype::F16, vec![T, H], &h16(&x));
+        let ps_all = PagedSpec::new_with_quant(E, E, PagedQuant::AwqG32A8).unwrap();
+        let ps_ring = PagedSpec::new_with_quant(E, K, PagedQuant::AwqG32A8)
+            .unwrap()
+            .with_ring_slots(R);
+        let a = routed_forward_paged(spec, &xt, &rt, &all, &ps_all);
+        let b = routed_forward_paged(spec, &xt, &rt, &ringl, &ps_ring);
+        assert!(!a.is_poisoned(), "all: {:?}", a.err);
+        assert!(!b.is_poisoned(), "ring: {:?}", b.err);
+        let ab = eval_ops(a.step(), &mut gpu).await.expect("eval all");
+        let bb = eval_ops(b.step(), &mut gpu).await.expect("eval ring");
+        let mut want = vec![0u8; T * H * 2];
+        let mut got = vec![0u8; T * H * 2];
+        gpu.dtoh(&ab, &mut want).await.unwrap();
+        gpu.dtoh(&bb, &mut got).await.unwrap();
+        assert_eq!(want, got, "share_disabled ring prefill 漏掉尾部 host expert");
+    }
+
     /// **ring prefill 生产几何回归门（2026-12-21 质量事故）**：
     /// H=1024 / I=512 / E=128 / K=64 / R=32 / T=39 / topk=8。
     /// 事故根因 = `route_after` 的父先求值、后换流：`xe`（dispatch/gather）第一次
@@ -8998,7 +9176,13 @@ mod gpu_tests {
         let xq_scale = TensorOps::of_block(xsb.id, Dtype::F32, vec![T, G]);
         let xq_sum = TensorOps::of_block(xub.id, Dtype::U32, vec![T, G]);
         let xt = TensorOps::from_host(Dtype::F16, vec![T, H], &h16(&xv));
-        let q = quant_act_host(&xt, &xq_x, &xq_scale, &xq_sum, T, H);
+        // 全行命中：ids 都指向 cpu_flag=1 的专家 0（k=2, e=3）
+        let q_ids_v: Vec<f32> = (0..T * 2).map(|_| 0.0).collect();
+        let q_flag_v: Vec<u32> = vec![1, 0, 0];
+        let q_ids = TensorOps::from_host(Dtype::F32, vec![T * 2], &f32b(&q_ids_v));
+        let q_flag = TensorOps::from_host(Dtype::U32, vec![3], &u32b(&q_flag_v));
+        let q_dep = TensorOps::zeros(Dtype::U32, vec![1]);
+        let q = quant_act_host(&xt, &q_ids, &q_flag, &xq_x, &xq_scale, &xq_sum, &q_dep, T, H, 2, 3);
         assert!(!q.is_poisoned(), "quant_act_host 毒化: {:?}", q.err);
         let qb = eval_ops(q.step(), &mut gpu).await.expect("eval quant");
         let mut dummy = [0u8; 4];
@@ -9021,6 +9205,56 @@ mod gpu_tests {
                     "scale r{r} g{g}"
                 );
                 assert_eq!(got_u[r * G + g], wu[g], "sum r{r} g{g}");
+            }
+        }
+
+        // ①b 稀疏行过滤：只有含 CPU entry 的行写，其余行不动（保留哨兵）
+        for (a, n) in [(xxh, T * H), (xsh, T * G * 4), (xuh, T * G * 4)] {
+            unsafe { std::ptr::write_bytes(a as *mut u8, 0x5A, n) };
+        }
+        // row0: [0,1] 命中；row1: [1,2] 不命中；row2: [2,0] 命中；row3: [1,2] 不命中
+        let ids_sel: Vec<f32> = vec![0.0, 1.0, 1.0, 2.0, 2.0, 0.0, 1.0, 2.0];
+        let ids_sel_t = TensorOps::from_host(Dtype::F32, vec![T * 2], &f32b(&ids_sel));
+        let q2 = quant_act_host(
+            &xt,
+            &ids_sel_t,
+            &q_flag,
+            &xq_x,
+            &xq_scale,
+            &xq_sum,
+            &q_dep,
+            T,
+            H,
+            2,
+            3,
+        );
+        let q2b = eval_ops(q2.step(), &mut gpu).await.expect("eval quant sel");
+        gpu.dtoh(&q2b, &mut dummy).await.unwrap();
+        let got_x2 = unsafe { std::slice::from_raw_parts(xxh as *const i8, T * H) };
+        let got_s2 = unsafe { std::slice::from_raw_parts(xsh as *const f32, T * G) };
+        let got_u2 = unsafe { std::slice::from_raw_parts(xuh as *const i32, T * G) };
+        for r in 0..T {
+            let need = r == 0 || r == 2;
+            let wd = want.row_desc(r).expect("row_desc");
+            let wx = unsafe { std::slice::from_raw_parts(wd.x as *const i8, H) };
+            let ws = unsafe { std::slice::from_raw_parts(wd.scale as *const f32, G) };
+            let wu = unsafe { std::slice::from_raw_parts(wd.group_sum as *const i32, G) };
+            if need {
+                assert_eq!(&got_x2[r * H..(r + 1) * H], wx, "过滤后 x 行 {r}");
+                for g in 0..G {
+                    assert_eq!(got_s2[r * G + g].to_bits(), ws[g].to_bits());
+                    assert_eq!(got_u2[r * G + g], wu[g]);
+                }
+            } else {
+                assert!(
+                    got_x2[r * H..(r + 1) * H].iter().all(|&b| b == 0x5A),
+                    "未命中行 {r} 不应被写"
+                );
+                assert!(
+                    (0..G).all(|g| got_s2[r * G + g].to_bits() == 0x5A5A5A5Au32
+                        && got_u2[r * G + g] == 0x5A5A5A5A),
+                    "未命中行 {r} scale/sum 不应被写"
+                );
             }
         }
 
@@ -9200,8 +9434,7 @@ mod gpu_tests {
         }
         let flag_t = TensorOps::of_block(fb.id, Dtype::U32, vec![E]);
         let sl_t = TensorOps::of_block(sb.id, Dtype::U32, vec![g]);
-        let dep = TensorOps::zeros(Dtype::U32, vec![1]);
-        let node = select_cpu(&off, &res_slot, &res_expert, &flag_t, &dep, &sl_t, E, K, g);
+        let node = select_cpu(&off, &res_slot, &res_expert, &flag_t, &sl_t, E, K, g);
         assert!(!node.is_poisoned(), "select_cpu 毒化: {:?}", node.err);
         let b = eval_ops(node.step(), &mut gpu).await.expect("eval select");
         let mut tmp = vec![0u8; 4];
@@ -9214,7 +9447,7 @@ mod gpu_tests {
         assert_eq!(flag, &[0u32, 0, 0, 0, 1, 0], "cpu_flag 只标最省的");
         // G=1：最重 e2 留 GPU，e4/e5 交 CPU
         let sl1 = TensorOps::of_block(sb.id, Dtype::U32, vec![1]);
-        let node1 = select_cpu(&off, &res_slot, &res_expert, &flag_t, &dep, &sl1, E, K, 1);
+        let node1 = select_cpu(&off, &res_slot, &res_expert, &flag_t, &sl1, E, K, 1);
         let b1 = eval_ops(node1.step(), &mut gpu)
             .await
             .expect("eval select1");
@@ -9223,6 +9456,20 @@ mod gpu_tests {
         assert_eq!(sl_1, &[2u32], "G=1 stream_list");
         let flag1 = unsafe { std::slice::from_raw_parts(fh as *const u32, E) };
         assert_eq!(flag1, &[0u32, 0, 0, 0, 1, 1], "G=1 cpu_flag");
+    }
+
+    /// 小 t 斜坡公式门（纯 CPU）：t=64→1、t=576→7、t≥1024→G_cap。
+    #[test]
+    fn prefill_ring_gpu_experts_ramp_formula() {
+        assert_eq!(prefill_ring_gpu_experts(64, 11), 1);
+        assert_eq!(prefill_ring_gpu_experts(288, 11), 4);
+        assert_eq!(prefill_ring_gpu_experts(576, 11), 7);
+        assert_eq!(prefill_ring_gpu_experts(1024, 11), 11);
+        assert_eq!(prefill_ring_gpu_experts(1312, 11), 11);
+        assert_eq!(prefill_ring_gpu_experts(2048, 11), 11);
+        assert_eq!(prefill_ring_gpu_experts(39, 2), 1);
+        assert_eq!(prefill_ring_gpu_experts(0, 11), 11);
+        assert_eq!(prefill_ring_gpu_experts(64, 1), 1);
     }
 
     /// **ring prefill + prefill CPU share 全链门**（2026-12-20）：E=8/K=4/R=4/
@@ -9300,8 +9547,12 @@ mod gpu_tests {
         // 动态挑选档：cpu_flag/stream_list 为空设备张量，每层由 select_cpu 重写。
         ring.cpu_experts = CPU_N;
         let g_gpu = (E - K) - CPU_N;
-        ring.cpu_flag = Some(TensorOps::zeros(Dtype::U32, vec![E]));
-        ring.stream_list = Some(TensorOps::zeros(Dtype::U32, vec![g_gpu]));
+        // 真块（非 Zeros 节点）：select_cpu 是 in-place 写 cpu_flag/stream_list，
+        // 必须与生产同形（块实体）才能跨节点看到写入。
+        let cf_b = gpu.alloc(Dtype::U32, E, "t.ring.flag").await.unwrap();
+        let sl_b = gpu.alloc(Dtype::U32, g_gpu, "t.ring.sl").await.unwrap();
+        ring.cpu_flag = Some(TensorOps::of_block(cf_b.id, Dtype::U32, vec![E]));
+        ring.stream_list = Some(TensorOps::of_block(sl_b.id, Dtype::U32, vec![g_gpu]));
         ringl.ring = Some(ring);
 
         // 手工构造 CpuBridgeLayer + 共享 PrefillShare + 运行时
@@ -9443,22 +9694,47 @@ mod gpu_tests {
         let ids_t = TensorOps::from_host(Dtype::F32, vec![entries], &f32b(&ids_v));
         let w_t = TensorOps::from_host(Dtype::F32, vec![entries], &f32b(&w_v));
         let ps_all = PagedSpec::new_with_quant(E, E, PagedQuant::AwqG32A8).unwrap();
+        let a = routed_forward_paged_prepared(spec, &xt, &w_t, &ids_t, &all, &ps_all);
+        assert!(!a.is_poisoned(), "all 毒化: {:?}", a.err);
+        let ab = eval_ops(a.step(), &mut gpu).await.expect("eval all");
+        gpu.sync().await.unwrap();
+        let mut want = vec![0u8; T * H * 2];
+        gpu.dtoh(&ab, &mut want).await.unwrap();
+        let f = |p: &[u8]| half::f16::from_le_bytes([p[0], p[1]]).to_f32();
+        let g_dyn = prefill_ring_gpu_experts(T, g_gpu);
+        assert!(
+            g_dyn < g_gpu,
+            "夹具 t=39 应触发小 t 斜坡（g_dyn={g_dyn}/cap={g_gpu}）"
+        );
         let ps_ring = PagedSpec::new_with_quant(E, K, PagedQuant::AwqG32A8)
             .unwrap()
             .with_ring_slots(R)
             .with_prefill_share(CPU_N as f32 / (E - K) as f32, MAX_T);
-        let a = routed_forward_paged_prepared(spec, &xt, &w_t, &ids_t, &all, &ps_all);
         let b = routed_forward_paged_prepared(spec, &xt, &w_t, &ids_t, &ringl, &ps_ring);
-        assert!(!a.is_poisoned(), "all 毒化: {:?}", a.err);
         assert!(!b.is_poisoned(), "ring share 毒化: {:?}", b.err);
-        let ab = eval_ops(a.step(), &mut gpu).await.expect("eval all");
         let bb = eval_ops(b.step(), &mut gpu).await.expect("eval share");
         gpu.sync().await.unwrap();
-        let mut want = vec![0u8; T * H * 2];
+        // 钉住 G 斜坡真的生效：cpu_flag 个数 = 非驻留专家数 − g_dyn
+        let flg = ringl
+            .ring
+            .as_ref()
+            .and_then(|r| r.cpu_flag.as_ref())
+            .expect("ring.cpu_flag")
+            .clone();
+        let flb = eval_ops(flg.step(), &mut gpu).await.expect("eval flag");
+        let mut fb = vec![0u8; E * 4];
+        gpu.dtoh(&flb, &mut fb).await.unwrap();
+        let n_cpu = fb
+            .chunks_exact(4)
+            .filter(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]) != 0)
+            .count();
+        assert_eq!(
+            n_cpu,
+            (E - K) - g_dyn,
+            "cpu_flag 个数不符（G 未按斜坡缩小）"
+        );
         let mut got = vec![0u8; T * H * 2];
-        gpu.dtoh(&ab, &mut want).await.unwrap();
         gpu.dtoh(&bb, &mut got).await.unwrap();
-        let f = |p: &[u8]| half::f16::from_le_bytes([p[0], p[1]]).to_f32();
         let (mut worst, mut max_ref) = (0.0f32, 0.0f32);
         let mut sum_sq = 0.0f64;
         let mut sum_ref = 0.0f64;
@@ -9479,7 +9755,7 @@ mod gpu_tests {
         let rms = (sum_sq / n as f64).sqrt() as f32;
         let ref_rms = (sum_ref / n as f64).sqrt() as f32;
         eprintln!(
-            "[prefill-share] T={T} E={E} K={K} R={R} cpu={CPU_N}: rms={rms:.4e}/{ref_rms:.3e} max|Δ|={worst:.4e}/{max_ref:.3e}"
+            "[prefill-share] g_dyn={g_dyn} T={T} E={E} K={K} R={R} cpu={CPU_N}: rms={rms:.4e}/{ref_rms:.3e} max|Δ|={worst:.4e}/{max_ref:.3e}"
         );
         assert!(nz > n / 4, "参考输出退化（nz={nz}/{n} 夹具失效）");
         assert!(

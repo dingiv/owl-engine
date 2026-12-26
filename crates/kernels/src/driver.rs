@@ -5936,19 +5936,19 @@ pub mod elems {
         })
     }
 
-    /// `owl_moe_quant_act_i8_row_host_f16`：1 warp / 32 列组，block 256（8 warps）。
+    /// `owl_moe_quant_act_i8_row_host_f16`：1 block = 1 token 行（256 线程 = 8
+    /// warp 轮转 32 列组），动态 smem = x 行(h) + scale/sum 各行(groups*4*2)。
     pub fn moe_quant_act_i8_row_host(t: usize, h: usize) -> KernelPick {
         assert!(
             t > 0 && h > 0 && h.is_multiple_of(32),
             "moe_quant_act_host: t/h 非法（{t}/{h}）"
         );
-        // 1 block = 同一行连续 8 个组（block 内合并 host 写）
-        let gpr = (h / 32).div_ceil(8);
-        let blocks = t * gpr;
+        let groups = h / 32;
+        let smem = h + groups * 8;
         KernelPick::of::<crate::ops::elems::MoeQuantActI8RowHostF16>(Shape {
-            grid: (blocks as u32, 1, 1),
+            grid: (t as u32, 1, 1),
             block: (256, 1, 1),
-            smem: 0,
+            smem: smem as u32,
         })
     }
 

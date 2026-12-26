@@ -1852,33 +1852,52 @@ extern "C" __global__ void owl_moe_paged_prefill_publish_f32(
     }
 }
 
-// **block 级写合并**（2026-12-20）：旧版 1 warp/组，lane0 各自往 host 写
-// 4B scale/sum（65536 个 warp × 2 次标量写 + 32B x 写 ⇒ 1.9ms/层，只有
-// 1.4 GB/s）。现在 1 block = 同一行的连续 8 个组（256 线程 = 8 warp）：
-// warp 内照旧算（设备读 32×f16 合并），结果落 shared；再由 block 合并成
-// 256B 的 x 写（64×u32 合并）+ 32B 的 scale/sum 写（8 线程各一次）。
-// 算式逐位不变（warp 归约同序；__fmul_rn/__fadd_rn 防 FMA 收缩）。
+// **行块 + 稀疏行过滤 + 行连续合并写**（2026-12-26）：旧版 1 block = 一行内
+// 8 个 32 列组（grid = t·gpr），x/scale/sum 被 8 个不同 block 各写 32B 碎片
+// （kernel→sysmem 实测 3.1GB/s）；且 CPU share 只有部分 token 行真正有 CPU
+// entry，其余行写出即浪费。现在 1 block = 1 token 行（grid=t，block=256，
+// 动态 smem = h + groups*8 字节）：
+//   · 先用 ids/cpu_flag 判该行是否有 CPU entry（__syncthreads_or），没有 ⇒
+//     整行跳过（零读零写）；
+//   · 有 ⇒ 8 warp 轮转覆盖各行组；算式/归约序与旧版及 CPU QuantAct 逐位一致；
+//   · 结果落 shared 后按行连续写出：x 用 uint4（512B/warp 合并），scale/sum
+//     整行 256B 连续（float4/uint4），把 kernel→sysmem 写合并拉满。
 extern "C" __global__ void owl_moe_quant_act_i8_row_host_f16(
-    const __half* __restrict__ x,     // [t, h]
-    signed char* __restrict__ xq_x,   // [t, h] host-mapped
-    float* __restrict__ xq_scale,     // [t, g] host-mapped
-    unsigned* __restrict__ xq_sum,    // [t, g] host-mapped（i32 位型）
-    unsigned* __restrict__ dep_out,   // [1] 设备（节点输出 / 依赖锚）
-    const int t, const int h) {
-    const int groups = h / 32;
-    const int gpr = (groups + 7) / 8;   // blocks per row
-    const int row = (int)blockIdx.x / gpr;
-    const int gb = (int)blockIdx.x - row * gpr;
+    const __half* __restrict__ x,          // [t, h]
+    const float* __restrict__ ids,         // [t*k] 原路由平面（未 mask）
+    const unsigned* __restrict__ cpu_flag, // [e] 1 = CPU
+    signed char* __restrict__ xq_x,        // [t, h] host-mapped
+    float* __restrict__ xq_scale,          // [t, g] host-mapped
+    unsigned* __restrict__ xq_sum,         // [t, g] host-mapped（i32 位型）
+    const unsigned* __restrict__ dep,      // [1+] 执行边（select 先完成），不解引用
+    unsigned* __restrict__ dep_out,        // [1] 设备（节点输出 / 依赖锚）
+    const int t, const int h, const int k, const int e) {
+    (void)dep;
+    const int row = (int)blockIdx.x;
+    if (row >= t) return;
     const int tid = (int)threadIdx.x;
+    if (blockIdx.x == 0 && tid == 0) dep_out[0] = 1u;
+    int need = 0;
+    const int base = row * k;
+    for (int j = tid; j < k; j += (int)blockDim.x) {
+        const int ex = (int)ids[base + j];
+        if (ex >= 0 && ex < e && cpu_flag[ex] != 0u) need = 1;
+    }
+    if (!__syncthreads_or(need)) return;
+
+    const int groups = h / 32;
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int g = gb * 8 + warp;
-    __shared__ signed char sx[256];
-    __shared__ float sscale[8];
-    __shared__ unsigned ssum[8];
-    if (row < t && g < groups) {
+    const int nwarp = (int)blockDim.x >> 5;
+    extern __shared__ uint4 smem_raw[];
+    signed char* sx = reinterpret_cast<signed char*>(smem_raw);
+    float* sscale = reinterpret_cast<float*>(sx + h);
+    unsigned* ssum = reinterpret_cast<unsigned*>(sscale + groups);
+
+    const __half* xrow = x + (size_t)row * (size_t)h;
+    for (int g = warp; g < groups; g += nwarp) {
         const int c = g * 32 + lane;
-        const float v = __half2float(x[(size_t)row * (size_t)h + (size_t)c]);
+        const float v = __half2float(xrow[c]);
         float amax = fabsf(v);
 #pragma unroll
         for (int off = 16; off > 0; off >>= 1)
@@ -1894,37 +1913,36 @@ extern "C" __global__ void owl_moe_quant_act_i8_row_host_f16(
 #pragma unroll
         for (int off = 16; off > 0; off >>= 1)
             s += __shfl_xor_sync(0xffffffffu, s, off);
-        sx[warp * 32 + lane] = (signed char)q;
+        sx[g * 32 + lane] = (signed char)q;
         if (lane == 0) {
-            sscale[warp] = scale;
-            ssum[warp] = (unsigned)s;
+            sscale[g] = scale;
+            ssum[g] = (unsigned)s;
         }
-    } else if (lane == 0 && warp < 8) {
-        sscale[warp] = 0.0f;
-        ssum[warp] = 0u;
     }
     __syncthreads();
-    if (row >= t) return;
-    const int nvalid = min(8, groups - gb * 8);
-    // x：nvalid×32 字节 → 4B 字合并写（64 线程写 256B 连续）
-    const int nwords = nvalid * 8;
-    unsigned* dst_x = reinterpret_cast<unsigned*>(
-        xq_x + (size_t)row * (size_t)h + (size_t)gb * 256u);
-    for (int i = tid; i < nwords; i += (int)blockDim.x) {
-        const signed char* p = sx + i * 4;
-        unsigned v;
-        v = (unsigned)(unsigned char)p[0] | ((unsigned)(unsigned char)p[1] << 8) |
-            ((unsigned)(unsigned char)p[2] << 16) | ((unsigned)(unsigned char)p[3] << 24);
-        dst_x[i] = v;
+
+    // x：整行 16B 向量合并写（h 为 32 的整倍 ⇒ h%16==0）
+    signed char* dx = xq_x + (size_t)row * (size_t)h;
+    const int nvec = h / 16;
+    for (int i = tid; i < nvec; i += (int)blockDim.x)
+        reinterpret_cast<uint4*>(dx)[i] = smem_raw[i];
+
+    // scale / sum：整行连续写（4 个一组向量化）；groups 非 4 倍时退回标量
+    const size_t soff = (size_t)row * (size_t)groups;
+    if ((groups & 3) == 0) {
+        const int ng4 = groups / 4;
+        if (tid < ng4)
+            reinterpret_cast<float4*>(xq_scale + soff)[tid] =
+                reinterpret_cast<const float4*>(sscale)[tid];
+        else if (tid >= 32 && tid < 32 + ng4)
+            reinterpret_cast<uint4*>(xq_sum + soff)[tid - 32] =
+                reinterpret_cast<const uint4*>(ssum)[tid - 32];
+    } else {
+        for (int i = tid; i < groups; i += (int)blockDim.x) {
+            xq_scale[soff + i] = sscale[i];
+            xq_sum[soff + i] = ssum[i];
+        }
     }
-    if (tid < nvalid) {
-        xq_scale[(size_t)row * (size_t)groups + (size_t)gb * 8 + (size_t)tid] =
-            sscale[tid];
-    } else if (tid >= 32 && tid < 32 + nvalid) {
-        const int j = tid - 32;
-        xq_sum[(size_t)row * (size_t)groups + (size_t)gb * 8 + (size_t)j] = ssum[j];
-    }
-    if (blockIdx.x == 0 && tid == 0) dep_out[0] = 1u;
 }
 
 extern "C" __global__ void owl_moe_combine_cpu_prefill_f32(
@@ -1978,10 +1996,8 @@ extern "C" __global__ void owl_moe_paged_select_cpu_f32(
     const unsigned* __restrict__ res_slot,  // [e]
     const unsigned* __restrict__ res_expert,// [k]
     unsigned* __restrict__ cpu_flag,        // [e] inout（覆写 0/1）
-    const unsigned* __restrict__ dep,       // [1+] 执行边（x 量化先完成），不解引用
-    unsigned* __restrict__ stream_list,     // [g_gpu] out
+    unsigned* __restrict__ stream_list,     // [g_gpu] out（>g_gpu 的尾部不写）
     const int e, const int k, const int g_gpu) {
-    (void)dep;
     __shared__ unsigned long long keys[256];
     const int tid = (int)threadIdx.x;
     if (tid < 256) {
