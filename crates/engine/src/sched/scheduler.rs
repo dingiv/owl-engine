@@ -3419,12 +3419,24 @@ mod prefill_tail_merge_tests {
 
     /// 纯函数面:本模块的测试不需要设备/引擎实例,只需一个具体的 `D` 占位
     /// (`prefill_step_chunk` 不使用 `D`;用 `owl_cpu::CpuFace` 作哑元)。
-    /// 1024 档启用 128 合并；2048 档仍 0（不越 20G 激活预算）。
+    /// 2026-12-24 回归：运行时尾块合并关闭（禁止 chunk+tail 越过
+    /// prefill_chunk，避免 size_class 翻倍导致紧显存档 OOM）。
     #[test]
     fn tail_merge_gate_is_chunk_sized() {
-        assert_eq!(super::prefill_tail_merge_for(1024), 128);
-        assert_eq!(super::prefill_tail_merge_for(512), 128);
+        assert_eq!(super::prefill_tail_merge_for(1024), 0);
+        assert_eq!(super::prefill_tail_merge_for(512), 0);
         assert_eq!(super::prefill_tail_merge_for(2048), 0);
+    }
+
+    /// 运行时 chunk 上限必须 ≤ prefill_chunk（页面/消息边界只减不增）。
+    #[test]
+    fn runtime_prefill_chunk_never_exceeds_cfg() {
+        let tm = super::prefill_tail_merge_for(1024);
+        assert_eq!(
+            prefill_step_chunk(1024, 2145, 1024, tm, 32),
+            Some(1024),
+            "1024+tail 不得产生 >1024 的 tail-merge 块"
+        );
     }
 
     /// tail_merge = 0 ⇒ 旧行为(min(cfg, 剩余),永不合并)。

@@ -62,10 +62,14 @@ type Result<T> = std::result::Result<T, ModelError>;
 ///
 /// 2026-11-16：`[runtime] prefill_tail_merge` 键已删 —— 合并与否取决于
 /// **prefill 的激活工作区预算**（2048+512 = 2560 会贴 OOM 边）。
-/// 2026-11-26：1024 块档（3080 现役）启用 128，让 1036/1068 这类
+/// 2026-11-26：1024 块档（3080 现役）曾启用 128，让 1036/1068 这类
 /// “整块 + 十几 token”并成一块，省掉尾块固定税；2048 档仍由
 /// `scheduler::prefill_tail_merge_for` 门回 0，不做未复测的越界。
-pub const PREFILL_TAIL_MERGE: usize = 128;
+/// 2026-12-24：回归关回 0 —— `chunk+tail` 逾 `prefill_chunk` 会让
+/// `size_class` 的 2 次幂档翻倍（如 Qwen4 t=1024→1056：8→16MiB），上一
+/// chunk 的旧尺寸缓存块不可复用，峰值多出 ~124MiB 并在紧余量档 OOM
+/// （`owl_moe_paged_silu_mul_map_f16` 16MiB 分配失败）。块长必须 ≤ `chunk`。
+pub const PREFILL_TAIL_MERGE: usize = 0;
 
 /// **生成相位页边界快照的页步长**（1 = 每个页边界一拍）。
 ///
