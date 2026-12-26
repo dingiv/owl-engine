@@ -311,6 +311,15 @@ impl<'a, D: DeviceClient> StoreRuntime<'a, D> {
             // engine 只做 key→槽物理映射，不再本地排序或 LRU 兜底。
             let order = self.engine.store.snap_slot_cursor_order()?;
             let Some(pick) = self.engine.device.dev.pool.snap_pick_slot(key, &order) else {
+                owl_shared::log_debug!(
+                    "snap",
+                    "snap_pick_slot=None key={key:?} cap={cap} used={} keys={:?} order={:?} protect={:?} hard={:?}",
+                    self.engine.device.snap_used(),
+                    self.engine.device.dev.pool.snap_keys(),
+                    order,
+                    self.engine.store.snap_slot_cursor_is_protected(key),
+                    self.engine.store.snap_slot_cursor_is_hard(key),
+                );
                 return Ok(None);
             };
             match pick {

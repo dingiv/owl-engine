@@ -1012,7 +1012,7 @@ impl StoreCore {
         let cands: Vec<EvictCandidate> = self
             .snapshot
             .state
-            .evict_candidates(protect)
+            .offload_candidates(protect)
             .into_iter()
             .filter(|c| c.tier == Tier::Gpu)
             .collect();

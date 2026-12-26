@@ -270,22 +270,23 @@ impl Store {
         // 旧算式只扣 `active_last`，漏掉共享快照；4 槽档下「2 活跃 Tail + 1 共享
         // 前缀 + 1 空闲尾快照」会把最后一张也保护掉 ⇒ 淘汰序为空 ⇒ 新 Tail/History
         // 捕获永久 Skip（实测两路 agent 多轮 cached_tokens 卡死在旧锚点）。
-        let mut active_last_on_gpu = 0usize;
         for f in active {
             if let Some(key) = f.last_snap {
-                if state.locate(key) == Some(Tier::Gpu)
-                    && !state.snap_has_any_turn_holder(key)
-                    && state.snap_holder_count(key).is_some_and(|n| n <= 1)
-                {
-                    active_last_on_gpu += 1;
-                }
                 if !protect.contains(&key) {
                     protect.push(key);
                 }
             }
         }
         let locked_on_gpu = state.snap_locked_in_tier(Tier::Gpu);
-        let cap = snap_capacity.saturating_sub(1 + locked_on_gpu + active_last_on_gpu);
+        // 已占用的保护键按**实际在 GPU 的数量**扣除（含带 Turn holder 的活跃
+        // last_snap）：旧式只数「无 Turn holder」的那部分，会把活跃图锚点
+        // 和 idle 锚点叠加保护到超过设备槽数，结果新会话的 Tail/图前锚点
+        // 永远拿不到槽 ⇒ 前缀缓存退化到 density 锚点（实测 TTFT 5-6s）。
+        let protected_on_gpu = protect
+            .iter()
+            .filter(|k| state.locate(**k) == Some(Tier::Gpu))
+            .count();
+        let cap = snap_capacity.saturating_sub(1 + locked_on_gpu + protected_on_gpu);
         if cap > 0 {
             let busy: std::collections::HashSet<u64> = active
                 .iter()

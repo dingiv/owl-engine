@@ -1061,6 +1061,35 @@ impl StateStore {
             .collect()
     }
 
+    /// **快照换层候选**（捕获/恢复腾槽用）：允许把多会话共享但**无 Turn
+    /// holder** 的 Durable 快照下沉到 Host（内容是共享缓存，不能丢，但可以
+    /// 离开设备槽）。旧 `evict_candidates` 把共享 holder>1 整条排除，设备槽
+    /// 只有 2 个时会被共享前缀快照占满，后续新会话 Tail/图锚点永远拍不到。
+    pub(crate) fn offload_candidates(&self, protect: &[SnapKey]) -> Vec<EvictCandidate> {
+        self.snaps
+            .iter()
+            .filter(|(k, s)| {
+                !protect.contains(k)
+                    && !s.holders.iter().any(|h| matches!(h, SnapHolder::Turn(_)))
+            })
+            .map(|(k, s)| EvictCandidate {
+                domain: ResourceDomain::State,
+                tier: s.tier,
+                bytes: s.bytes,
+                last_use: s.holder_use.values().copied().max().unwrap_or(s.last_use),
+                protect_weight: 0,
+                chain: None,
+                snap: Some(*k),
+                session: s
+                    .holders
+                    .iter()
+                    .find_map(|h| h.session())
+                    .unwrap_or(s.session),
+                depth: s.depth,
+            })
+            .collect()
+    }
+
     /// 回收快照（A2：仍有 holder = `Busy`，不允许单方整体出账）。
     pub fn drop_snap(&mut self, key: SnapKey) -> StoreResult<usize> {
         let s = self
