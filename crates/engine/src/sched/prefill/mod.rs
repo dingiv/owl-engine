@@ -1085,6 +1085,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             // 无数据依赖（各自缓存/设备块），必须 join2 重叠。prefill 的
             // `join2` 已是并发形态，VLM 这一半是漏网。
             let dbg = self.boot.probes.debug;
+            let vision_graph = self.boot.cfg.knobs.vision_graph;
             // 视觉塔是否 TP：TP 档两 rank 必须**同时**跑塔（层内 allreduce
             // 需要双方参与）；非 TP 档保留 peer 权威塔 + 广播的延迟最优路径。
             let vision_tp = self
@@ -1096,73 +1097,99 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
                 .map(|v| v.tower().tp_world())
                 .unwrap_or(1)
                 > 1;
-            let (dev, peer) = (&mut self.device.dev, self.device.peer.as_mut());
-            let [cache0, cache1] = &mut self.device.vlm_cache;
-            let (prep0, prep1) = match peer {
-                None => (
-                    prepare_vlm_rank(
-                        dev,
-                        cache0,
-                        &ids,
-                        &images,
-                        &videos,
-                        &positions,
-                        cached_start,
-                        dbg,
-                        self.boot.cfg.knobs.vision_graph,
-                    )
-                    .await?,
-                    None,
-                ),
-                Some(p) if vision_tp => {
-                    // **TP 塔**：两 rank 各自跑本分片，层内 AR 要求锁步。
-                    // 不能先 await rank0 再 await rank1（rank0 的 AR 会等不到
-                    // rank1 入队，撞 5s 自旋超时）。
-                    let (r0, r1) = crate::utils::join2(
-                        prepare_vlm_rank(
-                            dev,
-                            cache0,
-                            &ids,
-                            &images,
-                            &videos,
-                            &positions,
-                            cached_start,
-                            dbg,
-                            self.boot.cfg.knobs.vision_graph,
+            // 视觉塔是**可重试的纯前向**：`prepare_vlm_rank` 失败时它的临时张量
+            // 已随栈回退释放（只是还缓在 CUDA 默认池里，驱动 free 不会自动涨）。
+            // 先 `relieve_pressure`（排空/trim 池缓存 + 必要时宿主/快照/冷会话收缩）
+            // 再重来，别把一个已经能装下的请求直接回报 `PoolExhausted`。
+            // 只在视觉塔阶段重试：它不推进 turn 的 fed/KV/GDN 状态，重试安全。
+            let mut vlm_tries = 0usize;
+            let (prep0, prep1) = loop {
+                let attempt: Result<_> = async {
+                    let (dev, peer) = (&mut self.device.dev, self.device.peer.as_mut());
+                    let [cache0, cache1] = &mut self.device.vlm_cache;
+                    Ok(match peer {
+                        None => (
+                            prepare_vlm_rank(
+                                dev,
+                                cache0,
+                                &ids,
+                                &images,
+                                &videos,
+                                &positions,
+                                cached_start,
+                                dbg,
+                                vision_graph,
+                            )
+                            .await?,
+                            None,
                         ),
-                        prepare_vlm_rank(
-                            p,
-                            cache1,
-                            &ids,
-                            &images,
-                            &videos,
-                            &positions,
-                            cached_start,
-                            dbg,
-                            self.boot.cfg.knobs.vision_graph,
-                        ),
-                    )
-                    .await;
-                    (r0?, Some(r1?))
+                        Some(p) if vision_tp => {
+                            // **TP 塔**：两 rank 各自跑本分片，层内 AR 要求锁步。
+                            // 不能先 await rank0 再 await rank1（rank0 的 AR 会等不到
+                            // rank1 入队，撞 5s 自旋超时）。
+                            let (r0, r1) = crate::utils::join2(
+                                prepare_vlm_rank(
+                                    dev,
+                                    cache0,
+                                    &ids,
+                                    &images,
+                                    &videos,
+                                    &positions,
+                                    cached_start,
+                                    dbg,
+                                    vision_graph,
+                                ),
+                                prepare_vlm_rank(
+                                    p,
+                                    cache1,
+                                    &ids,
+                                    &images,
+                                    &videos,
+                                    &positions,
+                                    cached_start,
+                                    dbg,
+                                    vision_graph,
+                                ),
+                            )
+                            .await;
+                            (r0?, Some(r1?))
+                        }
+                        Some(p) => {
+                            // **peer 权威塔**：rank1 tower 实测更快（83 vs 192ms），
+                            // 且 rank0 是关键路径。peer 备料后 D2H→H2D 广播 merged；
+                            // rank0 不再跑塔/不再维护图像缓存。
+                            let peer_prep = prepare_vlm_rank(
+                                p,
+                                cache1,
+                                &ids,
+                                &images,
+                                &videos,
+                                &positions,
+                                cached_start,
+                                dbg,
+                                vision_graph,
+                            )
+                            .await?;
+                            let dev_prep = broadcast_vlm_from_peer(dev, p, &peer_prep).await?;
+                            (dev_prep, Some(peer_prep))
+                        }
+                    })
                 }
-                Some(p) => {
-                    // **peer 权威塔**：rank1 tower 实测更快（83 vs 192ms），
-                    // 且 rank0 是关键路径。peer 备料后 D2H→H2D 广播 merged；
-                    // rank0 不再跑塔/不再维护图像缓存。
-                    let peer_prep = prepare_vlm_rank(
-                        p,
-                        cache1,
-                        &ids,
-                        &images,
-                        &videos,
-                        &positions,
-                        cached_start,
-                        dbg,
-                        self.boot.cfg.knobs.vision_graph,
-                    )
-                    .await?;
-                    let dev_prep = broadcast_vlm_from_peer(dev, p, &peer_prep).await?;
-                    (dev_prep, Some(peer_prep))
+                .await;
+                match attempt {
+                    Ok(v) => break v,
+                    Err(e)
+                        if matches!(e, ModelError::PoolExhausted { .. }) && vlm_tries < 2 =>
+                    {
+                        vlm_tries += 1;
+                        owl_shared::log_warn!(
+                            "vlm",
+                            "视觉塔前向显存不足({e}) ⇒ 回收显存池/收缩缓存后重试 {}/2",
+                            vlm_tries
+                        );
+                        self.relieve_pressure().await?;
+                    }
+                    Err(e) => return Err(e),
                 }
             };
             let act = self.ingress.active_turn_mut()?;
