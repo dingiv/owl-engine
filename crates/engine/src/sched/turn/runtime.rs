@@ -617,7 +617,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
         // 的召回点重新产出;不清 = 用旧视图读新会话的块,静默错值)
         self.telemetry.sel.clear_view();
         let t_text = std::time::Instant::now();
-        let mut text = self.boot.tok.decode(&act.out);
+        let mut text = self.boot.tok.decode_keep_special(&act.out);
         // stop 串命中(AGT-06):终了文本较交付给客户端的输出多了一截停止串 ⇒
         // 截回命中位置(char 边界安全,不命中则原样)
         if let Some(n) = act.trim_text_to {

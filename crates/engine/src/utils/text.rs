@@ -6,7 +6,7 @@ use owl_models::tokenizer::Tokenizer;
 /// 全文重解兜底,流式末字符可能延后一笔)
 pub(crate) fn decode_delta(tok: &Tokenizer, out: &[u32], decoded: &mut String) -> String {
     const REPL: &str = "\u{FFFD}";
-    let full = tok.decode(out);
+    let full = tok.decode_keep_special(out);
     let common = decoded
         .as_bytes()
         .iter()

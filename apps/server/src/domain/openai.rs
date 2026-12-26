@@ -601,6 +601,48 @@ impl ChatRequest {
     /// 模板期望 `assistant.tool_calls[].function.arguments` 是**对象**
     /// (Transformers 维护者约定:"need to be dicts not JSON str"),而 OpenAI
     /// 协议传的是 JSON 字符串 ⇒ 渲染前转 dict。附带:空 `tool_calls` 数组剔除
+    /// **清掉历史 assistant reasoning 里残留的工具标记污染**。
+    ///
+    /// 此前流式解码把 `</parameter>` / `</function>` / 半截 `<parameter=...>`
+    /// 漏进 reasoning_content；客户端把它存进历史后，`preserve_thinking=true`
+    /// 会原样渲染回 prompt，模型看到自己的坏格式就会继续模仿 ⇒ 变成稳定复现。
+    /// 这里在渲染前删掉含这些标记的 reasoning 字段（只动历史 assistant 的
+    /// thinking，不改 content/tool_calls），切断自污染回路。
+    pub fn strip_poisoned_reasoning(&mut self) -> usize {
+        const MARKS: [&str; 6] = [
+            "<tool_call>",
+            "</tool_call>",
+            "<function=",
+            "</function>",
+            "<parameter=",
+            "</parameter>",
+        ];
+        fn has(v: &Value) -> bool {
+            match v {
+                Value::String(s) => MARKS.iter().any(|m| s.contains(m)),
+                Value::Array(a) => a.iter().any(has),
+                Value::Object(o) => o.values().any(has),
+                _ => false,
+            }
+        }
+        let mut n = 0usize;
+        for m in self.messages.iter_mut() {
+            if m.get("role").and_then(|r| r.as_str()) != Some("assistant") {
+                continue;
+            }
+            let Some(o) = m.as_object_mut() else { continue };
+            let poisoned = ["reasoning_content", "reasoning"]
+                .iter()
+                .any(|k| o.get(*k).is_some_and(has));
+            if poisoned {
+                o.remove("reasoning_content");
+                o.remove("reasoning");
+                n += 1;
+            }
+        }
+        n
+    }
+
     /// (回到普通 assistant 路径,保持模板分支一致)。
     ///
     /// 实证:本机 0.8B 原版模板遇字符串参数直接抛
@@ -671,35 +713,37 @@ impl ChatRequest {
     /// **模板 kwargs 的唯一组装点**(vLLM `build_chat_params` 同款)。
     ///
     /// OpenAI 面的 `reasoning_effort` 与 Qwen 模板面的 `enable_thinking`
-    /// 是同一个状态的两个入口。只把前者塞进模板而不管后者 ⇒ 模板可能
-    /// 关思考、`ChannelSplitter` 却按默认 true 启动，答案会被整段吞进
-    /// `reasoning_content`。这里在请求层归一化：显式 `enable_thinking`
-    /// 优先；否则 `reasoning_effort` 存在时同步派生。
-    /// `defaults` = `chat_template.toml` 里的变量（2026-11-16 起模板变量
-    /// 不在引擎配置里）；请求 kwargs 覆盖它。
+    /// 是同一个状态的两个入口；Qwen4 原生控制还接受 `chat_template_kwargs.thinking`
+    /// 别名（vLLM `Qwen4Parser` 语义：`thinking` 覆盖 `enable_thinking`）。
+    /// `reasoning_effort=none` 按 vLLM renderer 归一成 `off`（Qwen4 compat
+    /// 模板只认 `xhigh/high/low/off`）。
+    /// `defaults` = `chat_template.toml` 里的变量；请求 kwargs 覆盖它。
     pub fn effective_template_kwargs(&self, defaults: &Map<String, Value>) -> Map<String, Value> {
         let mut kw = defaults.clone();
+        normalize_thinking_kwargs(&mut kw);
+        let req_toggle_present = self.chat_template_kwargs.as_ref().is_some_and(|k| {
+            k.contains_key("thinking") || k.contains_key("enable_thinking")
+        });
         if let Some(req) = &self.chat_template_kwargs {
-            for (k, v) in req {
-                kw.insert(k.clone(), v.clone());
+            let mut req_kw = req.clone();
+            normalize_thinking_kwargs(&mut req_kw);
+            for (k, v) in req_kw {
+                kw.insert(k, v);
             }
         }
-        let req_enable = self
-            .chat_template_kwargs
-            .as_ref()
-            .and_then(|k| k.get("enable_thinking"));
         // 顶层 `think` 是 `enable_thinking` 的**别名**（比档位派生更直接，但不如
-        // `chat_template_kwargs.enable_thinking` 明确）。
+        // `chat_template_kwargs.enable_thinking/thinking` 明确）。
         if let Some(t) = self.think {
-            if req_enable.is_none() {
+            if !req_toggle_present {
                 kw.insert("enable_thinking".into(), json!(t));
             }
         }
         if let Some(e) = &self.reasoning_effort {
-            kw.insert("reasoning_effort".into(), json!(e));
-            // 请求显式 `enable_thinking` / 顶层 `think` 优先；否则由请求档位派生
-            // （覆盖文件里的缺省 —— 请求 > 文件 > 模板自带）。
-            if req_enable.is_none() && self.think.is_none() {
+            let eff = if reasoning_off(e) { "off" } else { e.as_str() };
+            kw.insert("reasoning_effort".into(), json!(eff));
+            // 请求显式 `enable_thinking` / `thinking` / 顶层 `think` 优先；否则由
+            // 请求档位派生（覆盖文件里的缺省 —— 请求 > 文件 > 模板自带）。
+            if !req_toggle_present && self.think.is_none() {
                 kw.insert("enable_thinking".into(), json!(!reasoning_off(e)));
             }
         }
@@ -749,6 +793,24 @@ pub(crate) const SSE_KEEPALIVE_MS: u64 = 1000;
 /// `reasoning_effort` 的关思考词（与快照模板同口径；大小写不敏感）。
 fn reasoning_off(e: &str) -> bool {
     e.eq_ignore_ascii_case("none") || e.eq_ignore_ascii_case("off")
+}
+
+/// 模板 kwargs 归一化（vLLM Qwen4 控制语义）：
+/// - `thinking` 是 `enable_thinking` 的原生别名，且 `thinking` 优先；
+/// - `reasoning_effort=none` → `off`（Qwen4 compat 模板值域只有 xhigh/high/low/off）。
+fn normalize_thinking_kwargs(kw: &mut Map<String, Value>) {
+    if let Some(t) = kw.remove("thinking") {
+        kw.insert("enable_thinking".into(), t);
+    }
+    let effort = kw
+        .get("reasoning_effort")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    if let Some(e) = effort {
+        if e.eq_ignore_ascii_case("none") {
+            kw.insert("reasoning_effort".into(), json!("off"));
+        }
+    }
 }
 
 // ============================================================================
@@ -907,6 +969,8 @@ pub(crate) struct Agg {
     pub(crate) reason: String,
     pub(crate) tools: Vec<(String, String, String)>, // (id, name, arguments)
     pub(crate) seed: u64,
+    /// 本轮是否已向 Text 通道产出过非空正文（流式模式也记账；自动重试判据）
+    pub(crate) saw_text: bool,
 }
 
 impl Agg {

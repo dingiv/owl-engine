@@ -103,7 +103,7 @@ async fn body_tp1(dir: std::path::PathBuf, oa: usize) {
     let mut text = String::new();
     loop {
         match running.pump().await.expect("pump") {
-            TurnEvent::Token { turn: t, delta } if t == turn => text.push_str(&delta),
+            TurnEvent::Token { turn: t, delta, .. } if t == turn => text.push_str(&delta),
             TurnEvent::Completed { turn: t, .. } if t == turn => break,
             TurnEvent::Failed { turn: t, err } => panic!("t{t} 失败: {err}"),
             TurnEvent::Idle => panic!("turn {turn} 队列丢失"),
@@ -208,7 +208,7 @@ fn gpu_qwen4_quality_canary() {
                         let mut text = String::new();
                         loop {
                             match running.pump().await.expect("pump") {
-                                TurnEvent::Token { turn: t, delta } if t == turn => {
+                                TurnEvent::Token { turn: t, delta, .. } if t == turn => {
                                     text.push_str(&delta)
                                 }
                                 TurnEvent::Completed { turn: t, .. } if t == turn => break,
@@ -355,7 +355,7 @@ fn gpu_qwen4_awq_tp1_fp8kv_canary() {
                         let mut text = String::new();
                         loop {
                             match running.pump().await.expect("pump") {
-                                TurnEvent::Token { turn: t, delta } if t == turn => {
+                                TurnEvent::Token { turn: t, delta, .. } if t == turn => {
                                     text.push_str(&delta)
                                 }
                                 TurnEvent::Completed { turn: t, .. } if t == turn => break,
@@ -469,7 +469,7 @@ fn gpu_qwen4_gguf_canary() {
                         let mut t_first = None;
                         loop {
                             match running.pump().await.expect("pump") {
-                                TurnEvent::Token { turn: t, delta } if t == turn => {
+                                TurnEvent::Token { turn: t, delta, .. } if t == turn => {
                                     if t_first.is_none() {
                                         t_first = Some(t1.elapsed().as_secs_f64());
                                     }
@@ -499,7 +499,7 @@ fn gpu_qwen4_gguf_canary() {
                         let mut text = String::new();
                         loop {
                             match running.pump().await.expect("pump") {
-                                TurnEvent::Token { turn: t, delta } if t == turn => {
+                                TurnEvent::Token { turn: t, delta, .. } if t == turn => {
                                     text.push_str(&delta)
                                 }
                                 TurnEvent::Completed { turn: t, .. } if t == turn => break,
@@ -816,7 +816,7 @@ async fn body(dir: std::path::PathBuf, oa: usize, ob: usize) {
         let mut text = String::new();
         loop {
             match running.pump().await.expect("pump") {
-                TurnEvent::Token { turn: t, delta } if t == turn => text.push_str(&delta),
+                TurnEvent::Token { turn: t, delta, .. } if t == turn => text.push_str(&delta),
                 TurnEvent::Completed { turn: t, .. } if t == turn => break,
                 TurnEvent::Failed { turn: t, err } => panic!("t{t} 失败: {err}"),
                 TurnEvent::Idle => panic!("turn {turn} 队列丢失"),
@@ -1139,7 +1139,7 @@ async fn body_vision(dir: std::path::PathBuf, oa: usize, ob: Option<usize>) {
         let mut text = String::new();
         loop {
             match running.pump().await.expect("pump") {
-                TurnEvent::Token { turn, delta } if turn == t => text.push_str(&delta),
+                TurnEvent::Token { turn, delta, .. } if turn == t => text.push_str(&delta),
                 TurnEvent::Completed { turn, .. } if turn == t => break,
                 TurnEvent::Failed { turn, err } => panic!("t{turn} 失败: {err}"),
                 TurnEvent::Idle => panic!("turn {t} 队列丢失"),
@@ -1181,7 +1181,7 @@ async fn body_vision(dir: std::path::PathBuf, oa: usize, ob: Option<usize>) {
         let mut text = String::new();
         loop {
             match running.pump().await.expect("pump") {
-                TurnEvent::Token { turn, delta } if turn == t => text.push_str(&delta),
+                TurnEvent::Token { turn, delta, .. } if turn == t => text.push_str(&delta),
                 TurnEvent::Completed { turn, .. } if turn == t => break,
                 TurnEvent::Failed { turn, err } => panic!("双图 t{turn} 失败: {err}"),
                 TurnEvent::Idle => panic!("双图 turn {t} 队列丢失"),
@@ -1254,7 +1254,7 @@ async fn body_vision(dir: std::path::PathBuf, oa: usize, ob: Option<usize>) {
             let mut text = String::new();
             loop {
                 match running.pump().await.expect("pump") {
-                    TurnEvent::Token { turn, delta } if turn == t => text.push_str(&delta),
+                    TurnEvent::Token { turn, delta, .. } if turn == t => text.push_str(&delta),
                     TurnEvent::Completed { turn, .. } if turn == t => break,
                     TurnEvent::Failed { turn, err } => panic!("空间 t{turn} 失败: {err}"),
                     TurnEvent::Idle => panic!("空间 turn {t} 队列丢失"),
@@ -1290,7 +1290,7 @@ async fn body_vision(dir: std::path::PathBuf, oa: usize, ob: Option<usize>) {
         let mut text = String::new();
         loop {
             match running.pump().await.expect("pump") {
-                TurnEvent::Token { turn, delta } if turn == t => text.push_str(&delta),
+                TurnEvent::Token { turn, delta, .. } if turn == t => text.push_str(&delta),
                 TurnEvent::Completed { turn, .. } if turn == t => break,
                 TurnEvent::Failed { turn, err } => panic!("无图 t{turn} 失败: {err}"),
                 TurnEvent::Idle => panic!("无图 turn {t} 队列丢失"),

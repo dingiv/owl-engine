@@ -24,7 +24,7 @@ use crate::agent_trace::{AgentTrace, OutcomeFacts, ReqFacts, TurnLedger, UsageFa
 use crate::chat_tpl::{ChatTpl, RenderArgs};
 use crate::config::AgentCfg;
 use crate::http;
-use crate::toolcall::{raw_for_log, Chan, ChannelSplitter, Item, ToolSchemas};
+use crate::toolcall::{raw_for_log, Chan, ChannelParser, Item, ToolSchemas};
 use owl_engine::{EngineClient, StreamEvent, TurnEvent, TurnOpts};
 
 // ============================================================================
@@ -154,6 +154,15 @@ pub(crate) async fn chat(
         return http::respond_json(w, 400, &error_json(e)).await;
     }
     let d_parse = t_parse.elapsed();
+    // 切断 preserve_thinking 自污染：历史 assistant thinking 里若残留半截
+    // 工具标记（旧版流式泄漏 / 客户端历史），渲染前直接清掉该 reasoning。
+    let poisoned = req.strip_poisoned_reasoning();
+    if poisoned > 0 {
+        owl_shared::log_warn!(
+            "chat",
+            "历史消息中有 {poisoned} 条 assistant reasoning 含残缺工具标记 ⇒ 已在渲染前清理"
+        );
+    }
     // **纯文本档早拒图**(2026-12-02):不要先做 base64 解码/模板 expand,
     // 更不能让引擎在 submit 才报“无视觉塔”。带图 = 请求能力声明与档位
     // 不匹配,属于 400,且错误要在服务面就可读。
@@ -338,6 +347,10 @@ pub(crate) async fn chat(
         videos,
     };
     let t_submit = std::time::Instant::now();
+    // 自动重试（见下）：原 prompt / opts 留一份，仅在「空思考自停 / 畸形工具块」
+    // 这种零正文零工具结果的失败轮重用；正常路径只多一次 clone。
+    let retry_prompt = prompt.clone();
+    let retry_opts = chat_opts.clone();
     if tx
         .chat(session, prompt, max_new, chat_opts, sink_tx)
         .await
@@ -351,7 +364,7 @@ pub(crate) async fn chat(
     let mut usage = Usage::default();
     // 预算被夹紧 ⇒ 响应头如实带出（`X-Owl-Max-New`；非私有 body 字段）
     let mut clamped_max_new: Option<usize> = None;
-    let turn = match sink_rx.recv().await {
+    let mut turn = match sink_rx.recv().await {
         Some(StreamEvent::Accepted {
             session: accepted_session,
             turn,
@@ -417,14 +430,13 @@ pub(crate) async fn chat(
     };
 
     let id = completion_id();
-    let mut splitter = ChannelSplitter::new(
-        thinking,
-        ToolSchemas::from_tools(req.tools.as_deref().unwrap_or(&[])),
-    )
-    // 工具解析**恒开**（2026-11-16 认领 `[server] parse_tool_calls`：
-    // 没有生产档关过它；唯一用途是"工具标记按普通文本放行"的诊断臂，
-    // 该需求由 `/debug/agent` 的结构轨迹覆盖。旧键已删 = 旧档里写它会被拒）。
-    .with_tool_parsing(true);
+    let schemas = ToolSchemas::from_tools(req.tools.as_deref().unwrap_or(&[]));
+    let mut splitter: Box<dyn ChannelParser> = agent.tool_parser.build(thinking, schemas);
+    owl_shared::log_debug!(
+        "chat",
+        "三通道解析器:{} (thinking={thinking})",
+        splitter.name()
+    );
     let mut acc = Agg {
         seed: unix().as_nanos() as u64,
         ..Default::default()
@@ -493,6 +505,8 @@ pub(crate) async fn chat(
     // 整段 prefill 白跑完**(真机:前端在 100k prompt 的 prefill 中断开,引擎仍
     // 跑满 50s)。这里按周期写一帧 SSE **注释**(`: keepalive`;解析器按规范忽略),
     // 写失败 = 连接已死 ⇒ 立刻弃流 + 弃置 turn。
+    let mut attempts_left: usize = 2;
+    let mut retry_count: usize = 0;
     let ka_wait = std::time::Duration::from_millis(SSE_KEEPALIVE_MS);
     let mut ka_at = if mode == ReplyMode::Stream {
         Some(tokio::time::Instant::now() + ka_wait)
@@ -565,10 +579,14 @@ pub(crate) async fn chat(
             ka_at = Some(tokio::time::Instant::now() + ka_wait);
         }
         match next {
-            Some(StreamEvent::Turn(TurnEvent::Token { delta, .. })) => {
+            Some(StreamEvent::Turn(TurnEvent::Token { delta, control, .. })) => {
                 usage.completion += 1;
                 led.first_token(); // TTFT(幂等)
-                let items = splitter.push(&delta);
+                let items = if control {
+                    splitter.push_control(&delta)
+                } else {
+                    splitter.push(&delta)
+                };
                 emit!(items);
             }
             // Prefill 进度帧(末笔 total = prompt token 数,入 usage)
@@ -598,6 +616,114 @@ pub(crate) async fn chat(
             })) => {
                 let items = splitter.finish();
                 emit!(items);
+                // **空思考自停 / 畸形工具块自动重试**：模型偶尔在 `` 之前
+                // 吐出半截工具标记后直接 EOS（流式上只看到 reasoning_content，
+                // 正文/工具全空，客户端于是终止）。随机采样重试同一请求通常
+                // 即可恢复；只在「零正文 + 零工具 + 未闭合思考或工具协议错」
+                // 时重试，最多 2 次，且不向客户端发 stop（保留同一 SSE 轮）。
+                let bad_finish = matches!(finish, owl_engine::turn::FinishReason::Stop)
+                    && splitter.tool_calls() == 0
+                    && !acc.saw_text
+                    && (splitter.unclosed_think()
+                        || protocol_error.is_some()
+                        || splitter.reasoning_steps() > 0);
+                if bad_finish && attempts_left > 0 {
+                    attempts_left -= 1;
+                    retry_count += 1;
+                    owl_shared::log_warn!(
+                        "chat",
+                        "turn {:?} 异常空轮(finish=stop;tools=0;content=0;think_unclosed={};malformed={}) ⇒ 自动重试 {}/{}（丢弃本轮 reasoning={}tokens）",
+                        turn.map(|(_, t)| t),
+                        splitter.unclosed_think(),
+                        splitter.malformed(),
+                        retry_count,
+                        retry_count + attempts_left,
+                        splitter.reasoning_steps(),
+                    );
+                    splitter = agent.tool_parser.build(
+                        thinking,
+                        ToolSchemas::from_tools(req.tools.as_deref().unwrap_or(&[])),
+                    );
+                    protocol_error = None;
+                    acc.saw_text = false;
+                    acc.reason.clear();
+                    let (new_tx, mut new_rx) = mpsc::channel::<StreamEvent>(SINK_CAPACITY);
+                    if tx
+                        .chat(session, retry_prompt.clone(), max_new, retry_opts.clone(), new_tx)
+                        .await
+                        .is_err()
+                    {
+                        let msg = "引擎退役(自动重试提交失败)";
+                        return match mode {
+                            ReplyMode::Stream => {
+                                let _ = http::sse_data(w, &error_json(msg).to_string()).await;
+                                let _ = http::sse_data(w, "[DONE]").await;
+                                let _ = http::sse_end(w).await;
+                                Ok(())
+                            }
+                            ReplyMode::Aggregate => {
+                                http::respond_json(w, 503, &error_json(msg)).await
+                            }
+                        };
+                    }
+                    let first = new_rx.recv().await;
+                    match first {
+                        Some(StreamEvent::Accepted {
+                            session: s2,
+                            turn: t2,
+                            prompt_tokens,
+                            cached_tokens,
+                            max_new: m2,
+                        }) => {
+                            session = Some(s2);
+                            usage.prompt = prompt_tokens;
+                            usage.cached = cached_tokens;
+                            if m2 < req.max_new(agent).0 {
+                                clamped_max_new = Some(m2);
+                            }
+                            turn = Some((s2, t2));
+                            sink_rx = new_rx;
+                            owl_shared::log_info!(
+                                "chat",
+                                "自动重试受理 session {s2:#x} turn {t2}(prompt={prompt_tokens};cached={cached_tokens})"
+                            );
+                            ka_at = if mode == ReplyMode::Stream {
+                                Some(tokio::time::Instant::now() + ka_wait)
+                            } else {
+                                None
+                            };
+                            continue;
+                        }
+                        Some(StreamEvent::Rejected { err }) => {
+                            let msg = format!("自动重试被拒:{}", err.message());
+                            return match mode {
+                                ReplyMode::Stream => {
+                                    let _ = http::sse_data(w, &error_json(&msg).to_string()).await;
+                                    let _ = http::sse_data(w, "[DONE]").await;
+                                    let _ = http::sse_end(w).await;
+                                    Ok(())
+                                }
+                                ReplyMode::Aggregate => {
+                                    http::respond_json(w, 400, &error_json(&msg)).await
+                                }
+                            };
+                        }
+                        _ => {
+                            let msg = "引擎退役(自动重试未受理)";
+                            return match mode {
+                                ReplyMode::Stream => {
+                                    let _ = http::sse_data(w, &error_json(msg).to_string()).await;
+                                    let _ = http::sse_data(w, "[DONE]").await;
+                                    let _ = http::sse_end(w).await;
+                                    Ok(())
+                                }
+                                ReplyMode::Aggregate => {
+                                    http::respond_json(w, 503, &error_json(msg)).await
+                                }
+                            };
+                        }
+                    }
+                }
                 // **部分可救**(2026-10-31):协议错误只在"一个调用都没拿到"时才
                 // 让整轮失败。已有合法调用 ⇒ 照常返回,畸形块只留 WARN ——
                 // 把整轮换成错误会让客户端拿同一上下文重放(模型原地复读)。
@@ -1045,14 +1171,24 @@ async fn emit_items<W: tokio::io::AsyncWrite + Unpin>(
                     }
                     let delta = match chan {
                         Chan::Think => json!({"reasoning_content": text}),
-                        Chan::Text => json!({"content": text}),
+                        Chan::Text => {
+                            if !text.is_empty() {
+                                acc.saw_text = true;
+                            }
+                            json!({"content": text})
+                        }
                     };
                     let chunk = chunk_json(id, model, delta, None);
                     http::sse_data(w, &chunk.to_string()).await?;
                 } else {
                     match chan {
                         Chan::Think => acc.reason.push_str(&text),
-                        Chan::Text => acc.text.push_str(&text),
+                        Chan::Text => {
+                            if !text.is_empty() {
+                                acc.saw_text = true;
+                            }
+                            acc.text.push_str(&text);
+                        }
                     }
                 }
             }
@@ -1517,7 +1653,11 @@ mod tests {
             "reasoning_effort": "none"}))
         .expect("parse");
         let kw = r.effective_template_kwargs(&none);
-        assert_eq!(kw.get("reasoning_effort"), Some(&json!("none")));
+        assert_eq!(
+            kw.get("reasoning_effort"),
+            Some(&json!("off")),
+            "vLLM renderer 同款：none 归一成 Qwen4 模板认得的 off"
+        );
         assert_eq!(kw.get("enable_thinking"), Some(&json!(false)));
         let r: ChatRequest = serde_json::from_value(json!({
             "messages":[{"role":"user","content":"x"}],
@@ -1543,7 +1683,7 @@ mod tests {
         assert_eq!(
             r.effective_template_kwargs(&file_high)
                 .get("reasoning_effort"),
-            Some(&json!("none")),
+            Some(&json!("off")),
             "请求里的 reasoning_effort 覆盖文件值"
         );
         assert_eq!(
@@ -1551,6 +1691,27 @@ mod tests {
                 .get("enable_thinking"),
             Some(&json!(true)),
             "请求显式 enable_thinking 覆盖文件"
+        );
+
+        // Qwen4 原生控制：chat_template_kwargs.thinking 是 enable_thinking 别名，
+        // 且 thinking 优先于 enable_thinking（vLLM Qwen4Parser/Renderer 同口径）。
+        let r: ChatRequest = serde_json::from_value(json!({
+            "messages":[{"role":"user","content":"x"}],
+            "chat_template_kwargs": {"thinking": false}}))
+        .expect("parse");
+        assert!(!r.enable_thinking(&none, false), "thinking=false 应关思考");
+        let kw = r.effective_template_kwargs(&none);
+        assert!(kw.get("thinking").is_none(), "别名归一到 enable_thinking 后移除");
+        assert_eq!(kw.get("enable_thinking"), Some(&json!(false)));
+
+        let r: ChatRequest = serde_json::from_value(json!({
+            "messages":[{"role":"user","content":"x"}],
+            "chat_template_kwargs": {"thinking": false, "enable_thinking": true}}))
+        .expect("parse");
+        assert!(!r.enable_thinking(&none, false), "thinking 优先于 enable_thinking");
+        assert_eq!(
+            r.effective_template_kwargs(&none).get("enable_thinking"),
+            Some(&json!(false))
         );
 
         // [agent] 定制上限生效(配置面唯一旋钮)

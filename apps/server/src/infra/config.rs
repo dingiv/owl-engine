@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 pub use owl_shared::config::ModelFormat;
 use owl_shared::config::{OwlConfig, ResolvedConfig, SpecDraft};
 
+use crate::toolcall::ParserKind;
+
 // ── app 面缺省(总账外的 server 组装缺省;R2 命名常量)──
 const DEFAULT_MODEL_DIR: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -240,6 +242,8 @@ pub(crate) const HELP: &str = "用法: server -p <profile_path> [CONFIG] [选项
 pub struct AgentCfg {
     /// 模板路径覆盖(None = 模型快照 `<model.path>/chat_template.jinja`)
     pub template_path: Option<String>,
+    /// 三通道解析器实现（Qwen4/Agent-Venus → Qwen4Parser，其余 → Qwen3Parser）
+    pub tool_parser: ParserKind,
     /// 单请求生成上限（未带 `max_tokens` 时默认用它；给了则 min）
     pub max_generation_length: usize,
     /// **非思考模式的采样预设**（`[sampling.non_thinking]`；None = 与
@@ -278,6 +282,11 @@ impl AgentCfg {
                 .template_path
                 .clone()
                 .filter(|s| !s.trim().is_empty()),
+            tool_parser: if cfg.model.format == ModelFormat::Qwen4 || cfg.model.qwen4_ple {
+                ParserKind::Qwen4
+            } else {
+                ParserKind::Qwen3
+            },
             queue_wait_ms: match cfg.runtime.parse_admission_on_full() {
                 Ok(owl_shared::config::AdmissionOnFullCfg::Reject) => None,
                 Ok(owl_shared::config::AdmissionOnFullCfg::Queue { max_wait_ms }) => {

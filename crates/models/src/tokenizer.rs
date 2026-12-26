@@ -78,6 +78,9 @@ pub struct Tokenizer {
     protocol: Option<Protocol>,
     /// 终止 token 族(由注入的特殊 token 名解析;生成循环遇任一即停)
     eos_ids: Vec<u32>,
+    /// tokenizer 声明为 special 的 added token id 集（用于流式 parser 区分
+    /// 真控制符与普通文本里拼出的同名标记）
+    special_ids: std::collections::HashSet<u32>,
     fmt: ChatFormat,
     /// **上一份 prompt 的编码缓存**（2026-11-26）：GUI agent 每轮重发全量
     /// 历史，73k prompt 全量 encode 约 80ms。只在**同一 tokenizer 实例**内
@@ -100,11 +103,13 @@ impl Tokenizer {
     /// **名**(`eos_tokens` ⇒ 查表得 id),GGUF 盘上直接给 **id**
     /// (`tokenizer.ggml.eos_token_id`)—— 同一条事实的两个来源,不重复解析。
     pub fn from_parts(inner: tokenizers::Tokenizer, eos_ids: Vec<u32>, fmt: ChatFormat) -> Self {
+        let special_ids = added_special_ids(&inner);
         Self {
             inner,
             data: None,
             protocol: None,
             eos_ids,
+            special_ids,
             fmt,
             prefix_cache: Mutex::new(None),
         }
@@ -131,11 +136,13 @@ impl Tokenizer {
                 None
             }
         };
+        let special_ids = added_special_ids(&inner);
         Ok(Self {
             inner,
             data,
             protocol: None,
             eos_ids,
+            special_ids,
             fmt: spec.chat.clone(),
             prefix_cache: Mutex::new(None),
         })
@@ -299,12 +306,30 @@ impl Tokenizer {
         })
     }
 
+    /// **生成流/终态解码（保留协议特殊 token）**。
+    /// `` / `<tool_call>` / `</tool_call>` 是
+    /// tokenizer 的 `special=true` added token；`decode(ids, true)` 会把它们
+    /// 整段吞掉 ⇒ 服务端三通道解析器看不到 `</think>`（正文全落进
+    /// reasoning_content、content 为空）、也看不到 `<tool_call>` 壳。
+    /// 这条必须走 `skip_special_tokens=false`，协议标记原样交给上层解析。
+    pub fn decode_keep_special(&self, ids: &[u32]) -> String {
+        self.inner.decode(ids, false).unwrap_or_else(|e| {
+            owl_shared::log_warn!("tok", "decode(keep special) 失败({e});回退空串");
+            String::new()
+        })
+    }
+
     /// **prompt 是否已是完整 chat 模板文本**（服务层先渲染模板、再交引擎）。
     ///
     /// 判据用本模型 `ChatFormat` 的 `im_open`，与家族声明同源；
     /// 不按 Qwen 专用标记硬编码（非 Qwen 模板会被二次 `chat_wrap`）。
     pub fn is_chat_rendered(&self, text: &str) -> bool {
         text.contains(&self.fmt.im_open) || text.contains(&self.fmt.assistant_open)
+    }
+
+    /// 该 token id 是否 tokenizer 声明的 special/added 控制 token。
+    pub fn is_special_token(&self, id: u32) -> bool {
+        self.special_ids.contains(&id)
     }
 
     /// 终止 token 判定(生成循环停机条件)
@@ -408,6 +433,15 @@ mod prefix_cache_tests {
         let text = "abcXYZ";
         assert!(pick_prefix_cut(prev, &offsets, text).is_none());
     }
+}
+
+fn added_special_ids(inner: &tokenizers::Tokenizer) -> std::collections::HashSet<u32> {
+    inner
+        .get_added_tokens_decoder()
+        .into_iter()
+        .filter(|(_, t)| t.special)
+        .map(|(id, _)| id)
+        .collect()
 }
 
 /// 构造**数据段编码器**：同一份 tokenizer.json 去掉 `added_tokens`（与

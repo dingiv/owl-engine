@@ -633,6 +633,7 @@ mod tests {
         TurnEvent::Token {
             turn,
             delta: "x".into(),
+            control: false,
         }
     }
 

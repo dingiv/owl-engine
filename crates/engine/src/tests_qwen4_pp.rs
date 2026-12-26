@@ -178,7 +178,7 @@ async fn run_turn<D: DeviceClient>(
     let mut text = String::new();
     loop {
         match e.pump().await.expect("pump") {
-            TurnEvent::Token { turn: t, delta } if t == turn => text.push_str(&delta),
+            TurnEvent::Token { turn: t, delta, .. } if t == turn => text.push_str(&delta),
             TurnEvent::Completed {
                 turn: t,
                 text: full,

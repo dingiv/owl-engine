@@ -54,7 +54,7 @@ async fn main() {
                     eprintln!("[gen] t{turn} prefill {fed}/{total}");
                 }
             }
-            TurnEvent::Token { turn, delta } => {
+            TurnEvent::Token { turn, delta, .. } => {
                 print!("[t{turn}]{delta}");
                 use std::io::Write;
                 std::io::stdout().flush().ok();

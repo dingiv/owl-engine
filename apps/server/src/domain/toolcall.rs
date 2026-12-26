@@ -16,7 +16,7 @@
 //! ## 起始状态
 //! 模板的 assistant 起手已经写进了 `<think>`(**思考开块在 prompt 里**,
 //! 不在生成流里)⇒ 开思考时解析器必须**从 Think 态起步**,关思考时从 Text 态
-//! 起步(见 [`ChannelSplitter::new`])。
+//! 起步(见 [`Qwen3Parser::new`])。
 //!
 //! ## ⚠️ 标记字面量必须与快照模板一致
 //! 标记是**模板资产的字面量**(本机 27B 快照写出 `<think>`/`</think>`,
@@ -344,8 +344,47 @@ pub(crate) fn raw_for_log(s: &str) -> String {
     format!("{}…(+{}B)", &s[..cut], s.len() - cut)
 }
 
-/// 三通道解析器(有状态;每 turn 新建)
-pub struct ChannelSplitter {
+/// 可插拔的三通道解析器契约（每 turn 新建一个有状态实例）。
+///
+/// `push` 处理普通解码文本；`push_control` 处理由 tokenizer special/control
+/// token 产生的增量。Qwen3 沿用纯文本解析（两者等价），Qwen4 按 vLLM qwen4
+/// 语义只让真实 control token 触发思考/工具边界。
+pub trait ChannelParser: Send {
+    fn push(&mut self, chunk: &str) -> Vec<Item>;
+    fn push_control(&mut self, chunk: &str) -> Vec<Item> {
+        self.push(chunk)
+    }
+    fn finish(&mut self) -> Vec<Item>;
+    fn tool_calls(&self) -> usize;
+    fn strays(&self) -> usize;
+    fn reasoning_steps(&self) -> usize;
+    fn structural_trace(&self) -> Vec<String>;
+    fn malformed(&self) -> usize;
+    fn unclosed_think(&self) -> bool;
+    fn name(&self) -> &'static str;
+}
+
+/// 模型家族 → 解析器实现类（配置面自动推导；显式枚举便于测试/扩展）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ParserKind {
+    /// Qwen3 / Qwen3.8 等：沿用历史宽松文本解析（裸 function、Anthropic 壳、近失修复）
+    #[default]
+    Qwen3,
+    /// Qwen4 / Agent-Venus：vLLM qwen4 同款严格协议（control token 边界 + XML 工具体）
+    Qwen4,
+}
+
+impl ParserKind {
+    pub fn build(self, start_in_think: bool, schemas: ToolSchemas) -> Box<dyn ChannelParser> {
+        match self {
+            Self::Qwen3 => Box::new(Qwen3Parser::new(start_in_think, schemas)),
+            Self::Qwen4 => Box::new(Qwen4Parser::new(start_in_think, schemas)),
+        }
+    }
+}
+
+/// Qwen3 / Qwen3.8 三通道解析器（有状态;每 turn 新建）
+pub struct Qwen3Parser {
     state: State,
     buf: String,
     schemas: ToolSchemas,
@@ -386,7 +425,7 @@ pub struct ChannelSplitter {
     swallow_lf: u8,
 }
 
-impl ChannelSplitter {
+impl Qwen3Parser {
     /// `start_in_think` = 请求是否开了思考(模板预填了 `<thinking>` ⇒ 生成流
     /// 从思考段中间起步,见模块头)
     pub fn new(start_in_think: bool, schemas: ToolSchemas) -> Self {
@@ -411,6 +450,7 @@ impl ChannelSplitter {
 
     /// 关工具块解析(单测/诊断用):工具标记不再进工具通道,而是**按普通
     /// 文本放行**。思考通道不受影响。产品面不暴露这个开关(2026-11-16)。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn with_tool_parsing(mut self, on: bool) -> Self {
         self.tool_on = on;
         self
@@ -472,6 +512,11 @@ impl ChannelSplitter {
     /// 畸形工具块计数(诊断面;非零 = 上限层值得一条日志,已有)
     pub fn malformed(&self) -> usize {
         self.malformed
+    }
+
+    /// 生成结束时仍停在 Think 态（未产出/未识别到 `</think>`，正文未开通道）
+    pub fn unclosed_think(&self) -> bool {
+        self.state == State::Think
     }
 
     /// 记一条结构事件(满即计数,不静默丢)
@@ -978,6 +1023,397 @@ impl ChannelSplitter {
             }
         }
     }
+}
+
+impl ChannelParser for Qwen3Parser {
+    fn push(&mut self, chunk: &str) -> Vec<Item> {
+        Qwen3Parser::push(self, chunk)
+    }
+    fn finish(&mut self) -> Vec<Item> {
+        Qwen3Parser::finish(self)
+    }
+    fn tool_calls(&self) -> usize {
+        self.tool_calls()
+    }
+    fn strays(&self) -> usize {
+        self.strays()
+    }
+    fn reasoning_steps(&self) -> usize {
+        self.reasoning_steps()
+    }
+    fn structural_trace(&self) -> Vec<String> {
+        self.structural_trace()
+    }
+    fn malformed(&self) -> usize {
+        self.malformed()
+    }
+    fn unclosed_think(&self) -> bool {
+        self.unclosed_think()
+    }
+    fn name(&self) -> &'static str {
+        "qwen3"
+    }
+}
+
+/// Qwen4 / Agent-Venus 严格解析器。
+///
+/// 与 Qwen3Parser 的差别（对齐 vLLM `Qwen4Parser`）：
+/// - 思考/工具边界只认 tokenizer 实际产出的 control token（经 `push_control`
+///   传入）；普通文本里拼出的 `<tool_call>` / `` 仍是字面 content；
+/// - 删掉裸 `<function=`、Anthropic `<function_calls>`、JSON 工具体、
+///   loose 参数修复等历史兼容分支；
+/// - 思考标记只认主形态 `` / ``（不认 `<thinking>`/`<thought>` 别名）。
+
+const QWEN4_CONTROL_MARKERS: [&str; 4] = [
+    MARK_THINK_OPEN,
+    MARK_THINK_CLOSE,
+    MARK_TOOL_OPEN,
+    MARK_TOOL_CLOSE,
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Q4State {
+    Text,
+    Think,
+    Tool,
+}
+
+fn q4_state_name(s: Q4State) -> &'static str {
+    match s {
+        Q4State::Text => "text",
+        Q4State::Think => "think",
+        Q4State::Tool => "tool",
+    }
+}
+
+pub struct Qwen4Parser {
+    state: Q4State,
+    schemas: ToolSchemas,
+    tool_buf: String,
+    tool_index: usize,
+    reasoning: usize,
+    strays: usize,
+    malformed: usize,
+    trace: Vec<StructEvent>,
+    trace_dropped: usize,
+}
+
+impl Qwen4Parser {
+    pub fn new(start_in_think: bool, schemas: ToolSchemas) -> Self {
+        Self {
+            state: if start_in_think {
+                Q4State::Think
+            } else {
+                Q4State::Text
+            },
+            schemas,
+            tool_buf: String::new(),
+            tool_index: 0,
+            reasoning: 0,
+            strays: 0,
+            malformed: 0,
+            trace: Vec::new(),
+            trace_dropped: 0,
+        }
+    }
+
+    fn trace_event(&mut self, e: StructEvent) {
+        if self.trace.len() < TRACE_CAP {
+            self.trace.push(e);
+        } else {
+            self.trace_dropped += 1;
+        }
+    }
+
+    fn set_state(&mut self, to: Q4State) {
+        let from = self.state;
+        if from != to {
+            self.trace_event(StructEvent::State {
+                from: q4_state_name(from),
+                to: q4_state_name(to),
+            });
+            self.state = to;
+        }
+    }
+
+    fn malformed_item(&mut self, kind: &'static str, raw: String) -> Item {
+        self.trace_event(StructEvent::Malformed {
+            kind,
+            bytes: raw.len(),
+        });
+        self.malformed += 1;
+        Item::Malformed { kind, raw }
+    }
+
+    fn emit_plain(&mut self, text: &str) -> Vec<Item> {
+        if text.is_empty() {
+            return Vec::new();
+        }
+        match self.state {
+            Q4State::Think => vec![Item::Delta {
+                chan: Chan::Think,
+                text: text.to_string(),
+            }],
+            Q4State::Text => vec![Item::Delta {
+                chan: Chan::Text,
+                text: text.to_string(),
+            }],
+            Q4State::Tool => {
+                self.tool_buf.push_str(text);
+                if self.tool_buf.len() > MAX_TOOL_BYTES {
+                    let raw = std::mem::take(&mut self.tool_buf);
+                    self.set_state(Q4State::Text);
+                    vec![self.malformed_item("tool_call_overflow", raw)]
+                } else {
+                    Vec::new()
+                }
+            }
+        }
+    }
+
+    fn emit_tool_calls(&mut self, body: &str) -> Vec<Item> {
+        match parse_qwen4_tool_body(body, &self.schemas) {
+            Ok(calls) => {
+                let mut out = Vec::with_capacity(calls.len());
+                for (name, arguments) in calls {
+                    let index = self.tool_index;
+                    self.tool_index += 1;
+                    self.trace_event(StructEvent::Tool {
+                        index,
+                        name: name.clone(),
+                        arg_bytes: arguments.len(),
+                    });
+                    out.push(Item::ToolCall {
+                        index,
+                        name,
+                        arguments,
+                    });
+                }
+                out
+            }
+            Err(kind) => vec![self.malformed_item(kind, body.to_string())],
+        }
+    }
+
+    fn on_control(&mut self, marker: &'static str) -> Vec<Item> {
+        match (self.state, marker) {
+            (Q4State::Think, MARK_THINK_OPEN) => Vec::new(),
+            (Q4State::Think, MARK_THINK_CLOSE) => {
+                self.set_state(Q4State::Text);
+                Vec::new()
+            }
+            (Q4State::Text, MARK_THINK_CLOSE) => {
+                self.strays += 1;
+                self.trace_event(StructEvent::Stray(MARK_THINK_CLOSE));
+                Vec::new()
+            }
+            (Q4State::Text, MARK_THINK_OPEN) => {
+                // vLLM Qwen4 的 CONTENT 没有 THINK_START 迁移 ⇒ 控制符按文本发出
+                vec![Item::Delta {
+                    chan: Chan::Text,
+                    text: MARK_THINK_OPEN.to_string(),
+                }]
+            }
+            (Q4State::Text | Q4State::Think, MARK_TOOL_OPEN) => {
+                self.set_state(Q4State::Tool);
+                self.tool_buf.clear();
+                Vec::new()
+            }
+            (Q4State::Tool, MARK_TOOL_CLOSE) => {
+                let body = std::mem::take(&mut self.tool_buf);
+                self.set_state(Q4State::Text);
+                self.emit_tool_calls(&body)
+            }
+            (Q4State::Tool, _) => {
+                self.tool_buf.push_str(marker);
+                Vec::new()
+            }
+            _ => {
+                self.strays += 1;
+                self.trace_event(StructEvent::Stray(marker));
+                Vec::new()
+            }
+        }
+    }
+}
+
+impl ChannelParser for Qwen4Parser {
+    fn push(&mut self, chunk: &str) -> Vec<Item> {
+        if self.state == Q4State::Think {
+            self.reasoning += 1;
+        }
+        self.emit_plain(chunk)
+    }
+
+    fn push_control(&mut self, chunk: &str) -> Vec<Item> {
+        if self.state == Q4State::Think {
+            self.reasoning += 1;
+        }
+        if let Some((prefix, marker)) = QWEN4_CONTROL_MARKERS
+            .iter()
+            .filter_map(|m| chunk.strip_suffix(m).map(|p| (p, *m)))
+            .max_by_key(|(_, m)| m.len())
+        {
+            let mut out = self.emit_plain(prefix);
+            out.extend(self.on_control(marker));
+            out
+        } else {
+            self.emit_plain(chunk)
+        }
+    }
+
+    fn finish(&mut self) -> Vec<Item> {
+        let mut out = Vec::new();
+        if self.state == Q4State::Tool {
+            let body = std::mem::take(&mut self.tool_buf);
+            self.set_state(Q4State::Text);
+            if qwen4_body_complete(&body) {
+                let items = self.emit_tool_calls(&body);
+                if items.iter().any(|i| matches!(i, Item::ToolCall { .. })) {
+                    let name = items
+                        .iter()
+                        .find_map(|i| match i {
+                            Item::ToolCall { name, .. } => Some(name.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_default();
+                    self.trace_event(StructEvent::Repair {
+                        tool: name,
+                        kind: "missing_tool_call_close",
+                    });
+                    out.extend(items);
+                } else {
+                    out.extend(items);
+                }
+            } else {
+                out.push(self.malformed_item("tool_call_unclosed", body));
+            }
+        }
+        self.trace_event(StructEvent::Finish {
+            state: q4_state_name(self.state),
+            held_bytes: self.tool_buf.len(),
+        });
+        out
+    }
+
+    fn tool_calls(&self) -> usize {
+        self.tool_index
+    }
+
+    fn strays(&self) -> usize {
+        self.strays
+    }
+
+    fn reasoning_steps(&self) -> usize {
+        self.reasoning
+    }
+
+    fn structural_trace(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.trace.iter().map(StructEvent::line).collect();
+        if self.trace_dropped > 0 {
+            out.push(format!("…(+{} dropped)", self.trace_dropped));
+        }
+        out
+    }
+
+    fn malformed(&self) -> usize {
+        self.malformed
+    }
+
+    fn unclosed_think(&self) -> bool {
+        self.state == Q4State::Think
+    }
+
+    fn name(&self) -> &'static str {
+        "qwen4"
+    }
+}
+
+/// Qwen4 `finish` 的缺 `</tool_call>` 抢救判据：体本身完整（函数与参数开闭配平）。
+fn qwen4_body_complete(body: &str) -> bool {
+    let t = body.trim();
+    let fo = t.matches("<function=").count();
+    let fc = t.matches(MARK_FUNCTION_CLOSE).count();
+    let po = t.matches("<parameter").count();
+    let pc = t.matches("</parameter>").count();
+    fo > 0 && fo == fc && po == pc
+}
+
+/// 严格 Qwen4 工具体：只接 XML `<function=NAME>/<parameter=K>V</parameter>`。
+fn parse_qwen4_tool_body(
+    body: &str,
+    schemas: &ToolSchemas,
+) -> Result<Vec<(String, String)>, &'static str> {
+    let mut calls = Vec::new();
+    let mut at = 0usize;
+    while let Some(rel) = body[at..].find("<function=") {
+        let start = at + rel;
+        if !body[at..start].chars().all(|c| c.is_ascii_whitespace()) {
+            return Err("tool_call_unexpected_text");
+        }
+        let close_rel = body[start..]
+            .find(MARK_FUNCTION_CLOSE)
+            .ok_or("tool_call_unclosed_function")?;
+        let end = start + close_rel + MARK_FUNCTION_CLOSE.len();
+        calls.push(parse_qwen4_xml_call(&body[start..end], schemas)?);
+        at = end;
+    }
+    if !body[at..].chars().all(|c| c.is_ascii_whitespace()) {
+        return Err("tool_call_unexpected_text");
+    }
+    if calls.is_empty() {
+        return Err("tool_call_no_function");
+    }
+    Ok(calls)
+}
+
+fn parse_qwen4_xml_call(
+    block: &str,
+    schemas: &ToolSchemas,
+) -> Result<(String, String), &'static str> {
+    let rest = block
+        .strip_prefix("<function=")
+        .ok_or("tool_call_no_function")?;
+    let gt = rest.find('>').ok_or("tool_call_no_function")?;
+    let name = rest[..gt].trim();
+    if name.is_empty() {
+        return Err("tool_call_empty_name");
+    }
+    let inner = rest[gt + 1..]
+        .strip_suffix(MARK_FUNCTION_CLOSE)
+        .ok_or("tool_call_unclosed_function")?;
+    let mut obj = Map::new();
+    let mut pos = 0usize;
+    while let Some(op) = find_param_open(inner, pos) {
+        let close = find_param_close(inner, op.value_start);
+        let next = find_param_open(inner, op.value_start).map(|n| n.tag_start);
+        let (val_end, next_pos) = match (close, next) {
+            (Some((e, x)), None) => (e, x),
+            (Some((e, x)), Some(f)) => {
+                if e <= f {
+                    (e, x)
+                } else {
+                    (f, f)
+                }
+            }
+            (None, Some(f)) => (f, f),
+            (None, None) => break,
+        };
+        let mut val = &inner[op.value_start..val_end];
+        if let Some(v) = val.strip_prefix('\n') {
+            val = v;
+        }
+        if let Some(v) = val.strip_suffix('\n') {
+            val = v;
+        }
+        if !op.name.is_empty() {
+            obj.insert(op.name.clone(), schemas.coerce(name, &op.name, val));
+        }
+        pos = next_pos;
+    }
+    let args = serde_json::to_string(&Json::Object(obj))
+        .map_err(|_| "tool_call_args_unserializable")?;
+    Ok((name.to_string(), args))
 }
 
 /// 解析 Anthropic/Claude wrapper 内的一个或多个 `<invoke>`。
@@ -1992,7 +2428,7 @@ mod tests {
     /// 单块:思考 → 正文 → 工具调用(模板默认 xml 格式)
     #[test]
     fn one_shot_xml() {
-        let mut s = ChannelSplitter::new(true, tools());
+        let mut s = Qwen3Parser::new(true, tools());
         let items = s.push(
             "我需要先看目录。\n</think>\n\n好的,我来执行。\n<tool_call>\n<function=bash>\n<parameter=command>\nls -la\n</parameter>\n<parameter=timeout>\n30\n</parameter>\n<parameter=background>\ntrue\n</parameter>\n</function>\n</tool_call>",
         );
@@ -2020,7 +2456,7 @@ mod tests {
     #[test]
     fn char_by_char() {
         let src = "想一下</think>答案<tool_call>\n<function=bash>\n<parameter=command>\necho hi\n</parameter>\n</function>\n</tool_call>";
-        let mut s = ChannelSplitter::new(true, tools());
+        let mut s = Qwen3Parser::new(true, tools());
         let mut items = Vec::new();
         for ch in src.chars() {
             let mut b = [0u8; 4];
@@ -2059,7 +2495,7 @@ mod tests {
     #[test]
     fn bare_function_block_without_tool_call_wrapper() {
         let src = "\n<function=bash>\n<parameter=command>\npwd\n</parameter>\n</function>\n";
-        let mut s = ChannelSplitter::new(false, tools());
+        let mut s = Qwen3Parser::new(false, tools());
         let mut items = Vec::new();
         for ch in src.chars() {
             let mut b = [0u8; 4];
@@ -2087,7 +2523,7 @@ mod tests {
     /// 下一个 `<parameter=` 是它的边界，仍应完整解析。
     #[test]
     fn missing_parameter_close_uses_next_parameter_boundary() {
-        let mut s = ChannelSplitter::new(false, tools());
+        let mut s = Qwen3Parser::new(false, tools());
         let items = s.push(
             "<tool_call>\n<function=bash>\n<parameter=command>\npwd\n<parameter=timeout>\n30\n</parameter>\n</function>\n</tool_call>",
         );
@@ -2107,7 +2543,7 @@ mod tests {
     /// `</function>` 已闭合但漏了 `</tool_call>`（vLLM TOOL_BETWEEN 同款）：仍发工具。
     #[test]
     fn missing_tool_call_close_after_function_is_tolerated() {
-        let mut s = ChannelSplitter::new(false, tools());
+        let mut s = Qwen3Parser::new(false, tools());
         let items = s.push(
             "<tool_call>\n<function=bash>\n<parameter=command>\npwd\n</parameter>\n</function>",
         );
@@ -2122,7 +2558,7 @@ mod tests {
     /// 同一 `<tool_call>` 内连续两个 `<function>`（中间没有 tool 外壳）。
     #[test]
     fn multiple_functions_inside_one_tool_call() {
-        let mut s = ChannelSplitter::new(false, tools());
+        let mut s = Qwen3Parser::new(false, tools());
         let items = s.push(
             "<tool_call>\n<function=bash>\n<parameter=command>\npwd\n</parameter>\n</function>\n<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>",
         );
@@ -2150,7 +2586,7 @@ mod tests {
     #[test]
     fn between_tools_state_survives_chunk_splits() {
         let src = "<tool_call>\n<function=bash>\n<parameter=command>\npwd\n</parameter>\n</function>\n<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>";
-        let mut s = ChannelSplitter::new(false, tools());
+        let mut s = Qwen3Parser::new(false, tools());
         let mut items = Vec::new();
         let bytes = src.as_bytes();
         let mut i = 0usize;
@@ -2180,7 +2616,7 @@ mod tests {
     /// 但夹在中间的结构换行归模板(与 vLLM TOOL_BETWEEN 丢空白同口径)。
     #[test]
     fn prose_after_function_block_still_streams() {
-        let mut s = ChannelSplitter::new(false, tools());
+        let mut s = Qwen3Parser::new(false, tools());
         let mut items = s.push(
             "<tool_call>\n<function=bash>\n<parameter=command>\npwd\n</parameter>\n</function>",
         );
@@ -2215,7 +2651,7 @@ mod tests {
         let body = "<tool_call>\n<function=bash>\n< parameter = command >\n\
                     echo a\nb\n< / parameter >\n<parameter=count>\n7\n</parameter>\n\
                     </function>\n</tool_call>";
-        let mut s = ChannelSplitter::new(false, schema);
+        let mut s = Qwen3Parser::new(false, schema);
         let items = s.push(body);
         let call = items.iter().find_map(|it| match it {
             Item::ToolCall { arguments, .. } => Some(arguments.clone()),
@@ -2239,7 +2675,7 @@ mod tests {
             "flag":{"anyOf":[{"type":"boolean"},{"type":"null"}]},
             "ratio":{"anyOf":[{"type":"float"},{"type":"null"}]}
         }}}})]);
-        let mut s = ChannelSplitter::new(false, schema);
+        let mut s = Qwen3Parser::new(false, schema);
         let items = s.push(
             "<tool_call>\n<function=typed>\n<parameter=count>\n42\n</parameter>\n<parameter=flag>\ntrue\n</parameter>\n<parameter=ratio>\n3.14\n</parameter>\n</function>\n</tool_call>",
         );
@@ -2253,7 +2689,7 @@ mod tests {
     /// 多工具块 + I5 序号连续
     #[test]
     fn multi_tool_calls_and_index() {
-        let mut s = ChannelSplitter::new(true, tools());
+        let mut s = Qwen3Parser::new(true, tools());
         let items = s.push(
             "推理\n\n</think>\n\n<tool_call>\n<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=read>\n<parameter=path>\n/a.txt\n</parameter>\n</function>\n</tool_call>",
         );
@@ -2270,7 +2706,7 @@ mod tests {
     /// json 格式(template `tool_call_format="json"`)= 类型原样
     #[test]
     fn json_format() {
-        let mut s = ChannelSplitter::new(false, ToolSchemas::default());
+        let mut s = Qwen3Parser::new(false, ToolSchemas::default());
         let items = s.push(
             "<tool_call>\n{\"name\": \"bash\", \"arguments\": {\"command\": \"ls\", \"timeout\": 30}}\n</tool_call>",
         );
@@ -2288,7 +2724,7 @@ mod tests {
     /// 未闭合工具块 ⇒ Malformed(不发射假工具调用;不静默)
     #[test]
     fn unclosed_tool_call_is_malformed() {
-        let mut s = ChannelSplitter::new(false, tools());
+        let mut s = Qwen3Parser::new(false, tools());
         assert!(s
             .push("<tool_call>\n<function=bash>\n<parameter=command>\nls")
             .is_empty());
@@ -2306,7 +2742,7 @@ mod tests {
     /// 无 `<function=` ⇒ Malformed(而非把原文吐进正文:I3)
     #[test]
     fn malformed_body_is_not_leaked_as_text() {
-        let mut s = ChannelSplitter::new(false, tools());
+        let mut s = Qwen3Parser::new(false, tools());
         let items = s.push("<tool_call>\ngarbage\n</tool_call>hello");
         assert!(matches!(
             items[0],
@@ -2321,7 +2757,7 @@ mod tests {
     /// 尾巴挂起只对**真前缀**生效:裸 `<` 挂起等下一块,`</thin` 这种非前缀立即放行
     #[test]
     fn holdback_only_for_real_prefixes() {
-        let mut s = ChannelSplitter::new(false, tools());
+        let mut s = Qwen3Parser::new(false, tools());
         // `<` 是 `<thinking>`/`<tool_call>` 的真前缀 ⇒ 挂起
         assert_eq!(split(&s.push("a <")), "T:a |");
         // 下一块证明它只是普通字符 ⇒ 连挂起的一起放行
@@ -2336,7 +2772,7 @@ mod tests {
     /// 关思考起步(预填已含空 think 块)⇒ 直接正文;模型仍吐 `</think>` 时吞掉不泄漏
     #[test]
     fn start_in_text_swallows_stray_close() {
-        let mut s = ChannelSplitter::new(false, tools());
+        let mut s = Qwen3Parser::new(false, tools());
         let items = s.push("直接回答\n\n</think>\n\n续答");
         assert_eq!(split(&items), "T:直接回答\n\n|T:\n\n续答|");
         assert_eq!(s.strays(), 1, "游标标记要计数(上限层记日志)");
@@ -2348,19 +2784,19 @@ mod tests {
     /// ③未关思考直接开工具 ⇒ 只计入工具前一 token,工具态不再计。
     #[test]
     fn reasoning_steps_are_phased_by_channel() {
-        let mut s = ChannelSplitter::new(true, tools());
+        let mut s = Qwen3Parser::new(true, tools());
         s.push("想"); // Think ⇒ 1
         s.push("</think>"); // 入口仍 Think(标记本体属思考段)⇒ 2
         s.push("答"); // 入口 Text ⇒ 不计
         s.push("案");
         assert_eq!(s.reasoning_steps(), 2);
 
-        let mut s = ChannelSplitter::new(false, tools());
+        let mut s = Qwen3Parser::new(false, tools());
         s.push("直接回答");
         s.push("</think>"); // 游标:Text 入口 ⇒ 不计
         assert_eq!(s.reasoning_steps(), 0);
 
-        let mut s = ChannelSplitter::new(true, tools());
+        let mut s = Qwen3Parser::new(true, tools());
         s.push("<tool_call>"); // 入口 Think ⇒ 1(进工具态)
         s.push("<function=bash>"); // InTool ⇒ 不计
         assert_eq!(s.reasoning_steps(), 1);
@@ -2370,7 +2806,7 @@ mod tests {
     /// 畸形计数与事件同源。
     #[test]
     fn structural_trace_records_structure_not_text() {
-        let mut s = ChannelSplitter::new(true, tools());
+        let mut s = Qwen3Parser::new(true, tools());
         s.push("想"); // 无结构事件(纯内容)
         s.push("</think>"); // think→text
         s.push("\n\n答"); // 吞两个结构换行
@@ -2383,7 +2819,7 @@ mod tests {
         );
 
         // 工具调用:tool 事件带序号/名/参数字节;正常路径 malformed = 0
-        let mut s = ChannelSplitter::new(true, tools());
+        let mut s = Qwen3Parser::new(true, tools());
         let items = s.push(
             "<tool_call>\n<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>",
         );
@@ -2394,7 +2830,7 @@ mod tests {
         assert_eq!(s.malformed(), 0);
 
         // 未闭合工具块:malformed 计数 + 事件(与日志同源,不静默)
-        let mut s = ChannelSplitter::new(false, tools());
+        let mut s = Qwen3Parser::new(false, tools());
         let _ = s.push("<tool_call><function=bash>");
         let _ = s.finish();
         assert_eq!(s.malformed(), 1, "未闭合要计数");
@@ -2410,7 +2846,7 @@ mod tests {
     /// I4:任何出口的 arguments 必须能被 JSON 解析
     #[test]
     fn arguments_always_valid_json() {
-        let mut s = ChannelSplitter::new(true, tools());
+        let mut s = Qwen3Parser::new(true, tools());
         let items = s.push(
             "t\n\n</think>\n<tool_call>\n<function=bash>\n<parameter=command>\ngrep -n \"a\" f | wc -l\n</parameter>\n</function>\n</tool_call>",
         );
@@ -2428,7 +2864,7 @@ mod tests {
     /// 无 schema 时保守保持字符串(不猜类型 —— 路径 "123" 不能被变成数字)
     #[test]
     fn no_schema_keeps_string() {
-        let mut s = ChannelSplitter::new(false, ToolSchemas::default());
+        let mut s = Qwen3Parser::new(false, ToolSchemas::default());
         let items = s.push(
             "<tool_call>\n<function=f>\n<parameter=p>\n123\n</parameter>\n</function>\n</tool_call>",
         );
@@ -2473,13 +2909,13 @@ mod tests {
     #[test]
     fn think_alias_forms_are_recognized() {
         for close in ["</thinking>", "</thought>"] {
-            let mut s = ChannelSplitter::new(true, tools());
+            let mut s = Qwen3Parser::new(true, tools());
             let items = s.push(&(String::from("思考") + close + "正文"));
             assert_eq!(split(&items), "R:思考|T:正文|", "{close} 应被识别");
             assert_eq!(s.strays(), 0, "{close} 是别名,不是游标标记");
         }
         // 开标记同理(Text 态遇 `<thought>` 应进 Think 通道)
-        let mut s = ChannelSplitter::new(false, tools());
+        let mut s = Qwen3Parser::new(false, tools());
         let items = s.push("<thought>推理</thought>答案");
         assert_eq!(split(&items), "R:推理|T:答案|");
     }
@@ -2488,7 +2924,7 @@ mod tests {
     /// 放行**,而思考通道不受影响
     #[test]
     fn tool_parsing_can_be_disabled() {
-        let mut s = ChannelSplitter::new(false, tools()).with_tool_parsing(false);
+        let mut s = Qwen3Parser::new(false, tools()).with_tool_parsing(false);
         let items = s.push("<tool_call><function=bash>ls</function></tool_call>");
         assert_eq!(s.tool_calls(), 0, "关解析 ⇒ 零工具调用");
         assert_eq!(
@@ -2496,7 +2932,7 @@ mod tests {
             "T:<tool_call><function=bash>ls</function></tool_call>|"
         );
         // 思考通道仍工作(两件事互不耦合)
-        let mut s = ChannelSplitter::new(false, tools()).with_tool_parsing(false);
+        let mut s = Qwen3Parser::new(false, tools()).with_tool_parsing(false);
         let items = s.push("<think>思考</think>正文");
         assert_eq!(split(&items), "R:思考|T:正文|");
     }
@@ -2507,7 +2943,7 @@ mod tests {
     #[test]
     fn think_close_boundary_whitespace_is_structural() {
         let f = |src: &str| {
-            let mut s = ChannelSplitter::new(true, ToolSchemas::default());
+            let mut s = Qwen3Parser::new(true, ToolSchemas::default());
             let mut all = split(&s.push(src));
             all.push_str(&split(&s.finish()));
             all
@@ -2530,7 +2966,7 @@ mod tests {
     /// 再纠正 —— 通道一旦发出就收不回;客户端会把这两个换行回填)。
     #[test]
     fn think_close_boundary_survives_chunk_split() {
-        let mut s = ChannelSplitter::new(true, ToolSchemas::default());
+        let mut s = Qwen3Parser::new(true, ToolSchemas::default());
         // 逐字符切分(最坏情形):通道文本**合并后**比对 —— 分几帧无所谓,
         // 关键是内容:帧边界不得让结构空白漏进 content
         let mut merged: Vec<(Chan, String)> = Vec::new();
@@ -2578,7 +3014,7 @@ mod tests {
     /// 27B 在长 system prompt 下实测会吐这个壳，而不是 Qwen 的 `<tool_call>`。
     #[test]
     fn anthropic_function_calls_single() {
-        let mut s = ChannelSplitter::new(true, anthropic_tools());
+        let mut s = Qwen3Parser::new(true, anthropic_tools());
         let items = s.push(
             "我先看屏幕。\n</think>\n\n<function_calls>\n<invoke name=\"screenshot\">\n</invoke>\n</function_calls>",
         );
@@ -2599,7 +3035,7 @@ mod tests {
     /// 一个 wrapper 内多个 invoke；参数按 schema 回填类型；wrapper 后正文继续。
     #[test]
     fn anthropic_function_calls_multiple() {
-        let mut s = ChannelSplitter::new(false, anthropic_tools());
+        let mut s = Qwen3Parser::new(false, anthropic_tools());
         let items = s.push(
             "<function_calls>\n\
              <invoke name=\"click\">\n\
@@ -2642,7 +3078,7 @@ mod tests {
                    <invoke name=\"screenshot\">\n\
                    </invoke>\n\
                    </function_calls>";
-        let mut s = ChannelSplitter::new(false, anthropic_tools());
+        let mut s = Qwen3Parser::new(false, anthropic_tools());
         let mut items = Vec::new();
         for ch in src.chars() {
             let mut b = [0u8; 4];
@@ -2671,7 +3107,7 @@ mod tests {
     /// 未闭合 wrapper ⇒ Malformed，不发射假工具调用。
     #[test]
     fn anthropic_function_calls_unclosed_is_malformed() {
-        let mut s = ChannelSplitter::new(false, anthropic_tools());
+        let mut s = Qwen3Parser::new(false, anthropic_tools());
         assert!(s
             .push("<function_calls><invoke name=\"screenshot\">")
             .is_empty());
@@ -2684,6 +3120,136 @@ mod tests {
             }
         ));
         assert_eq!(s.tool_calls(), 0);
+    }
+
+    // ── Qwen4 / Agent-Venus 严格解析器（vLLM qwen4 语义）──────────────────
+
+    #[test]
+    fn parser_kind_builds_pluggable_implementations() {
+        let a = ParserKind::Qwen3.build(false, tools());
+        let b = ParserKind::Qwen4.build(false, tools());
+        assert_eq!(a.name(), "qwen3");
+        assert_eq!(b.name(), "qwen4");
+    }
+
+    #[test]
+    fn qwen4_control_tokens_drive_thinking_and_tool_calls() {
+        let mut s = Qwen4Parser::new(true, tools());
+        let mut items = s.push("想一下");
+        items.extend(s.push_control(MARK_THINK_CLOSE));
+        items.extend(s.push("答案"));
+        items.extend(s.push_control(MARK_TOOL_OPEN));
+        items.extend(s.push(
+            "\n<function=bash>\n<parameter=command>\nls\n</parameter>\n\
+             <parameter=timeout>\n30\n</parameter>\n</function>\n",
+        ));
+        items.extend(s.push_control(MARK_TOOL_CLOSE));
+        assert_eq!(split(&items), "R:想一下|T:答案|");
+        assert!(items.iter().any(|i| matches!(
+            i,
+            Item::ToolCall { index: 0, name, arguments }
+                if name == "bash" && arguments == r#"{"command":"ls","timeout":30}"#
+        )));
+        assert_eq!(s.tool_calls(), 1);
+        assert_eq!(s.malformed(), 0);
+        assert_eq!(s.reasoning_steps(), 2); // 思考 token + `</think>` 本体
+    }
+
+    #[test]
+    fn qwen4_literal_markup_in_text_stays_content() {
+        let mut s = Qwen4Parser::new(false, tools());
+        let lit = "普通文本里的 <think> 和 <tool_call>\n<function=bash>\n</function>\n</tool_call>";
+        let mut items = s.push(lit);
+        items.extend(s.finish());
+        assert_eq!(s.tool_calls(), 0);
+        assert_eq!(s.malformed(), 0);
+        assert_eq!(
+            split(&items),
+            format!("T:{lit}|"),
+            "文本里拼出的标记不得变控制符"
+        );
+    }
+
+    #[test]
+    fn qwen4_rejects_bare_function_anthropic_and_json_body() {
+        // 裸 <function= 不是工具调用
+        let mut s = Qwen4Parser::new(false, tools());
+        let bare = "<function=bash>\n<parameter=command>pwd</parameter>\n</function>";
+        let items = s.push(bare);
+        assert!(items
+            .iter()
+            .all(|i| !matches!(i, Item::ToolCall { .. })));
+        assert_eq!(split(&items), format!("T:{bare}|"));
+        assert_eq!(s.tool_calls(), 0);
+
+        // Anthropic 壳不是 Qwen4 协议
+        let mut s = Qwen4Parser::new(false, tools());
+        let anthropic =
+            "<function_calls><invoke name=\"bash\"><parameter name=\"command\">ls</parameter></invoke></function_calls>";
+        let items = s.push(anthropic);
+        assert_eq!(split(&items), format!("T:{anthropic}|"));
+
+        // <tool_call> 控制符内只认 XML 工具体；JSON 体落 Malformed
+        let mut s = Qwen4Parser::new(false, tools());
+        let mut items = s.push_control(MARK_TOOL_OPEN);
+        items.extend(s.push("{\"name\":\"bash\",\"arguments\":{\"command\":\"ls\"}}"));
+        items.extend(s.push_control(MARK_TOOL_CLOSE));
+        assert!(matches!(items.last(), Some(Item::Malformed { .. })));
+        assert_eq!(s.tool_calls(), 0);
+        assert_eq!(s.malformed(), 1);
+    }
+
+    #[test]
+    fn qwen4_think_aliases_are_plain_text() {
+        let mut s = Qwen4Parser::new(true, tools());
+        let mut items = s.push("<thinking>不是标记</thinking>");
+        items.extend(s.finish());
+        // 在思考段里就是普通思考文本，不切换状态
+        assert_eq!(split(&items), "R:<thinking>不是标记</thinking>|");
+        assert_eq!(s.reasoning_steps(), 1);
+        assert!(s.unclosed_think());
+    }
+
+    #[test]
+    fn qwen4_missing_tool_close_is_salvaged_only_when_body_complete() {
+        let mut s = Qwen4Parser::new(false, tools());
+        let _ = s.push_control(MARK_TOOL_OPEN);
+        let _ = s.push("<function=bash>\n<parameter=command>pwd\n</parameter>\n</function>");
+        let f = s.finish();
+        assert!(f.iter().any(|i| matches!(
+            i,
+            Item::ToolCall { name, arguments, .. }
+                if name == "bash" && arguments == r#"{"command":"pwd"}"#
+        )));
+        assert_eq!(s.malformed(), 0);
+
+        // 截断在参数值中间 ⇒ 不救
+        let mut s = Qwen4Parser::new(false, tools());
+        let _ = s.push_control(MARK_TOOL_OPEN);
+        let _ = s.push("<function=bash>\n<parameter=command>rm -rf /home/us");
+        let f = s.finish();
+        assert!(matches!(
+            f[0],
+            Item::Malformed {
+                kind: "tool_call_unclosed",
+                ..
+            }
+        ));
+        assert_eq!(s.tool_calls(), 0);
+    }
+
+    #[test]
+    fn qwen4_control_token_with_prefix_is_split() {
+        let mut s = Qwen4Parser::new(false, tools());
+        let items = s.push_control("前面的字<tool_call>");
+        assert_eq!(split(&items), "T:前面的字|");
+        let _ = s.push("<function=bash></function>");
+        let calls = s.push_control(MARK_TOOL_CLOSE);
+        assert!(calls.iter().any(|i| matches!(
+            i,
+            Item::ToolCall { name, arguments, .. }
+                if name == "bash" && arguments == "{}"
+        )));
     }
 }
 
@@ -2710,7 +3276,7 @@ mod tool_validation_tests {
         // 2026-10-31 用户裁决:服务层**不替前端判定工具对错** —— 缺 required /
         // 未知工具一律照发(`lenient` 记账),由前端报错并回喂模型自纠。
         // 旧行为(整轮 502) = 前端拿同一上下文重放 ⇒ 模型原地复读。
-        let mut s = ChannelSplitter::new(false, schemas());
+        let mut s = Qwen3Parser::new(false, schemas());
         let items = s.push("<tool_call><function=bash></function></tool_call>");
         assert!(
             matches!(&items[0], Item::ToolCall { name, arguments, .. }
@@ -2720,7 +3286,7 @@ mod tool_validation_tests {
         assert_eq!(s.tool_calls(), 1);
         assert_eq!(s.malformed(), 0);
 
-        let mut s = ChannelSplitter::new(false, schemas());
+        let mut s = Qwen3Parser::new(false, schemas());
         let items =
             s.push("<tool_call><function=nope><parameter=x>1</parameter></function></tool_call>");
         assert!(
@@ -2733,7 +3299,7 @@ mod tool_validation_tests {
 
     #[test]
     fn valid_required_and_anthropic_calls_pass() {
-        let mut s = ChannelSplitter::new(false, schemas());
+        let mut s = Qwen3Parser::new(false, schemas());
         let items = s.push(
             "<tool_call><function=bash><parameter=command>ls</parameter></function></tool_call>",
         );
@@ -2743,7 +3309,7 @@ mod tool_validation_tests {
                 if name == "bash" && arguments == r#"{"command":"ls"}"#
         ));
 
-        let mut s = ChannelSplitter::new(false, schemas());
+        let mut s = Qwen3Parser::new(false, schemas());
         let items = s.push(
             "<function_calls><invoke name=\"bash\"><parameter name=\"command\">pwd</parameter></invoke></function_calls>",
         );
@@ -2763,7 +3329,7 @@ mod tool_validation_tests {
     /// Anthropic 壳 + **OpenAI 体**(裸 JSON)——旧版到此 `no_invoke` ⇒ 整轮 502
     #[test]
     fn anthropic_shell_with_openai_json_body() {
-        let mut s = ChannelSplitter::new(false, schemas());
+        let mut s = Qwen3Parser::new(false, schemas());
         let items = s.push(
             "<function_calls>\n{\"name\": \"bash\", \"arguments\": {\"command\": \"ls -la\"}}\n</function_calls>",
         );
@@ -2783,7 +3349,7 @@ mod tool_validation_tests {
     /// Anthropic 壳 + **JSON 数组**(批量调用)
     #[test]
     fn anthropic_shell_with_json_array_body() {
-        let mut s = ChannelSplitter::new(false, schemas());
+        let mut s = Qwen3Parser::new(false, schemas());
         let items = s.push(
             "<function_calls>[{\"name\":\"bash\",\"arguments\":{\"command\":\"pwd\"}},\
              {\"name\":\"screenshot\",\"arguments\":{}}]</function_calls>",
@@ -2807,7 +3373,7 @@ mod tool_validation_tests {
     /// **antml: 命名空间**(Claude 文档原样)⇒ 前缀必须被归一
     #[test]
     fn antml_namespaced_anthropic_tags() {
-        let mut s = ChannelSplitter::new(false, schemas());
+        let mut s = Qwen3Parser::new(false, schemas());
         let items = s.push(
             "<function_calls><antml:invoke name=\"bash\">\
              <antml:parameter name=\"command\">whoami</antml:parameter>\
@@ -2824,7 +3390,7 @@ mod tool_validation_tests {
     /// Anthropic 字段名(`input`)当 OpenAI 体用 ⇒ 认
     #[test]
     fn openai_body_with_anthropic_input_field() {
-        let mut s = ChannelSplitter::new(false, schemas());
+        let mut s = Qwen3Parser::new(false, schemas());
         let items =
             s.push("<tool_call>{\"name\":\"bash\",\"input\":{\"command\":\"df -h\"}}</tool_call>");
         assert!(matches!(
@@ -2837,7 +3403,7 @@ mod tool_validation_tests {
     /// arguments **双编码**(字符串里再套 JSON)⇒ 解一层
     #[test]
     fn double_encoded_arguments_are_unwrapped() {
-        let mut s = ChannelSplitter::new(false, schemas());
+        let mut s = Qwen3Parser::new(false, schemas());
         let items = s.push(
             "<tool_call>{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"uptime\\\"}\"}</tool_call>",
         );
@@ -2859,7 +3425,7 @@ mod tool_validation_tests {
     #[test]
     fn missing_outer_close_is_salvaged() {
         // Anthropic 壳:invoke/parameter 都闭合,只缺 </function_calls>
-        let mut s = ChannelSplitter::new(false, schemas());
+        let mut s = Qwen3Parser::new(false, schemas());
         let _ = s.push(
             "<function_calls><invoke name=\"bash\"><parameter name=\"command\">ls</parameter></invoke>",
         );
@@ -2873,7 +3439,7 @@ mod tool_validation_tests {
 
         // tool_call 壳:参数闭合,`</function>` 已到 ⇒ 调用在 push 期就已发射,
         // finish 只是把 `InToolBetween` 的壳空白收干净(不出假 Malformed)
-        let mut s = ChannelSplitter::new(false, schemas());
+        let mut s = Qwen3Parser::new(false, schemas());
         let got = s.push("<tool_call><function=bash><parameter=command>id</parameter></function>");
         assert!(matches!(
             &got[0],
@@ -2886,7 +3452,7 @@ mod tool_validation_tests {
 
         // **交叉壳**:开府标记与收尾标记来自不同协议 ⇒ 体里余一条外来闭合标签,
         // 也要落成 ToolCall(只剥尾巴那条外来标签,不动体内合法标签)
-        let mut s = ChannelSplitter::new(false, schemas());
+        let mut s = Qwen3Parser::new(false, schemas());
         let _ = s.push(
             "<tool_call><invoke name=\"bash\"><parameter name=\"command\">uname -a</parameter></invoke></function_calls>",
         );
@@ -2900,7 +3466,7 @@ mod tool_validation_tests {
             "实得 {f:?}"
         );
 
-        let mut s = ChannelSplitter::new(false, schemas());
+        let mut s = Qwen3Parser::new(false, schemas());
         let items = s.push(
             "<function_calls><function=bash><parameter=command>date</parameter></function></tool_call>",
         );
@@ -2919,7 +3485,7 @@ mod tool_validation_tests {
         );
 
         // 截断落在**参数值中间** ⇒ 不救(半截命令不可发射)
-        let mut s = ChannelSplitter::new(false, schemas());
+        let mut s = Qwen3Parser::new(false, schemas());
         let _ = s.push("<tool_call><function=bash><parameter=command>rm -rf /home/us");
         let f = s.finish();
         assert!(matches!(
@@ -2966,14 +3532,14 @@ mod tool_validation_tests {
     #[test]
     fn broken_json_bodies_still_emit_calls() {
         // ① 尾随文字
-        let mut s = ChannelSplitter::new(false, gui_schemas());
+        let mut s = Qwen3Parser::new(false, gui_schemas());
         let items = s.push(
             "<tool_call>{\"name\":\"screenshot\",\"arguments\":{}} trailing prose</tool_call>",
         );
         assert_eq!(one_call(&items), ("screenshot", "{}"));
 
         // ② 缺右闭括号(整体截断在参数中间)
-        let mut s = ChannelSplitter::new(false, gui_schemas());
+        let mut s = Qwen3Parser::new(false, gui_schemas());
         let items = s.push(
             "<tool_call>{\"name\":\"mouse\",\"arguments\":{\"action\":\"click\",\"x\":120.5,\"y\":240</tool_call>",
         );
@@ -2984,7 +3550,7 @@ mod tool_validation_tests {
         assert_eq!(v["y"], json!(240));
 
         // ③ 单引号
-        let mut s = ChannelSplitter::new(false, gui_schemas());
+        let mut s = Qwen3Parser::new(false, gui_schemas());
         let items = s.push(
             "<tool_call>{'name':'mouse','arguments':{'action':'click','x':1,'y':2}}</tool_call>",
         );
@@ -2994,7 +3560,7 @@ mod tool_validation_tests {
         );
 
         // ④ 键没加引号
-        let mut s = ChannelSplitter::new(false, gui_schemas());
+        let mut s = Qwen3Parser::new(false, gui_schemas());
         let items = s.push("<tool_call>{name: \"screenshot\", arguments: {}}</tool_call>");
         assert_eq!(one_call(&items), ("screenshot", "{}"));
     }
@@ -3002,7 +3568,7 @@ mod tool_validation_tests {
     /// 名字 + 裸 JSON 参数(没有 name/arguments 包装)—— 名字在请求 tools 里才认
     #[test]
     fn tool_name_plus_bare_json_object_is_salvaged() {
-        let mut s = ChannelSplitter::new(false, gui_schemas());
+        let mut s = Qwen3Parser::new(false, gui_schemas());
         let items =
             s.push("<tool_call>mouse {\"action\":\"click\",\"x\":120.5,\"y\":240}</tool_call>");
         assert_eq!(
@@ -3012,7 +3578,7 @@ mod tool_validation_tests {
         assert_eq!(s.malformed(), 0);
 
         // 名字**不认识** ⇒ 不猜(仍然落 Malformed,不发明工具)
-        let mut s = ChannelSplitter::new(false, gui_schemas());
+        let mut s = Qwen3Parser::new(false, gui_schemas());
         let items = s.push("<tool_call>nonsense {\"a\":1}</tool_call>");
         assert!(matches!(items[0], Item::Malformed { .. }));
     }
@@ -3020,7 +3586,7 @@ mod tool_validation_tests {
     /// 未闭壳 + 坏 JSON:宽容解析能出对象 ⇒ finish 时也要救回来
     #[test]
     fn unclosed_wrapper_with_lenient_json_is_salvaged() {
-        let mut s = ChannelSplitter::new(false, gui_schemas());
+        let mut s = Qwen3Parser::new(false, gui_schemas());
         let _ = s.push("<tool_call>{'name':'mouse','arguments':{'action':'click'");
         let f = s.finish();
         assert!(
@@ -3049,7 +3615,7 @@ mod tool_validation_tests {
     /// 这些必须在 XML → JSON 回填时吃掉，否则整轮 502 的信息量只有那一个字段。
     #[test]
     fn quoted_number_array_bool_are_coerced() {
-        let mut s = ChannelSplitter::new(false, video_schemas());
+        let mut s = Qwen3Parser::new(false, video_schemas());
         let items = s.push(
             "<tool_call><function=video_collect>\n\
              <parameter=action>process</parameter>\n\
@@ -3077,7 +3643,7 @@ mod tool_validation_tests {
     /// 20.0 对 integer 不算错，归一成 20。
     #[test]
     fn float_integral_is_normalized_for_integer() {
-        let mut s = ChannelSplitter::new(false, video_schemas());
+        let mut s = Qwen3Parser::new(false, video_schemas());
         let items = s.push(
             "<tool_call><function=video_collect>\n\
              <parameter=action>process</parameter>\n\
@@ -3097,7 +3663,7 @@ mod tool_validation_tests {
     /// 不再整轮 502；由远端工具/前端决定如何处置。
     #[test]
     fn arg_type_is_soft_not_whole_turn_error() {
-        let mut s = ChannelSplitter::new(false, video_schemas());
+        let mut s = Qwen3Parser::new(false, video_schemas());
         let items = s.push(
             "<tool_call><function=video_collect>\n\
              <parameter=action>process</parameter>\n\
@@ -3120,7 +3686,7 @@ mod tool_validation_tests {
     fn schema_violations_pass_through_as_calls() {
         // 2026-10-31 裁决:缺 required / 未知工具**不再整轮拒**,照发调用 +
         // `lenient` 记账(前端报错并回喂模型自纠;服务层不替前端判工具对错)。
-        let mut s = ChannelSplitter::new(false, video_schemas());
+        let mut s = Qwen3Parser::new(false, video_schemas());
         let items = s.push(
             "<tool_call><function=video_collect><parameter=action>process</parameter></function></tool_call>",
         );
@@ -3131,7 +3697,7 @@ mod tool_validation_tests {
         );
         assert_eq!(s.malformed(), 0);
 
-        let mut s = ChannelSplitter::new(false, video_schemas());
+        let mut s = Qwen3Parser::new(false, video_schemas());
         let items = s.push(
             "<tool_call><function=nope><parameter=action>process</parameter></function></tool_call>",
         );
@@ -3143,7 +3709,7 @@ mod tool_validation_tests {
     /// 只在 schema 里确有 command、且修复后能过 required/type 校验时才收。
     #[test]
     fn qwen_bare_parameter_tag_is_repaired() {
-        let mut s = ChannelSplitter::new(false, schemas());
+        let mut s = Qwen3Parser::new(false, schemas());
         let items = s.push(
             "<tool_call><function=bash>\n<command>\nls -la\n</parameter>\n</function></tool_call>",
         );
@@ -3163,7 +3729,7 @@ mod tool_validation_tests {
     /// 实测近失 ②：整行写成 `command="…"`（没有 XML 参数标签）。
     #[test]
     fn qwen_key_value_parameter_is_repaired() {
-        let mut s = ChannelSplitter::new(false, schemas());
+        let mut s = Qwen3Parser::new(false, schemas());
         let items = s.push(
             "<tool_call><function=bash>\ncommand=\"find . -type f\"\n</parameter>\n</function></tool_call>",
         );
@@ -3179,7 +3745,7 @@ mod tool_validation_tests {
     /// 实测近失 ③：Qwen 工具体里混用 Anthropic 的 `<parameter name="…">`。
     #[test]
     fn qwen_parameter_name_attribute_is_repaired() {
-        let mut s = ChannelSplitter::new(false, schemas());
+        let mut s = Qwen3Parser::new(false, schemas());
         let items = s.push(
             "<tool_call><function=bash><parameter name=\"command\">pwd</parameter></function></tool_call>",
         );
@@ -3196,7 +3762,7 @@ mod tool_validation_tests {
     /// Qwen `<function=…>` 块时的兜底。
     #[test]
     fn mixed_anthropic_qwen_tool_bodies_are_accepted() {
-        let mut s = ChannelSplitter::new(false, schemas());
+        let mut s = Qwen3Parser::new(false, schemas());
         let items = s.push(
             "<function_calls><invoke name=\"bash\"><parameter=command>pwd</parameter></invoke></function_calls>",
         );
@@ -3206,7 +3772,7 @@ mod tool_validation_tests {
                 if name == "bash" && arguments == r#"{"command":"pwd"}"#
         ));
 
-        let mut s = ChannelSplitter::new(false, schemas());
+        let mut s = Qwen3Parser::new(false, schemas());
         let items = s.push(
             "<function_calls><function=bash><parameter=command>ls</parameter></function></function_calls>",
         );
@@ -3220,7 +3786,7 @@ mod tool_validation_tests {
 
     #[test]
     fn spark_arg_key_value_tool_body_is_accepted() {
-        let mut s = ChannelSplitter::new(false, schemas());
+        let mut s = Qwen3Parser::new(false, schemas());
         let items = s.push(
             "<tool_call>bash<arg_key>command</arg_key><arg_value>find /tmp -type f | wc -l</arg_value></tool_call>",
         );
@@ -3232,7 +3798,7 @@ mod tool_validation_tests {
         assert_eq!(s.malformed(), 0);
 
         // 未知工具名**不认**（与 salvage 同律：不猜不存在的工具）
-        let mut s = ChannelSplitter::new(false, schemas());
+        let mut s = Qwen3Parser::new(false, schemas());
         let items = s
             .push("<tool_call>nope<arg_key>command</arg_key><arg_value>ls</arg_value></tool_call>");
         assert!(
@@ -3246,7 +3812,7 @@ mod tool_validation_tests {
     fn unknown_bare_tag_is_not_repaired() {
         // 不认识的裸标签**不得**被当成参数回填(否则等于凭猜执行);调用照发,
         // 缺的参数由前端/模型自纠(`lenient` 记账)。
-        let mut s = ChannelSplitter::new(false, schemas());
+        let mut s = Qwen3Parser::new(false, schemas());
         let items = s.push("<tool_call><function=bash><nope>x</nope></function></tool_call>");
         assert!(
             matches!(&items[0], Item::ToolCall { name, arguments, .. }
@@ -3259,7 +3825,7 @@ mod tool_validation_tests {
     #[test]
     fn anthropic_missing_required_still_emits_every_call() {
         // 多调用壳里某一条不合规 ⇒ **不连坐**:组内每条都照发(2026-10-31)
-        let mut s = ChannelSplitter::new(false, schemas());
+        let mut s = Qwen3Parser::new(false, schemas());
         let items = s.push(
             "<function_calls><invoke name=\"bash\"></invoke><invoke name=\"screenshot\"></invoke></function_calls>",
         );

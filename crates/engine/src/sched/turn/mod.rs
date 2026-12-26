@@ -187,7 +187,15 @@ pub enum TurnEvent {
     Prefill { turn: u64, fed: usize, total: usize },
     /// 采样步产出一个 token(delta = 解码后文本增量;多字节字符跨
     /// token 由全量重解差分兜住)
-    Token { turn: u64, delta: String },
+    ///
+    /// `control` = 本步采样 token 是 tokenizer special/added 控制 token。
+    /// 严格协议 parser（Qwen4）据此区分真 `<tool_call>` 控制符与普通文本
+    /// 里拼出来的同名标记。
+    Token {
+        turn: u64,
+        delta: String,
+        control: bool,
+    },
     /// turn 终了(text = 生成全文,eos 不入文;finish = 终了原因)
     Completed {
         turn: u64,

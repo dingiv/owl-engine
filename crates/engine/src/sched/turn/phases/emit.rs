@@ -7,6 +7,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
     /// eos 命中或预算尽 → Completed;否则 Token(delta = 解码文本增量)。
     pub(crate) async fn sample_and_emit(&mut self, nt: u32) -> Result<TurnEvent> {
         let turn_id = self.ingress.active_turn()?.id;
+        let control = self.boot.tok.is_special_token(nt);
         {
             // 崩坏排查打点:首 token / EOS 事实(decode 与 spec 两路汇合)
             let bs = self.boot.seq;
@@ -89,6 +90,7 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             return Ok(TurnEvent::Token {
                 turn: turn_id,
                 delta,
+                control,
             });
         }
         if budget_done || repeat_stop {
@@ -103,11 +105,13 @@ impl<D: DeviceClient> crate::engine::Engine<D> {
             return Ok(TurnEvent::Token {
                 turn: turn_id,
                 delta,
+                control,
             });
         }
         Ok(TurnEvent::Token {
             turn: turn_id,
             delta,
+            control,
         })
     }
 }

@@ -123,7 +123,7 @@ async fn smoke_scenario(
     let mut steps = 0usize;
     loop {
         match running.pump().await.expect("pump") {
-            TurnEvent::Token { turn, delta } if turn == tid => {
+            TurnEvent::Token { turn, delta, .. } if turn == tid => {
                 text.push_str(&delta);
                 steps += 1;
             }
@@ -138,7 +138,7 @@ async fn smoke_scenario(
         let mut first = String::new();
         loop {
             match running.pump().await.expect("pump") {
-                TurnEvent::Token { turn, delta } if turn == t1 => first.push_str(&delta),
+                TurnEvent::Token { turn, delta, .. } if turn == t1 => first.push_str(&delta),
                 TurnEvent::Completed { turn, .. } if turn == t1 => break,
                 TurnEvent::Failed { turn, err } => panic!("t{turn} 失败: {err}"),
                 _ => {}
@@ -290,7 +290,7 @@ async fn gpu_gguf_iq4xs_0_8b_vs_q4km() {
         let mut first = String::new();
         loop {
             match running.pump().await.expect("pump") {
-                TurnEvent::Token { turn, delta } if turn == tid => first.push_str(&delta),
+                TurnEvent::Token { turn, delta, .. } if turn == tid => first.push_str(&delta),
                 TurnEvent::Completed { turn, .. } if turn == tid => break,
                 TurnEvent::Failed { turn, err } => panic!("[{key}] t{turn} 失败: {err}"),
                 TurnEvent::Idle => panic!("[{key}] turn {tid} 队列丢失"),
@@ -418,7 +418,7 @@ async fn greedy_in<D: owl_iface::contract::DeviceClient + 'static>(
     let mut text = String::new();
     loop {
         match running.pump().await.expect("pump") {
-            TurnEvent::Token { turn, delta } if turn == tid => text.push_str(&delta),
+            TurnEvent::Token { turn, delta, .. } if turn == tid => text.push_str(&delta),
             TurnEvent::Completed { turn, .. } if turn == tid => break,
             TurnEvent::Failed { turn, err } => panic!("t{turn} 失败: {err}"),
             TurnEvent::Idle => panic!("turn {tid} 队列丢失"),
@@ -674,7 +674,7 @@ async fn tp2_body(key: &str, layers: usize, want_first: &str, oa: usize, ob: usi
     let mut first = String::new();
     loop {
         match running.pump().await.expect("pump") {
-            TurnEvent::Token { turn, delta } if turn == t1 => first.push_str(&delta),
+            TurnEvent::Token { turn, delta, .. } if turn == t1 => first.push_str(&delta),
             TurnEvent::Completed { turn, .. } if turn == t1 => break,
             TurnEvent::Failed { turn, err } => panic!("t{turn} 失败: {err}"),
             _ => {}
@@ -692,7 +692,7 @@ async fn tp2_body(key: &str, layers: usize, want_first: &str, oa: usize, ob: usi
     let t = std::time::Instant::now();
     loop {
         match running.pump().await.expect("pump") {
-            TurnEvent::Token { turn, delta } if turn == tid => text.push_str(&delta),
+            TurnEvent::Token { turn, delta, .. } if turn == tid => text.push_str(&delta),
             TurnEvent::Completed { turn, .. } if turn == tid => break,
             TurnEvent::Failed { turn, err } => panic!("t{turn} 失败: {err}"),
             TurnEvent::Idle => panic!("turn {tid} 队列丢失"),
@@ -755,7 +755,7 @@ async fn gpu_gguf_prefill_probe() {
             let mut first = String::new();
             loop {
                 match running.pump().await.expect("pump") {
-                    TurnEvent::Token { turn, delta } if turn == tid => {
+                    TurnEvent::Token { turn, delta, .. } if turn == tid => {
                         first.push_str(&delta);
                         break;
                     }
@@ -892,7 +892,7 @@ async fn gpu_gguf_prefill_single() {
     let mut first = String::new();
     loop {
         match running.pump().await.expect("pump") {
-            TurnEvent::Token { turn, delta } if turn == tid => {
+            TurnEvent::Token { turn, delta, .. } if turn == tid => {
                 first.push_str(&delta);
                 break;
             }
@@ -1001,7 +1001,7 @@ async fn gpu_gguf_4b_vlm_image_smoke() {
     let mut text = String::new();
     loop {
         match running.pump().await.expect("pump") {
-            TurnEvent::Token { turn, delta } if turn == t => text.push_str(&delta),
+            TurnEvent::Token { turn, delta, .. } if turn == t => text.push_str(&delta),
             TurnEvent::Completed { turn, .. } if turn == t => break,
             TurnEvent::Failed { turn, err } if turn == t => panic!("GGUF VLM 失败: {err}"),
             TurnEvent::Idle => panic!("turn {t} 队列丢失"),
@@ -1080,7 +1080,7 @@ async fn gpu_gguf_27b_vlm_image_smoke() {
     let mut text = String::new();
     loop {
         match running.pump().await.expect("pump") {
-            TurnEvent::Token { turn, delta } if turn == t => text.push_str(&delta),
+            TurnEvent::Token { turn, delta, .. } if turn == t => text.push_str(&delta),
             TurnEvent::Completed { turn, .. } if turn == t => break,
             TurnEvent::Failed { turn, err } if turn == t => panic!("27B GGUF VLM 失败: {err}"),
             TurnEvent::Idle => panic!("turn {t} 队列丢失"),
