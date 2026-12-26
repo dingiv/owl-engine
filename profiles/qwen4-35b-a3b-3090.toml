@@ -1,10 +1,12 @@
-# ── Qwen4-35B-A3B AWQ-INT4 / 单 3090 Ti 24G / 262K / MoE 离线协同（Strata 式）──
+# ── Qwen4-35B-A3B AWQ-INT4 / 单 3090 Ti 24G / 216K + 视觉 / MoE 离线协同（Strata 式）──
 #
 # 生产档（8136 / 42:00）：
 #   · prefill：staging ring 流式读一次（不污染 decode 主槽）+ 稀疏专家 CPU share；
-#   · decode/verify：K=220 驻留 GPU 热集（纯运行期在线自学习维护，static 不搬页）
-#     + 36 冷专家交 pinned host：CPU 池算 miss（可选 PCIe 车道分担）；
-#   · 参数：residency=0.859375 (K=220/256)、max_context_length=262144、
+#   · decode/verify：K=198 驻留 GPU 热集（纯运行期在线自学习维护，static 不搬页）
+#     + 58 冷专家交 pinned host：CPU 池算 miss（可选 PCIe 车道分担）；
+#   · 视觉塔开启：K220→K198 让出显存；max_context=192K + 原图分辨率 max_pixels=0（GUI 坐标精度）
+#     给图像/视频前向留出运行时 scratch（否则大图/截图会 PoolExhausted）。
+#   · 参数：residency=0.7890625 (K=198/256)、max_context_length=196608、
 #     prefill_chunk=512、DFlash2 depth=4 + lookup、GDN selective(qkv/b/a F16,z/out FP8)、
 #     KV int8、capture_slab=80、prefix_cache=true、ram_pool=8192。
 extends = ["full.toml"]
@@ -28,7 +30,7 @@ embed_quant = "f16"     # AWQ 源不支持 embed I8 派生
 qwen4_ple = true        # PLE 表固定 pinned（见 [store.ple]）
 
 [runtime]
-max_context_length = 262144
+max_context_length = 196608
 max_generation_length = 32768
 prefill_chunk = 1024
 max_concurrency = 1
@@ -36,7 +38,15 @@ admission_on_full = "reject"
 ttft_on_expire = "ignore"
 
 [vision]
-enabled = false
+# Qwen4 视觉塔（检查点自带 model.visual.*，每 rank 完整 f16 复制）。
+# 262K 上下文 + 视觉塔/原图需按显存降 K（当前 K198，residency=0.7734375）。
+enabled = true
+image_evict = true
+# 视觉塔激活与图像像素数近似线性：1440p 一帧单前向峰值 >1.8GiB，会吃掉整卡
+# 运行时余量（24G 单卡 + 196K 上下文只留 ~1.7GiB）。限制到 1080p 像素档
+# （2560x1440 会按比例缩到 ~1920x1080）；绝对像素坐标按“发给模型的图”换算，
+# DeskPilot 的 absolute 坐标回执自带图像尺寸，缩图不影响映射。
+max_pixels = 2073600
 graph = false
 
 [kernel]
@@ -52,7 +62,7 @@ capture_slab_mb = 80
 
 [store]
 vram_budget = 0.995
-vram_activation_reserve = 256
+vram_activation_reserve = 970
 prefix_cache = true
 ram_pool_size = 8192
 disk_pool_size = 0
@@ -111,8 +121,8 @@ lookup_widen_min = 0
 [store.moe]
 # Qwen4 MoE 离线：decode/verify 走 CPU 协同 + 静态热集；prefill 走 ring 流式 + CPU share。
 enabled = true
-# 220/256 槽驻留显存（36 个冷 expert 在 pinned host，decode miss 交 CPU/PCIe 车道）。
-residency = 0.859375
+# 198/256 槽驻留显存（58 个冷 expert 在 pinned host，decode miss 交 CPU/PCIe 车道）。
+residency = 0.7734375
 host = "pinned"
 # 静态热集：miss 不驱逐/不搬页；换槽只由 adaptive 在轮边界做。
 evict = "static"
@@ -131,7 +141,7 @@ ring_slots = 32
 # 之后按 link/CPU 实测标定（Strata --pcie-frac）。
 cpu_share = false
 cpu_bridge = true
-cpu_gpu_experts = 220
+cpu_gpu_experts = 198
 cpu_max_deferred = 0
 cpu_bridge_max = 0
 pcie_frac = 0.0
