@@ -8,7 +8,7 @@
 //   * 本文件只剩校验 + 按 `head_dim ∈ {64, 72}` 路由 —— **不 include 任何
 //     vendor 头**，编译 ~0.2 s（此前它和两个模板实例化挤在一个 TU 里，
 //     单 TU 50.6 s / 4.3 GB RSS）；
-//   * 两个臂各一个 TU：`owl_fa2_hd64.cu` / `owl_fa2_hd96.cu`，并行编译。
+//   * 两个臂各一个 TU：`owl_fa2_hd64.cu` / `owl_fa2_hd72.cu`，并行编译。
 // 契约与 ABI 逐字未变（`owl_fa2_varlen_fwd_f16` 名字/签名不动 ⇒ Rust 零改动）。
 // ============================================================================
 #include "owl_fa2_abi.h"
@@ -26,7 +26,7 @@ extern "C" int owl_fa2_varlen_fwd_f16(
                                        total_q, max_seqlen, heads, head_dim, scale, stream);
   }
   if (head_dim == 72) {
-    return owl_fa2_varlen_fwd_f16_hd96(q_ptr, k_ptr, v_ptr, out_ptr, lse_ptr, cu_dev, batch,
+    return owl_fa2_varlen_fwd_f16_hd72(q_ptr, k_ptr, v_ptr, out_ptr, lse_ptr, cu_dev, batch,
                                        total_q, max_seqlen, heads, head_dim, scale, stream);
   }
   return (int)cudaErrorInvalidValue;

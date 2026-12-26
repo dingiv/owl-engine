@@ -20,18 +20,21 @@ adapter `owl_fa2.cu` (ours) and the `compat/` c10 CUDA-check shim are local.
 
 ## What is built
 
-`owl_fa2.cu` includes the upstream `flash_fwd_launch_template.h` and calls:
+`owl_fa2.cu` dispatches `head_dim=64` to `run_mha_fwd_hdim64` and
+`head_dim=72` to the local adapter `owl_fa2_hd72.cu`. The adapter reuses the
+verbatim upstream kernel/launch template and only supplies a local traits
+type (`OwlFa2Hd72Padded80Traits`):
 
-```cpp
-run_mha_fwd_hdim96<cutlass::half_t, false>(params, stream);
-```
-
-This is exactly vLLM's Qwen3.5-ViT path for `head_dim=72`:
-
-- `params.d = 72`, `params.d_rounded = 96` (`round_multiple(72, 32)`);
-- `HEADDIM_SWITCH(72)` selects `kHeadDim=96`;
-- `Is_even_K=false` makes the kernel load/store only the first 72 columns;
+- `params.d = 72`, `params.d_rounded = 96` (kept for ABI/other kernels);
+- `kHeadDim = 80` (72 rounded up to the 16-wide MMA K-step) instead of
+  upstream `round_multiple(72,32)` → 96; the kernel still never reads/writes
+  beyond column 72 (`Is_even_K=false`);
+- for 80 columns the smem atom uses `kBlockKSmem=16` (`Swizzle<1,3,3>`), all
+  other layout members mirror upstream `Flash_fwd_kernel_traits`;
 - `causal=false`, `p_dropout=1.0`, no alibi/softcap/local/split-kv.
+
+The upstream vendor tree remains unmodified (FROZEN); the local traits header
+lives at `owl_fa2_hd72_traits.h`.
 
 No Python-side head padding. The adapter only fills `Flash_fwd_params` and
 allocates nothing; `lse` and `cu_seqlens` scratch are owned by owl's runtime.
@@ -56,5 +59,5 @@ scale: 1/sqrt(72)
 causal: false
 ```
 
-owl currently routes only single-image (`n_seq==1`) hd=72 to this path; multi-image
-remains native until the model side grows a multi-image `cu_seqlens` contract.
+hd=72/64 f16 (rows >= 64) route to this varlen path for single- and multi-image
+(`cu_seqlens` int32 patch-level); small rows/non-f16 stay on the native arm.

@@ -8,7 +8,7 @@
 // 该 TU 家族的名分(2026-12-06 编译提速拆解):
 //   owl_fa2.cu        —— 只管校验 + 按 head_dim 路由(便宜)
 //   owl_fa2_hd64.cu   —— 只实例化 `run_mha_fwd_hdim64`(视觉塔 64)
-//   owl_fa2_hd96.cu   —— 只实例化 `run_mha_fwd_hdim96`(视觉塔 72 → 96)
+//   owl_fa2_hd72.cu   —— 视觉塔 72 → padded 80(自研 traits;vendor 核体不动)
 // 实测:合并 TU 50.6 s ⇒ 两臂并行各 ~31 s(墙钟由 51 s 降到 32 s)。
 // ============================================================================
 #pragma once
@@ -32,7 +32,7 @@ extern "C" int owl_fa2_varlen_fwd_f16_hd64(
     int heads, int head_dim, float scale,
     cudaStream_t stream);
 
-extern "C" int owl_fa2_varlen_fwd_f16_hd96(
+extern "C" int owl_fa2_varlen_fwd_f16_hd72(
     const void* q_ptr, const void* k_ptr, const void* v_ptr,
     void* out_ptr, float* lse_ptr, int32_t* cu_dev,
     int batch, int total_q, int max_seqlen,

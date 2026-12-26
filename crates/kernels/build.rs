@@ -2016,7 +2016,8 @@ fn build_flashinfer() {
         // 2026-12-06 **FA2 按 head_dim 拆 TU**:调度口(零 vendor 头)+ 两臂。
         let src_fa2 = "cu/flash_attn/owl_fa2.cu";
         let src_fa2_hd64 = "cu/flash_attn/owl_fa2_hd64.cu";
-        let src_fa2_hd96 = "cu/flash_attn/owl_fa2_hd96.cu";
+        let src_fa2_hd72 = "cu/flash_attn/owl_fa2_hd72.cu";
+        let src_fa2_hd72_traits = "cu/flash_attn/owl_fa2_hd72_traits.h";
         let src_fa2_abi = "cu/flash_attn/owl_fa2_abi.h";
         let src_fa2_common = "cu/flash_attn/owl_fa2_common.h";
         let fa2_src = "cu/flash_attn/vendor/flash_attn/src";
@@ -2032,7 +2033,8 @@ fn build_flashinfer() {
             src_hdr,
             src_fa2,
             src_fa2_hd64,
-            src_fa2_hd96,
+            src_fa2_hd72,
+            src_fa2_hd72_traits,
             src_fa2_abi,
             src_fa2_common,
         ] {
@@ -2085,7 +2087,8 @@ fn build_flashinfer() {
             src_hdr.to_string(),
             src_fa2.to_string(),
             src_fa2_hd64.to_string(),
-            src_fa2_hd96.to_string(),
+            src_fa2_hd72.to_string(),
+            src_fa2_hd72_traits.to_string(),
             src_fa2_abi.to_string(),
             src_fa2_common.to_string(),
         ];
@@ -2152,7 +2155,7 @@ fn build_flashinfer() {
             }
             // FA2（vLLM vendored）：**三个 TU**（2026-12-06 拆解提速）
             //   调度口        —— 不 include vendor 头（~0.9 s）
-            //   hd64 / hd96  —— 各只实例化一个头宽（并行，各 ~34 s）
+            //   hd64 / hd72  —— 各只实例化一个头宽（并行，各 ~34 s）
             // 合并 TU 时代：单 TU 50.6 s / 4.3 GB RSS。
             let fa2_common_flags: Vec<String> = vec![
                 "-O3".into(),
@@ -2170,7 +2173,7 @@ fn build_flashinfer() {
             for (src, name, needs_vendor) in [
                 (src_fa2, "owl_fa2", false),
                 (src_fa2_hd64, "owl_fa2_hd64", true),
-                (src_fa2_hd96, "owl_fa2_hd96", true),
+                (src_fa2_hd72, "owl_fa2_hd72", true),
             ] {
                 let obj = fi_dir.join(format!("{name}.o"));
                 let mut args: Vec<String> = if needs_vendor {

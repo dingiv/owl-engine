@@ -290,6 +290,84 @@ OWL_VIS_ATTN_KERNEL(owl_vis_attn_full_f32, float, (const float* q, const float* 
 OWL_VIS_ATTN_KERNEL(owl_vis_attn_full_f16, __half, (const __half* q, const __half* k, const __half* v, const float* cu_seqlens, const size_t rows, const size_t heads, const size_t head_dim, const int n_seq, const float scale, __half* out))
 
 // ============================================================================
+// ⑤b QKV 打包输出 → q/k/v 分段 + axial rope（视觉塔融合核）
+//
+// 输入 qkv [tokens, 3·hidden] 是 qkv 投影的连续输出（q/k/v 各 hidden 列）；
+// 一次发射完成旧路径的 3×narrow_strided + 2×rope（每层 5 发 → 1 发）。
+// q/k 做 rotate-half rope（与 owl_rope_half_partial_f16 逐式同源），v 直通。
+// 形状完全通用：tokens = gridDim.x；heads/head_dim/half 运行时标量。
+// ============================================================================
+extern "C" __global__ void owl_vis_qkv_split_rope_f16(
+    const __half* __restrict__ qkv,
+    const __half* __restrict__ cos_t,
+    const __half* __restrict__ sin_t,
+    const float* __restrict__ pos,
+    __half* __restrict__ q_out,
+    __half* __restrict__ k_out,
+    __half* __restrict__ v_out,
+    const size_t heads,
+    const size_t head_dim,
+    const size_t half) {
+    const size_t t = (size_t)blockIdx.x;
+    const size_t hw = heads * head_dim;
+    const __half* base = qkv + t * (3 * hw);
+    const __half* xq = base;
+    const __half* xk = base + hw;
+    const __half* xv = base + 2 * hw;
+    __half* oq = q_out + t * hw;
+    __half* ok = k_out + t * hw;
+    __half* ov = v_out + t * hw;
+    const unsigned int p = (unsigned int)pos[t];
+    const __half* c = cos_t + (size_t)p * half;
+    const __half* s = sin_t + (size_t)p * half;
+    // rotate-half pairs（q/k 共用同一次 cos/sin 读取）
+    for (size_t idx = (size_t)threadIdx.x; idx < heads * half; idx += blockDim.x) {
+        const size_t h = idx / half;
+        const size_t i = idx - h * half;
+        const size_t off = h * head_dim;
+        const float cf = __half2float(c[i]);
+        const float sf = __half2float(s[i]);
+        {
+            const float a = __half2float(xq[off + i]);
+            const float b = __half2float(xq[off + i + half]);
+            oq[off + i] = __float2half(a * cf - b * sf);
+            oq[off + i + half] = __float2half(b * cf + a * sf);
+        }
+        {
+            const float a = __half2float(xk[off + i]);
+            const float b = __half2float(xk[off + i + half]);
+            ok[off + i] = __float2half(a * cf - b * sf);
+            ok[off + i + half] = __float2half(b * cf + a * sf);
+        }
+    }
+    // partial rope 直通段（2·half < head_dim；视觉塔恒空，保留通用语义）
+    const size_t rot = 2 * half;
+    if (rot < head_dim) {
+        const size_t rem = head_dim - rot;
+        for (size_t idx = (size_t)threadIdx.x; idx < heads * rem; idx += blockDim.x) {
+            const size_t h = idx / rem;
+            const size_t d = rot + (idx - h * rem);
+            const size_t off = h * head_dim + d;
+            oq[off] = xq[off];
+            ok[off] = xk[off];
+        }
+    }
+    // v 直通（16B 向量化快路；不满足对齐则退标量）
+    const bool vec_ok = (hw % 8u == 0u)
+        && ((((unsigned long long)xv | (unsigned long long)ov) & 15ull) == 0ull);
+    if (vec_ok) {
+        const size_t chunks = hw / 8u;
+        for (size_t cidx = (size_t)threadIdx.x; cidx < chunks; cidx += blockDim.x) {
+            reinterpret_cast<uint4*>(ov)[cidx] = reinterpret_cast<const uint4*>(xv)[cidx];
+        }
+    } else {
+        for (size_t idx = (size_t)threadIdx.x; idx < hw; idx += blockDim.x) {
+            ov[idx] = xv[idx];
+        }
+    }
+}
+
+// ============================================================================
 // ⑥ ImageScatter(VLM 图像 token 注入):out[t] = idx[t] ≥ 0 ? merged[idx[t]] : h[t]
 //
 //   文本侧接线算子(非塔内算子):embed 出来的 h [L, D] 按占位 token 换成塔输出

@@ -6,11 +6,11 @@
 // 胶水**：把 owl 的裸指针填进 Flash_fwd_params。核体/分块/online softmax/
 // 裁剪全部是 vLLM 原版，没有自研算子。
 //
-// 为什么 hd=72 填 hdim=96：
-//   vLLM `set_params_fprop` 对 head_dim<=128 取 `round_multiple(d,32)`,
-//   72 → **96**；`HEADDIM_SWITCH(params.d)` 选 `kHeadDim=96`，同时保留
-//   `params.d=72`，`Is_even_K=false`，核内把 72 之后的 24 列按 0 处理。
-//   这正是 vLLM Qwen3.5-ViT（hd72）实际走的路径，**不是 Python 侧 pad**。
+// hd=72 的两条路径：
+//   • 上游 vLLM `round_multiple(d,32)` ⇒ hdim96（保留作对照；`owl_fa2_hd96.cu` 已并入 hd72 臂）
+//   • 本仓 `owl_fa2_hd72.cu` 用 `OwlFa2Hd72Padded80Traits` ⇒ **hdim80**：仍保留
+//     `params.d=72`、`Is_even_K=false`，核内按原逻辑只读写前 72 列，只是多算
+//     8 列零填充而非 24 列零填充。vendor 核体/launch 模板逐字未改。
 // hd=64（4B 塔）直接用 `run_mha_fwd_hdim64`，_d_rounded=64，Is_even_K=true。
 //
 // 契约：q/k/v/out 均 [total_q, heads, head_dim] f16 连续；cu_seqlens int32

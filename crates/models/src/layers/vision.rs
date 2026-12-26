@@ -301,6 +301,39 @@ fn add_layernorm_fused(
     (node, sum)
 }
 
+/// 视觉 qkv 投影输出 → q/k/v 分段 + axial rope 单核（F16）。
+///
+/// 旧路径 = 3×`narrow_strided` + 2×`Rope`（5 发/层）；本核一次发射写
+/// `q/k/v [rows, heads, head_dim]`（q/k 走 rotate-half rope，v 直通），
+/// 数值与原两段逐位同式（见 `cu/vis/vision_ops.cu::owl_vis_qkv_split_rope_f16`）。
+fn qkv_split_rope_fused(
+    qkv: &TensorOps,
+    cos: &TensorOps,
+    sin: &TensorOps,
+    pos: &TensorOps,
+    rows: usize,
+    heads: usize,
+    head_dim: usize,
+    half: usize,
+) -> (TensorOps, TensorOps, TensorOps) {
+    let shape = vec![rows, heads, head_dim];
+    let q = TensorOps::uninit(Dtype::F16, shape.clone());
+    let k = TensorOps::uninit(Dtype::F16, shape.clone());
+    let v = TensorOps::uninit(Dtype::F16, shape.clone());
+    let node = TensorOps::call_dst(&q, SemanticKernel::QkvSplitRope)
+        .arg(qkv)
+        .arg(cos)
+        .arg(sin)
+        .arg(pos)
+        .arg(&k)
+        .arg(&v)
+        .arg_usize(heads)
+        .arg_usize(head_dim)
+        .arg_usize(half)
+        .with_shape(Dtype::F16, shape);
+    (node, k, v)
+}
+
 /// 线性 + 偏置 + **GELU 融合**（cuBLASLt `GELU_BIAS` epilogue）。
 ///
 /// 复制档一次发射出 `gelu(x·w + b)`；TP 切分档走三步（bias 在 AR 之后，
@@ -750,49 +783,74 @@ impl VisionAttention {
             self.gemm,
         );
         let dt = qkv.dtype;
-        // 三段列切（q/k/v 各 `local_hidden` 宽；源维 = 3·local_hidden）
-        let part = |start: usize| -> TensorOps {
-            narrow_strided(&qkv, n, 3 * hw, start * hw, hw, vec![n, hw])
-        };
-        let (q, k, v) = (part(0), part(1), part(2));
-        let rope = |z: &TensorOps| -> TensorOps {
-            // **几何普查 + 表宽门（2026-12-15）**：核按 `half` 走 `cos_t + p*half`，
-            // 表列宽与之不符（或 pos 行数与启动行数不符）必然越表尾。ViT 这条
-            // 此前没有任何断言，是"784 token 单段视频之后 rope 越界"的头号余下嫌疑。
-            {
-                use std::sync::{Mutex, OnceLock};
-                static SEEN: OnceLock<Mutex<std::collections::HashSet<(usize, usize, usize)>>> =
-                    OnceLock::new();
-                let cols = tb.cos.shape().get(1).copied().unwrap_or(0);
-                let rows = tb.cos.shape().first().copied().unwrap_or(0);
-                let key = (n, half, cols);
-                let set = SEEN.get_or_init(|| Mutex::new(Default::default()));
-                let first = set.lock().map(|mut g| g.insert(key)).unwrap_or(false);
-                if first {
-                    owl_shared::log_debug!(
-                        "vit-rope-census",
-                        "rows={n} half={half} 表={:?} pos={:?}（表行 {rows} / 列宽 {cols}）",
-                        tb.cos.shape(),
-                        tb.pos.shape()
-                    );
+        // F16 视觉塔（GPU 生产路径）走单核 qkv 分段 + rope；F32/异常形状回落旧
+        // 五发链（3×narrow + 2×rope），保持 CPU 对拍/边界形状语义不变。
+        let fused_ok = dt == Dtype::F16
+            && tb.cos.dtype == Dtype::F16
+            && tb.sin.dtype == Dtype::F16
+            && tb.pos.dtype == Dtype::F32
+            && qkv.shape() == vec![n, 3 * hw]
+            && n > 0
+            && h > 0
+            && hd > 0
+            && hw == h * hd
+            && half > 0
+            && 2 * half <= hd
+            && tb.cos.shape().len() == 2
+            && tb.sin.shape().len() == 2
+            && tb.cos.shape()[1] == half
+            && tb.sin.shape()[1] == half
+            && tb.cos.shape()[0] >= n
+            && tb.sin.shape()[0] >= n
+            && tb.pos.shape().iter().product::<usize>() >= n
+            && !qkv.is_poisoned();
+        let (q, k, v) = if fused_ok {
+            qkv_split_rope_fused(&qkv, &tb.cos, &tb.sin, &tb.pos, n, h, hd, half)
+        } else {
+            // 三段列切（q/k/v 各 `local_hidden` 宽；源维 = 3·local_hidden）
+            let part = |start: usize| -> TensorOps {
+                narrow_strided(&qkv, n, 3 * hw, start * hw, hw, vec![n, hw])
+            };
+            let (q, k, v) = (part(0), part(1), part(2));
+            let rope = |z: &TensorOps| -> TensorOps {
+                // **几何普查 + 表宽门（2026-12-15）**：核按 `half` 走 `cos_t + p*half`，
+                // 表列宽与之不符（或 pos 行数与启动行数不符）必然越表尾。ViT 这条
+                // 此前没有任何断言，是"784 token 单段视频之后 rope 越界"的头号余下嫌疑。
+                {
+                    use std::sync::{Mutex, OnceLock};
+                    static SEEN: OnceLock<Mutex<std::collections::HashSet<(usize, usize, usize)>>> =
+                        OnceLock::new();
+                    let cols = tb.cos.shape().get(1).copied().unwrap_or(0);
+                    let rows = tb.cos.shape().first().copied().unwrap_or(0);
+                    let key = (n, half, cols);
+                    let set = SEEN.get_or_init(|| Mutex::new(Default::default()));
+                    let first = set.lock().map(|mut g| g.insert(key)).unwrap_or(false);
+                    if first {
+                        owl_shared::log_debug!(
+                            "vit-rope-census",
+                            "rows={n} half={half} 表={:?} pos={:?}（表行 {rows} / 列宽 {cols}）",
+                            tb.cos.shape(),
+                            tb.pos.shape()
+                        );
+                    }
                 }
-            }
-            TensorOps::call(SemanticKernel::Rope)
-                .aux(&[n])
-                .arg(z)
-                .arg(&tb.cos)
-                .arg(&tb.sin)
-                .arg(&tb.pos)
-                .arg_usize(h)
-                .arg_usize(hd)
-                .arg_usize(half)
-                .with_shape(dt, vec![n, hw])
+                TensorOps::call(SemanticKernel::Rope)
+                    .aux(&[n])
+                    .arg(z)
+                    .arg(&tb.cos)
+                    .arg(&tb.sin)
+                    .arg(&tb.pos)
+                    .arg_usize(h)
+                    .arg_usize(hd)
+                    .arg_usize(half)
+                    .with_shape(dt, vec![n, hw])
+            };
+            let (q, k) = (
+                rope(&q).reshape(vec![n, h, hd]),
+                rope(&k).reshape(vec![n, h, hd]),
+            );
+            (q, k, v.reshape(vec![n, h, hd]))
         };
-        let (q, k) = (
-            rope(&q).reshape(vec![n, h, hd]),
-            rope(&k).reshape(vec![n, h, hd]),
-        );
-        let v = v.reshape(vec![n, h, hd]);
         let scale = 1.0f32 / (hd as f32).sqrt();
         let attn = q.attn_full(&k, &v, &tb.cu, tb.n_seq, scale);
         // **AR 在 bias 之前**：proj 是行并行 ⇒ 输出是部分和；先 allreduce，
@@ -2560,16 +2618,20 @@ mod tests {
             );
         }
 
-        let grids: [GridThw; 3] = [(1, 44, 80), (1, 8, 8), (1, 32, 32)];
-        // 剖析时只跑一个网格（nsys/ncu 抓单轨迹用）：`OWL_VIS_PERF_GRID=44x80`。
-        // 缺省 = 三个网格全跑（与原行为一致）。
+        // `OWL_VIS_PERF_GRID=HxW`：只跑一个网格（或缺省三档）；
+        // 给任意 HxW 也可（例如 96x54 / 160x90 对应 1536x864 / 2560x1440）。
         let only_grid = std::env::var("OWL_VIS_PERF_GRID").ok();
-        for grid in grids {
-            if let Some(want) = only_grid.as_deref() {
-                if want != format!("{}x{}", grid.1, grid.2) {
-                    continue;
-                }
+        let grids: Vec<GridThw> = match only_grid.as_deref() {
+            Some(want) => {
+                let (h, w) = want
+                    .split_once('x')
+                    .and_then(|(h, w)| Some((h.parse().ok()?, w.parse().ok()?)))
+                    .unwrap_or_else(|| panic!("OWL_VIS_PERF_GRID 需 HxW，实得 {want:?}"));
+                vec![(1, h, w)]
             }
+            None => vec![(1, 44, 80), (1, 8, 8), (1, 32, 32)],
+        };
+        for grid in grids {
             let tables = VisionTables::build(&[grid], vlm.cfg().vision).expect("tables");
             let px: Vec<f32> = (0..tables.rows * vlm.cfg().vision.patch_flat())
                 .map(|i| ((i as f32) * 0.017).sin() * 0.5)
@@ -2584,7 +2646,14 @@ mod tests {
             // 两档 eval：plain（无块池）vs scoped+BlockPool（生产路径）。
             let n_out = vlm.cfg().vision.out_hidden * tables.rows / 4;
             let mut walls = [0f64; 2];
-            for (mi, scoped) in [false, true].into_iter().enumerate() {
+            // plain 归约不回收中间块（测试诊断用）：大图（>4096 patch）会漏满显存，
+            // 只跑生产同款的 scoped+BlockPool。
+            let modes: Vec<(usize, bool)> = if tables.rows > 4096 {
+                vec![(1, true)]
+            } else {
+                vec![(0, false), (1, true)]
+            };
+            for (mi, scoped) in modes {
                 let env = crate::env::EnvProvider::default();
                 let t0 = std::time::Instant::now();
                 let mut t_decl = 0f64;
@@ -2863,6 +2932,84 @@ mod tests {
             );
             assert!(d1 <= 2e-2 * r1.max(1.0), "add+LN 的 sum 超容差: {d1:.3e}");
             assert!(d2 <= 2e-2 * r2.max(1.0), "add+LN 的 ln 超容差: {d2:.3e}");
+        }
+        // ③ qkv split + rope 单核（3×narrow + 2×rope 融合）：F16 逐位对拍
+        //    （含 partial straight-through 分支 head_dim=80/half=32）。
+        for (head_dim, half) in [(72usize, 36usize), (80, 32), (64, 16)] {
+            let (rows, heads) = (67usize, 3usize);
+            let hw = heads * head_dim;
+            let qkv_v: Vec<f32> = (0..rows * 3 * hw)
+                .map(|i| ((i as f32) * 0.017).sin() * 0.7)
+                .collect();
+            let cos_v: Vec<f32> = (0..rows * half)
+                .map(|i| ((i as f32) * 0.021).cos())
+                .collect();
+            let sin_v: Vec<f32> = (0..rows * half)
+                .map(|i| ((i as f32) * 0.023).sin())
+                .collect();
+            let pos_v: Vec<f32> = (0..rows).map(|i| i as f32).collect();
+            let qkv = TensorOps::from_host(
+                Dtype::F16,
+                vec![rows, 3 * hw],
+                &f16b(&qkv_v),
+            );
+            let cos = TensorOps::from_host(Dtype::F16, vec![rows, half], &f16b(&cos_v));
+            let sin = TensorOps::from_host(Dtype::F16, vec![rows, half], &f16b(&sin_v));
+            let pos = TensorOps::from_host(
+                Dtype::F32,
+                vec![rows, 1],
+                &pos_v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>(),
+            );
+            let (qf, kf, vf) =
+                qkv_split_rope_fused(&qkv, &cos, &sin, &pos, rows, heads, head_dim, half);
+            let blocks = crate::interpreters::eval_ops_multi(&[&qf, &kf, &vf], &mut gpu, None)
+                .await
+                .expect("eval fused qkv+rope");
+            let shape = vec![rows, heads, head_dim];
+            let mut got = Vec::new();
+            for b in &blocks {
+                got.push(
+                    crate::testkit::harvest_f16(
+                        &mut gpu,
+                        &TensorOps::of_block(b.id, Dtype::F16, shape.clone()),
+                    )
+                    .await,
+                );
+            }
+            let rope_ref = |start: usize| {
+                let z = narrow_strided(&qkv, rows, 3 * hw, start * hw, hw, vec![rows, hw]);
+                TensorOps::call(SemanticKernel::Rope)
+                    .aux(&[rows])
+                    .arg(&z)
+                    .arg(&cos)
+                    .arg(&sin)
+                    .arg(&pos)
+                    .arg_usize(heads)
+                    .arg_usize(head_dim)
+                    .arg_usize(half)
+                    .with_shape(Dtype::F16, vec![rows, hw])
+                    .reshape(shape.clone())
+            };
+            let qr = rope_ref(0);
+            let kr = rope_ref(1);
+            let vr = narrow_strided(&qkv, rows, 3 * hw, 2 * hw, hw, vec![rows, hw])
+                .reshape(shape.clone());
+            let want = [
+                crate::testkit::harvest_f16(&mut gpu, &qr).await,
+                crate::testkit::harvest_f16(&mut gpu, &kr).await,
+                crate::testkit::harvest_f16(&mut gpu, &vr).await,
+            ];
+            for (name, (g, w)) in ["q", "k", "v"].into_iter().zip(got.iter().zip(want.iter())) {
+                let diff = g
+                    .iter()
+                    .zip(w)
+                    .filter(|(a, b)| a.to_bits() != b.to_bits())
+                    .count();
+                assert_eq!(
+                    diff, 0,
+                    "qkv_split_rope {name} hd={head_dim} half={half} 与两段路径不逐位一致"
+                );
+            }
         }
         gpu.close().await.expect("关机");
     }

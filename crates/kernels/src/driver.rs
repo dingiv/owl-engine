@@ -450,6 +450,10 @@ pub fn resolve(req: OpReq) -> KernelPick {
             dt,
             req.shapes.first().map(|s| s.first().copied().unwrap_or(0)).unwrap_or(0),
         ),
+        "vis.qkv_split_rope" => vis::qkv_split_rope(
+            dt,
+            req.shapes.first().map(|s| s.first().copied().unwrap_or(0)).unwrap_or(0),
+        ),
         "vis.attn_full" => {
             let q = req.shapes.first().cloned().unwrap_or_default();
             let n_seq = req.scalars.get(3).copied().unwrap_or(1);
@@ -4477,6 +4481,22 @@ pub mod vis {
             name,
             shape: Shape {
                 grid: (rows as u32, 1, 1),
+                block: (256, 1, 1),
+                smem: 0,
+            },
+        }
+    }
+
+    /// `qkv_split_rope`:视觉塔 qkv 分段 + rope 融合（见 `cu/vis/vision_ops.cu`）。
+    /// grid=(tokens,1,1);block 256;只接 F16（F32 CPU/对拍路径保持旧两段）。
+    pub fn qkv_split_rope(dt: DType, tokens: usize) -> KernelPick {
+        if dt != DType::F16 {
+            panic!("owl_vis_qkv_split_rope 只有 F16 变体，得 {dt:?}");
+        }
+        KernelPick {
+            name: "owl_vis_qkv_split_rope_f16",
+            shape: Shape {
+                grid: (tokens.max(1) as u32, 1, 1),
                 block: (256, 1, 1),
                 smem: 0,
             },

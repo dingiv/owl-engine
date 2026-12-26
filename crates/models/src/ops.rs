@@ -451,6 +451,8 @@ pub enum SemanticKernel {
     /// 视觉塔 48² 网格 → 图网格)。父 = table / idx(f32 索引) / wts;
     /// 标量槽 = n_taps(sz), dim(sz)
     PosEmbedBilinear,
+    /// 视觉塔 qkv 分段 + rope 融合（q/k rope,v 直通;F16;参数槽见 vis.qkv_split_rope）
+    QkvSplitRope,
     /// 非因果 varlen 全注意力(逐图;无 GQA;视觉塔 hd=72)。
     /// 父 = q / k / v / cu_seqlens(f32 段界);
     /// 标量槽 = rows(sz), heads(sz), head_dim(sz), n_seq(i32), scale(f32)
@@ -935,6 +937,7 @@ impl SemanticKernel {
             SemanticKernel::GeluErf => "vis.gelu_erf",
             SemanticKernel::BiasAdd => "vis.bias_add",
             SemanticKernel::PosEmbedBilinear => "vis.pos_embed",
+            SemanticKernel::QkvSplitRope => "vis.qkv_split_rope",
             SemanticKernel::AttnFull => "vis.attn_full",
             SemanticKernel::ImageScatter => "vis.image_scatter",
             SemanticKernel::SiluAndMul => "mlp.silu_and_mul",

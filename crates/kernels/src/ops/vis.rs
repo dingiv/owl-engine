@@ -320,6 +320,31 @@ impl KernelSpec for AttnFullF16 {
     const DETERMINISM: Determinism = Determinism::Deterministic;
 }
 
+/// `owl_vis_qkv_split_rope_f16` —— 视觉塔 qkv 投影输出 → q/k/v 分段 + rope 单核
+/// （融合旧 3×narrow_strided + 2×rope；参数序与 `.cu` 形参逐字对齐）。
+pub struct VisQkvSplitRopeF16;
+#[kernel_tags("dom.vis", "feat.vision", "phase.prefill", "role.rope")]
+impl KernelSpec for VisQkvSplitRopeF16 {
+    const ENTRY: &'static str = "owl_vis_qkv_split_rope_f16";
+    const SRC: &'static str = "cu/vis/vision_ops.cu";
+    const PARAMS: &'static [Param] = &[
+        Param::t_in("qkv", Dtype::F16, 2),
+        Param::t_in("cos_t", Dtype::F16, 2),
+        Param::t_in("sin_t", Dtype::F16, 2),
+        Param::t_in("pos", Dtype::F32, 2),
+        Param::t_out("q_out", Dtype::F16, 3),
+        Param::t_inout("k_out", Dtype::F16, 3),
+        Param::t_inout("v_out", Dtype::F16, 3),
+        Param::sz("heads"),
+        Param::sz("head_dim"),
+        Param::sz("half"),
+    ];
+    const LAWS: &'static [Law] = &[Law::OutputFinite];
+    const CAPTURE: CaptureEvidence = CaptureEvidence::NoHostWork;
+    const DETERMINISM: Determinism = Determinism::Deterministic;
+}
+pub static VIS_QKV_SPLIT_ROPE_F16: KernelMeta = meta_of::<VisQkvSplitRopeF16>();
+
 /// `owl_image_scatter_*` —— VLM 图像 token 注入(out[t] = idx[t] ≥ 0 ? merged[idx[t]] : h[t])
 pub struct ImageScatterF32;
 #[kernel_tags("dom.vis", "feat.vision", "phase.prefill", "role.elem")]
