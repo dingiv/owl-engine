@@ -1,0 +1,172 @@
+# ── Agent-Venus-35BA3B AWQ-INT4 / 单 3090 Ti 24G / 128K + 视觉 / MoE 离线协同（Strata 式）──
+# 2026-12-25：由 awq-forge 从 inclusionAI/Agent-Venus-35BA3B (BF16) 转换；其余档位与 qwen4-35b-a3b-3090 一致。
+#
+# 生产档（8136 / 42:00）：
+#   · prefill：staging ring 流式读一次（不污染 decode 主槽）+ 稀疏专家 CPU share；
+#   · decode/verify：K=198 驻留 GPU 热集（纯运行期在线自学习维护，static 不搬页）
+#     + 58 冷专家交 pinned host：CPU 池算 miss（可选 PCIe 车道分担）；
+#   · 视觉塔开启：K220→K198 让出显存；max_context=128K；GUI 截图源仍是 2K 1:1，但视觉塔按
+#     max_pixels=1327104（1536×864，1296 visual tokens）编码，保证追加一张新截图的 TTFT <1s；
+#     原图仍可通过 screenshot zoom/crop 读取细节。
+#   · 参数：residency=0.7734375 (K=198/256)、max_context_length=131072、
+#     prefill_chunk=2048、DFlash2 depth=4 + lookup、GDN selective(qkv/b/a F16,z/out FP8)、
+#     KV int8、capture_slab=80、prefix_cache=true、ram_pool=8192。
+extends = ["full.toml"]
+
+[server]
+bind = "0.0.0.0:8136"
+template_path = "tokenizer-compat/chat_template.jinja"
+
+[parallel]
+mode = "single"
+# 单卡档必须指名一张；型号名 "3090" 会命中两张（顺序依赖），严禁。
+device = ["42:00.0"]
+
+[model]
+name = "agent-venus-35ba3b"
+path = "../../models/inclusionAI/Agent-Venus-35BA3B-AWQ-INT4"
+format = "qwen4"
+quant = "w4a8"          # AWQ-INT4(g32) 路由专家；dense_quant_of -> dense block-FP8
+head_quant = "rtn-int8-row"
+embed_quant = "f16"     # AWQ 源不支持 embed I8 派生
+qwen4_ple = true        # PLE 表固定 pinned（见 [store.ple]）
+
+[runtime]
+max_context_length = 131072
+max_generation_length = 32768
+prefill_chunk = 2048
+max_concurrency = 1
+admission_on_full = "reject"
+ttft_on_expire = "ignore"
+
+[vision]
+# Qwen4 视觉塔（检查点自带 model.visual.*，每 rank 完整 f16 复制）。
+# 128K 上下文 + 视觉塔 + K198 留出图像前向 scratch（262K 档实测会 PoolExhausted）。
+enabled = true
+image_evict = true
+# GUI 坐标精度与 TTFT 的折中：客户端仍发 1:1 2560×1440 源图，视觉塔按 1.327MP 封顶
+# （2560×1440 → 1536×864，1296 visual tokens/张；原图 3600 tokens + 视觉塔二次注意力≈2s）。
+# 需要看小目标时用 screenshot zoom/crop；该档仍保持完整 2K 源图裁剪精度。
+max_pixels = 1327104
+graph = false
+
+[kernel]
+# int8 池不进 FI；decode/verify 走自有核
+decode_arm = "owlv2"
+verify_arm = "owlv2"
+
+[cuda]
+graph = true
+# 图捕获 arena 上限（MiB）；本档 depth=4 图族 80 够用，改 depth 需同步调。
+capture_slab_mb = 80
+
+
+[store]
+vram_budget = 0.995
+vram_activation_reserve = 256
+prefix_cache = true
+ram_pool_size = 8192
+disk_pool_size = 0
+
+[store.kv]
+# 262K 上下文容量 + QSA chunked 快核只编译 int8 档。
+kv_dtype = "int8"
+
+[store.ple]
+# pinned 宿主表：避免 mmap 每步 PLE gather 缺页（1.6–2.2ms/步）。
+table = "pinned"
+
+[store.gdn]
+# 至少 2 个设备快照槽 + 不设单会话 GPU 子上限：
+# 1 槽会把新尾快照卡死在旧锚点（100K 续写只剩 system 边界快照，TTFT 31s）。
+# 内部策略应自动推导/保证推进，这里只给安全默认。
+snap_device_slots = 2
+snap_tail_keep = 1
+snap_session_device_cap = 0
+snap_density_pages = 128
+
+
+[sampling]
+# Qwen4 模型卡 thinking 模式推荐（checkpoint generation_config: do_sample=true,
+# temp=1.0 / top_k=20 / top_p=0.95）；full.toml 缺省是 greedy，会在长工具回路
+# 里锁死成逐字重复的 tool_call 循环。
+mode = "sampling"
+temp = 1.0
+topk = 20
+topp = 0.95
+rep_penalty = 1.0
+frequency_penalty = 0.0
+presence_penalty = 0.0
+
+# 非思考模式（enable_thinking=false）：Qwen4 模型卡 / Strata 模型卡同款
+# （temp=0.7, top_p=0.80, top_k=20, presence_penalty=1.5）。
+[sampling.non_thinking]
+temp = 0.7
+topk = 20
+topp = 0.80
+rep_penalty = 1.0
+frequency_penalty = 0.0
+presence_penalty = 1.5
+
+[spec]
+# DFlash2 草稿（d4）+ host suffix lookup；lookup_skip_propose 让强匹配轮跳过 propose。
+# 64K/100K marker 与随机池验收以此档为准（见 roadmap.local 2026-12-20 实况）。
+draft = "dflash2"
+depth = 4
+draft_path = "../../models/RadixArk/Qwen4-35B-A3B-Dflash2-W4A16-fc16"
+lookup = true
+lookup_skip_propose = true
+depth_max = 0
+lookup_widen_min = 0
+
+[store.moe]
+# Qwen4 MoE 离线：decode/verify 走 CPU 协同 + 静态热集；prefill 走 ring 流式 + CPU share。
+enabled = true
+# 198/256 槽驻留显存（58 个冷 expert 在 pinned host，decode miss 交 CPU/PCIe 车道）。
+residency = 0.7734375
+host = "pinned"
+# 静态热集：miss 不驱逐/不搬页；换槽只由 adaptive 在轮边界做。
+evict = "static"
+# 自适应换槽：纯运行期在线学习（无外部文件）。
+adaptive = true
+adapt_every = 2
+adapt_decay = 0.98
+adapt_min_gain = 1.5
+adapt_swaps = 8
+adapt_swaps_total = 256
+disk_dir = ""
+# prefill staging ring：32 槽（全局共用一份；每层 prefill 只流式读 host expert，
+# 不碰 decode 主槽 —— 对标 Strata ring/borrow）。
+ring_slots = 32
+# 两个 decode miss 车道：cpu_bridge 是唯一主路；pcie_frac 先 0（全 CPU），
+# 之后按 link/CPU 实测标定（Strata --pcie-frac）。
+cpu_share = false
+cpu_bridge = true
+cpu_gpu_experts = 198
+cpu_max_deferred = 0
+cpu_bridge_max = 0
+pcie_frac = 0.0
+allow_partial_numeric_risk = false
+# 44 逻辑核 / 24 物理核（EPYC 74F3，8×L3 CCD；dispatcher 钉 core0）。
+# 2026-12-23 复测（冷 DRAM e=200 台子交错 3 轮）：th20 7.37~8.53ms /
+# th22 7.03~7.07ms / th23 6.95~7.02ms ⇒ 20 workers 只覆盖 7/8 个 CCD 且
+# CCD0 只 2 核；22 workers 钉 1..22 覆盖全部 8 CCD、留 core23 + core0 给
+# host（23 会占满除 core0 外物理核，host/引擎线程只能上 SMT 兄弟）。线上
+# K64 同口径 perf p50 round 15.091→14.893、verify.step 12.485→12.292。
+cpu_threads = 22
+cpu_math = "i8"
+# prefill CPU share：58 个冷专家里 47 个交 CPU 池（G=11 留 GPU ring 动态流式）。
+# 2026-12-26 扫值（固定输入 t=1382 图像 prefill 中位，chunk/max_t=2048）：
+#   0.75→633ms / 0.80→622 / 0.82→614~617 / 0.83→618~630 / 0.85→624 /
+#   0.88→637 / 0.90→648 / 0.92→664 / 0.95→697；0.82/0.83 交错两轮 0.82 稳快 ~10ms。
+#   物理：G 增大 ⇒ ring copy 超出 resident 重叠面变暴露；cpu_n 增大 ⇒ cpu_wait 暴露。
+# 2026-12-26：GUI 典型请求 1296 visual + 文本 ≈1350 tok，必须让 max_t 覆盖
+# prefill_chunk=2048，否则 t>1024 时 CPU share 关闭，58 个冷专家全部走 GPU
+# ring 搬页（实测 pinned PLE：1350 tok prefill 785ms→608ms / TTFT 800→620ms）。
+prefill_cpu_share = 0.82
+prefill_max_t = 2048
+# 小 t chunk 的 GPU-ring G 斜坡已内化为代码常量（paged.rs：
+# PREFILL_CPU_SHARE_RAMP_TOKENS=1024，不暴露配置）：t<1024 时
+# G=ceil(G_cap*t/1024)，图前 t=64 小 chunk G=1 消除 57.7ms copy 税。
+# 高卸载档（K≤E/4）允许每层 capacity=2K、总活跃槽仍 layers×K，全局 top-B 重排
+variable_slots = true
