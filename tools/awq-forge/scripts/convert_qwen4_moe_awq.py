@@ -1,14 +1,20 @@
 #!/usr/bin/env python3
-"""Qwen4-35B-A3B-FP8 -> AWQ INT4 (g32-asym, CT pack-quantized) 流式转换。
+"""Qwen4-35B-A3B 检查点 -> AWQ INT4 (g32-asym, CT pack-quantized) 流式转换。
+
+支持两种源布局：
+  1. FP8 分散专家：`...experts.E.{gate,up,down}_proj.weight` + `weight_scale_inv`
+     （128x128 block）；
+  2. BF16 融合专家（Agent-Venus 等 HF 导出）：`...experts.gate_up_proj`
+     [E, 2*I, H] + `down_proj` [E, H, I]，按 expert/投影拆开量化。
 
 目标产物 = owl 的 `format=awq` 装载面（与 cyankiwi/Qwen3.8-27B-AWQ-INT4 同布局），
 运行期由 profile 选 `quant = "w4a8"`（同一份 INT4 权重 + int8 激活）。
 
 **量化范围**（与官方 FP8 档的取舍对齐）：
 
-  routed experts  FP8 block 128x128  ->  INT4 g32-asym
-  MTP experts     FP8 block 128x128  ->  INT4 g32-asym（--mtp 打开，默认开）
-  PLE 表          FP8 + 单全局 scale ->  原样搬运（查表侧信道，不是 GEMM）
+  routed experts  FP8 block / BF16  ->  INT4 g32-asym
+  MTP experts     FP8 block / BF16  ->  INT4 g32-asym（默认开）
+  PLE 表          FP8 原样搬运；BF16 源则单全局 scale 转 F8_E4M3（owl PLE 面）
   dense 主干      BF16               ->  原样搬运
   embed/lm_head    BF16               ->  原样搬运
 
@@ -50,6 +56,7 @@ import json
 import math
 import re
 import shutil
+import struct
 import sys
 import time
 from dataclasses import dataclass, field
@@ -74,6 +81,14 @@ _MTP_EXPERT_RE = re.compile(
 )
 _SCALE_INV_SUFFIX = ".weight_scale_inv"
 _FP8_BLOCK = 128
+_FUSED_EXPERT_RE = re.compile(
+    r"^(?P<base>(?:model\.language_model\.layers\.(?P<layer>\d+)|"
+    r"mtp\.layers\.(?P<mtp_layer>\d+))\.mlp)\.experts\."
+    r"(?P<proj>gate_up_proj|down_proj)$"
+)
+_PLE_SHARD_RE = re.compile(
+    r"^(?P<base>.+\.ple\.ple_embedding\.ngram_embedding)\.shard_(?P<idx>\d+)\.weight$"
+)
 
 
 @dataclass
@@ -102,7 +117,34 @@ def plan_key(key: str) -> KeyPlan:
         m = _MTP_EXPERT_RE.match(key)
         if m:
             return KeyPlan("mtp_expert", key[: -len(".weight")], int(m["layer"]), int(m["expert"]), m["proj"])
+    m = _FUSED_EXPERT_RE.match(key)
+    if m:
+        mtp = m.group("mtp_layer") is not None
+        layer = int(m.group("mtp_layer") if mtp else m.group("layer"))
+        return KeyPlan("mtp_fused_expert" if mtp else "fused_expert", m.group("base"), layer, None, m.group("proj"))
     return KeyPlan("other", key)
+
+
+def is_fp8_ple_shard(dtype: torch.dtype) -> bool:
+    return dtype == torch.float8_e4m3fn
+
+
+def quantize_bf16_ple_to_fp8(w: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    """BF16/FP32 PLE 表权重 -> F8_E4M3（单全局 scale，owl PLE 查表面）。"""
+    s = scale.to(torch.float32)
+    if s.numel() != 1 or float(s) <= 0.0:
+        raise ValueError(f"PLE FP8 scale 非法: {s}")
+    x = w.to(torch.float32) / s
+    if not torch.isfinite(x).all():
+        raise ValueError("PLE 表含 NaN/Inf，拒绝量化")
+    return x.clamp(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous()
+
+
+def read_safetensors_header(path: Path) -> dict:
+    """只读 safetensors JSON header（不读取张量数据）。"""
+    with path.open("rb") as f:
+        n = struct.unpack("<Q", f.read(8))[0]
+        return json.loads(f.read(n))
 
 
 # ---------------------------------------------------------------------------
@@ -325,6 +367,54 @@ def main() -> int:
     for k, f in weight_map.items():
         by_file.setdefault(f, []).append(k)
 
+    fused_layout = any(
+        plan_key(k).kind in ("fused_expert", "mtp_fused_expert") for k in weight_map
+    )
+
+    # PLE 预处理：BF16 源需要先扫全表 max_abs 得到单一全局 scale，
+    # 再在主流式循环里转 F8_E4M3（owl PLE 面要求 F8_E4M3 + weight_scale）。
+    ple_shards_by_file: dict[str, list[tuple[str, str]]] = {}
+    for k, f in weight_map.items():
+        m = _PLE_SHARD_RE.match(k)
+        if m:
+            ple_shards_by_file.setdefault(f, []).append((k, m.group("base")))
+    ple_scales: dict[str, torch.Tensor] = {}
+    if copy_ple and ple_shards_by_file:
+        ple_need_quant: dict[str, bool] = {}
+        for f, items in ple_shards_by_file.items():
+            hdr = read_safetensors_header(src / f)
+            for k, base in items:
+                meta = hdr.get(k)
+                if meta is None:
+                    raise RuntimeError(f"{f}: header 缺 {k}")
+                dt = meta["dtype"]
+                need = dt != "F8_E4M3"
+                if base in ple_need_quant and ple_need_quant[base] != need:
+                    raise RuntimeError(f"PLE {base} shard dtype 混杂（{dt}）")
+                if need and dt not in ("BF16", "F16", "F32"):
+                    raise RuntimeError(f"PLE shard {k} dtype {dt} 不支持转换")
+                ple_need_quant[base] = need
+        quant_bases = {b for b, need in ple_need_quant.items() if need}
+        for base in sorted(ple_need_quant):
+            if not ple_need_quant[base] and f"{base}.weight_scale" not in weight_map:
+                raise RuntimeError(f"FP8 PLE {base} 缺 weight_scale")
+        if quant_bases:
+            max_abs: dict[str, float] = {b: 0.0 for b in quant_bases}
+            for f, items in ple_shards_by_file.items():
+                todo = [(k, b) for k, b in items if b in quant_bases]
+                if not todo:
+                    continue
+                with safe_open(str(src / f), framework="pt") as st:
+                    for k, base in todo:
+                        t = st.get_tensor(k)
+                        mx = float(t.abs().amax().item())
+                        if mx > max_abs[base]:
+                            max_abs[base] = mx
+            for base in quant_bases:
+                raw = max_abs[base] / 448.0 if max_abs[base] > 0.0 else 1.0
+                ple_scales[base] = torch.tensor(raw, dtype=torch.bfloat16)
+            print(f"[ple] BF16->FP8 全局 scale: { {b: float(s) for b, s in ple_scales.items()} }", flush=True)
+
     if not args.dry_run:
         out.mkdir(parents=True)
     writer = ShardWriter(
@@ -341,8 +431,46 @@ def main() -> int:
 
     stats: list[QuantStats] = []
     n_q, n_copy, n_skip = 0, 0, 0
+    n_ple_q = 0
+    ple_scale_written: set[str] = set()
     src_bytes_q = dst_bytes_q = 0
     started = time.time()
+
+    def emit_quantized(stem: str, mat: torch.Tensor, layer: int | None, proj_name: str, mtp: bool) -> None:
+        nonlocal n_q, src_bytes_q, dst_bytes_q
+        w = mat.to(torch.float32).contiguous()
+        packed, scale, zp, shape, rel, sqnr = quantize_awq_g32(w, args.group_size, args.observer)
+        src_b = mat.numel() * mat.element_size()
+        dst_b = packed.numel() * 4 + scale.numel() * 2 + zp.numel() * 4 + shape.numel() * 8
+        n_q += 1
+        src_bytes_q += src_b
+        dst_bytes_q += dst_b
+        stats.append(
+            QuantStats(
+                name=stem,
+                layer=layer,
+                proj=proj_name,
+                mtp=mtp,
+                out_dim=int(shape[0]),
+                in_dim=int(shape[1]),
+                rel_fro=rel,
+                sqnr_db=sqnr,
+                src_bytes=src_b,
+                dst_bytes=dst_b,
+            )
+        )
+        if not args.dry_run:
+            writer.add(stem + ".weight_packed", packed)
+            writer.add(stem + ".weight_scale", scale)
+            writer.add(stem + ".weight_zero_point", zp)
+            writer.add(stem + ".weight_shape", shape)
+        if n_q % 256 == 0:
+            el = time.time() - started
+            print(
+                f"[q] {n_q:6d} experts  copy {n_copy:6d}  {el:7.1f}s  "
+                f"mean rel={sum(s.rel_fro for s in stats) / len(stats):.4f}",
+                flush=True,
+            )
 
     def want_quant(plan: KeyPlan) -> bool:
         """是否走量化臂（False = 原样搬运；调试过滤器命中 False 时直接跳过）。"""
@@ -373,6 +501,55 @@ def main() -> int:
             done_stems: set[str] = set()
             for key in keys:
                 plan = plan_key(key)
+                if plan.kind in ("fused_expert", "mtp_fused_expert"):
+                    is_mtp = plan.kind.startswith("mtp")
+                    if not is_mtp and layers is not None and plan.layer not in layers:
+                        n_skip += 1
+                        continue
+                    if is_mtp and not quantize_mtp:
+                        t = st.get_tensor(key)
+                        n_copy += 1
+                        if not args.dry_run:
+                            writer.add(key, t)
+                        continue
+                    t = st.get_tensor(key)
+                    if t.dim() != 3:
+                        raise RuntimeError(f"{file_name}: 融合专家 {key} 应 3D，得 {tuple(t.shape)}")
+                    if plan.proj == "gate_up_proj":
+                        n_exp, two_i, _hidden = t.shape
+                        if two_i % 2 != 0:
+                            raise RuntimeError(f"{file_name}: {key} 第二维 {two_i} 不是偶数")
+                        inter = two_i // 2
+                        for e in range(n_exp):
+                            if experts is not None and e not in experts:
+                                continue
+                            leaf = f"{plan.stem}.experts.{e}"
+                            emit_quantized(f"{leaf}.gate_proj", t[e, :inter], plan.layer, "gate_proj", is_mtp)
+                            emit_quantized(f"{leaf}.up_proj", t[e, inter:], plan.layer, "up_proj", is_mtp)
+                    else:
+                        n_exp = t.shape[0]
+                        for e in range(n_exp):
+                            if experts is not None and e not in experts:
+                                continue
+                            leaf = f"{plan.stem}.experts.{e}.down_proj"
+                            emit_quantized(leaf, t[e], plan.layer, "down_proj", is_mtp)
+                    del t
+                    continue
+                m_ple = _PLE_SHARD_RE.match(key)
+                if m_ple and m_ple.group("base") in ple_scales:
+                    if not copy_ple:
+                        n_skip += 1
+                        continue
+                    base = m_ple.group("base")
+                    t = st.get_tensor(key)
+                    q = quantize_bf16_ple_to_fp8(t, ple_scales[base])
+                    n_ple_q += 1
+                    if not args.dry_run:
+                        writer.add(key, q)
+                        if base not in ple_scale_written:
+                            writer.add(base + ".weight_scale", ple_scales[base].reshape(1))
+                            ple_scale_written.add(base)
+                    continue
                 if filtered_out(plan):
                     n_skip += 1
                     continue
@@ -458,13 +635,16 @@ def main() -> int:
         "source": str(src),
         "output": str(out),
         "mode": args.observer,
+        "source_layout": "bf16_fused" if fused_layout else "fp8_per_expert",
         "group_size": args.group_size,
         "quantized_tensors": n_q,
+        "ple_fp8_shards": n_ple_q,
         "copied_tensors": n_copy,
         "skipped_tensors": n_skip,
         "quant_src_bytes": src_bytes_q,
         "quant_dst_bytes": dst_bytes_q,
         "elapsed_s": round(time.time() - started, 2),
+        "ple_scales": {b: float(s) for b, s in ple_scales.items()},
         "by_proj": {},
         "by_layer": {},
         "by_source": {},
@@ -485,9 +665,12 @@ def main() -> int:
     ]
 
     print("\n=== summary ===", flush=True)
-    print(f"quantized: {n_q}  copied: {n_copy}  skipped: {n_skip}", flush=True)
     print(
-        f"expert bytes: {src_bytes_q / 1e9:.2f} GB (FP8) -> {dst_bytes_q / 1e9:.2f} GB (AWQ INT4)",
+        f"quantized: {n_q}  ple_fp8_shards: {n_ple_q}  copied: {n_copy}  skipped: {n_skip}",
+        flush=True,
+    )
+    print(
+        f"expert bytes: {src_bytes_q / 1e9:.2f} GB (source) -> {dst_bytes_q / 1e9:.2f} GB (AWQ INT4)",
         flush=True,
     )
     for proj, d in report["by_proj"].items():
@@ -503,7 +686,7 @@ def main() -> int:
         (out / "quant_report.json").write_text(json.dumps(report, indent=1))
         if not args.skip_copy:
             copy_files(src, out)
-            write_quant_config(src, out, args.group_size, quantize_mtp)
+            write_quant_config(src, out, args.group_size, quantize_mtp, args.observer)
         print(f"output: {out}", flush=True)
     return 0
 
@@ -545,7 +728,7 @@ def copy_files(src: Path, out: Path) -> None:
             shutil.copytree(p, out / name, dirs_exist_ok=True)
 
 
-def write_quant_config(src: Path, out: Path, group_size: int, quantize_mtp: bool) -> None:
+def write_quant_config(src: Path, out: Path, group_size: int, quantize_mtp: bool, observer: str = "minmax") -> None:
     cfg = json.loads((src / "config.json").read_text())
     cfg["quantization_config"] = {
         "format": "pack-quantized",
@@ -561,7 +744,7 @@ def write_quant_config(src: Path, out: Path, group_size: int, quantize_mtp: bool
                     "symmetric": False,
                     "group_size": group_size,
                     "strategy": "group",
-                    "observer": "mse",
+                    "observer": "mse" if observer == "mse" else "minmax",
                     "dynamic": False,
                     "zp_dtype": "torch.int8",
                 },
@@ -583,9 +766,9 @@ def write_quant_config(src: Path, out: Path, group_size: int, quantize_mtp: bool
             "runtime": "w4a8 (int8 activations)",
             "quantized": "routed experts" + (" + MTP experts" if quantize_mtp else ""),
             "kept": "dense trunk / embed / lm_head / PLE table (FP8) / vision",
-            "source": "Qwen4-35B-A3B-FP8",
+            "source": src.name,
             "tool": "awq-forge/scripts/convert_qwen4_moe_awq.py",
-            "note": "RTN g32-asym in CT pack-quantized layout; AWQ scale search is a later arm",
+            "note": f"{observer} g32-asym in CT pack-quantized layout; AWQ scale search is a later arm",
         },
     }
     (out / "config.json").write_text(json.dumps(cfg, indent=2))
